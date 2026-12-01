@@ -195,13 +195,24 @@ class TaskPool {
     fn_ = &fn;
     total_.store(ntasks, std::memory_order_relaxed);
     cursor_.store(0, std::memory_order_relaxed);
-    target_.store(want, std::memory_order_relaxed);
     active_.store(want, std::memory_order_relaxed);
     // seq_cst, not release: this store and the `parked_` load below must not
     // be reordered against each other.  Under acquire/release alone both this
     // thread and a worker on its way into the condition variable can read a
     // stale value of the other's flag, and the wake-up is lost.
-    generation_.fetch_add(1, std::memory_order_seq_cst);
+    //
+    // The job's generation and its helper count travel in *one* atomic. They
+    // used to be two (a generation counter and a separate `target_`), and a
+    // worker that read the generation of job A, got preempted, and then read
+    // the target of job B joined B while still believing it had seen A -- so
+    // it joined B a second time on its next spin and decremented `active_`
+    // twice. B then returned with a task still running, the next job's
+    // bookkeeping inherited the stray decrement, and the pool eventually
+    // deadlocked (every thread in futex_wait). It took a small job followed by
+    // a large one under CPU contention, e.g. a 4-task luma pass and then SSIM.
+    const uint64_t next = ((job_.load(std::memory_order_relaxed) >> kJobBits) + 1);
+    job_.exchange((next << kJobBits) | static_cast<uint64_t>(want),
+                  std::memory_order_seq_cst);
 
     if (parked_.load(std::memory_order_seq_cst) > 0) {
       std::lock_guard<std::mutex> lk(mu_);
@@ -234,7 +245,7 @@ class TaskPool {
       bool woke = false;
       for (int i = 0; i < SPIN_ROUNDS; ++i) {
         if (stop_.load(std::memory_order_acquire)) return;
-        if (generation_.load(std::memory_order_acquire) != seen) { woke = true; break; }
+        if ((job_.load(std::memory_order_acquire) >> kJobBits) != seen) { woke = true; break; }
         cpu_relax();
       }
       if (!woke) {
@@ -244,16 +255,18 @@ class TaskPool {
         // lands between the spin ending and the lock being taken is not lost
         cv_work_.wait(lk, [&] {
           return stop_.load(std::memory_order_acquire) ||
-                 generation_.load(std::memory_order_seq_cst) != seen;
+                 (job_.load(std::memory_order_seq_cst) >> kJobBits) != seen;
         });
         parked_.fetch_sub(1, std::memory_order_seq_cst);
         if (stop_.load(std::memory_order_acquire)) return;
       }
-      seen = generation_.load(std::memory_order_acquire);
+      // generation and helper count from the same load: see run()
+      const uint64_t job = job_.load(std::memory_order_acquire);
+      seen = job >> kJobBits;
       in_pool_ = true;
       // no share this round -- back to spinning without touching `cursor_` or
       // `active_`, both of which the participating threads are hammering
-      if (id >= target_.load(std::memory_order_acquire)) continue;
+      if (static_cast<uint64_t>(id) >= (job & kJobMask)) continue;
       drain();
       // Only the thread that finishes last takes the mutex.  Having every
       // worker take it to decrement turned each call into a 15-way convoy,
@@ -274,9 +287,11 @@ class TaskPool {
   FA_PAD std::atomic<int64_t> cursor_{0};
   FA_PAD std::atomic<int64_t> total_{0};
   FA_PAD std::atomic<int> active_{0};
-  FA_PAD std::atomic<int> target_{0};
   FA_PAD std::atomic<int> parked_{0};
-  FA_PAD std::atomic<uint64_t> generation_{0};
+  // (generation << kJobBits) | helpers wanted for that generation's job
+  static constexpr int kJobBits = 20;
+  static constexpr uint64_t kJobMask = (uint64_t{1} << kJobBits) - 1;
+  FA_PAD std::atomic<uint64_t> job_{0};
   FA_PAD std::atomic<bool> stop_{false};
 };
 
