@@ -132,6 +132,68 @@ def _gmsd_epilogue(g: torch.Tensor, n: int, T: float, eps: float) -> torch.Tenso
     return _maybe_compile(_gmsd_epilogue_fused, "ms_gmsd:epi")(g, n, T, eps)
 
 
+def _prewitt_stencil(t: torch.Tensor):
+    """``F.conv2d(t, _prewitt_pair)`` per plane as shifted-slice sums
+    (compiled regions only): the six nonzero +-1/3 taps, row-major."""
+    h, w = t.shape[-2] - 2, t.shape[-1] - 2
+    third = 1.0 / 3.0
+    gx = gy = None
+    for a in range(3):
+        tx = t[..., a:a + h, 0:w] * third + t[..., a:a + h, 2:2 + w] * -third
+        gx = tx if gx is None else gx + tx
+    for b in range(3):
+        ty = t[..., 0:h, b:b + w] * third + t[..., 2:2 + h, b:b + w] * -third
+        gy = ty if gy is None else gy + ty
+    return gx, gy
+
+
+def _gms_quotient64_xy(xf: torch.Tensor, yf: torch.Tensor, T: float, eps: float):
+    """:func:`_gms_quotient64` straight from the two images.
+
+    Compiled, the Prewitt responses are stencils fused into the quotient:
+    the stacked ``(2NC, 2, h, w)`` response tensor is never written (nor its
+    concatenated input). Eager: the batch-folded convolution, as before.
+    """
+    if torch.compiler.is_compiling():
+        n, c = xf.shape[0], xf.shape[1]
+        ax, ay = _prewitt_stencil(xf)
+        bx, by = _prewitt_stencil(yf)
+        g1 = torch.sqrt(ax * ax + ay * ay + eps)
+        g2 = torch.sqrt(bx * bx + by * by + eps)
+        q = (2.0 * g1 * g2 + T) / (g1 * g1 + g2 * g2 + T)
+        return q.reshape(n * c, q.shape[-2], q.shape[-1]).double()
+    return _gms_quotient64(_gms_grads(xf, yf), T, eps)
+
+
+def _gmsd_epilogue_fused_xy(xf: torch.Tensor, yf: torch.Tensor, n: int,
+                            T: float, eps: float) -> torch.Tensor:
+    """Per-image GMS variance straight from the two images (one unit)."""
+    q = _gms_quotient64_xy(xf, yf, T, eps)
+    return q.reshape(n, -1).var(dim=1, correction=0).clamp_min(0.0)
+
+
+_STENCIL_MIN_ELEMS = 1 << 18
+
+
+def _gmsd_scale(xf: torch.Tensor, yf: torch.Tensor, n: int, T: float,
+                eps: float) -> torch.Tensor:
+    """Per-image GMS variance of one scale (see :func:`_gmsd_epilogue`)."""
+    c, h, w = xf.shape[1], xf.shape[-2], xf.shape[-1]
+    if h < 3 or w < 3:
+        raise ValueError(f"image {h}x{w} is smaller than the 3x3 Prewitt window")
+    per_image = c * (h - 2) * (w - 2)
+    grad = torch.is_grad_enabled() and (xf.requires_grad or yf.requires_grad)
+    if not grad and n * per_image < _STENCIL_MIN_ELEMS:
+        # Inference on small scales: launch-bound, and the convolution +
+        # fused epilogue pair measured ahead (fused stencils: +7..15% at
+        # 256-512 px inputs). Training always fuses (0.72-0.85x).
+        return _gmsd_epilogue(_gms_grads(xf, yf), n, T, eps)
+    if starved_reduction(xf, n, per_image, requires_grad=grad):
+        q = _maybe_compile(_gms_quotient64_xy, "ms_gmsd:quotient64_xy")(xf, yf, T, eps)
+        return q.reshape(n, -1).var(dim=1, correction=0).clamp_min(0.0)
+    return _maybe_compile(_gmsd_epilogue_fused_xy, "ms_gmsd:epi_xy")(xf, yf, n, T, eps)
+
+
 # --------------------------------------------------------------------------- #
 # MS-GMSD
 # --------------------------------------------------------------------------- #
@@ -190,8 +252,6 @@ def ms_gmsd(
             f"(downsample={downsample}); needs at least {3 * div}px on a side")
 
     pool = _maybe_compile(_cast_pool2, "ms_gmsd:cast_pool2")
-    epi = _gmsd_epilogue
-
     if downsample:
         if x4.dtype != wdt:
             cx, cy = pool(x4, wdt), pool(y4, wdt)
@@ -207,8 +267,7 @@ def ms_gmsd(
     for i in range(num_scales):
         if i:
             cx, cy = F.avg_pool2d(cx, 2), F.avg_pool2d(cy, 2)
-        g = _gms_grads(cx, cy)
-        per_scale.append(epi(g, n, Tv, ev))
+        per_scale.append(_gmsd_scale(cx, cy, n, Tv, ev))
     stacked = torch.stack(per_scale)  # (M, N) float64
     # Fuse variances directly; sqrt(var) followed by squaring produces NaN
     # gradients when a scale contains just one sample (the 48px minimum).
