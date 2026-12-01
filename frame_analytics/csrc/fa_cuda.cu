@@ -926,6 +926,77 @@ __global__ __launch_bounds__(SCOL, 4) void ssim_bwd_scatter_kernel(
 }
 
 // --------------------------------------------------------------------------
+// Zero-padded 'same' separable blur of independent float32 planes
+//
+// SSIMULACRA 2's blur (libjxl reads 0 outside the image and does not
+// renormalise): out(r, c) = sum_i w_i sum_j w_j in(r + i - K/2, c + j - K/2).
+// The scatter kernel's column-sliding machinery with the origin moved back by
+// K/2 instead of K-1, one plane per block row. The compiled shifted-add form
+// ran the two passes as separate full-frame kernels (0.23 + 0.42 ms for the
+// 12 planes of a 1080p scale, ~1 ms when Inductor fused them), against one
+// read and one write here. Taps accumulate in the same order (an FMA chain
+// from w_0), so it is the compiled form's arithmetic.
+// --------------------------------------------------------------------------
+
+template <int KW>
+__global__ __launch_bounds__(SCOL, 6) void blur_same_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    const float* __restrict__ win, int H, int W, int tile_h) {
+  constexpr int OFF = KW / 2;
+  constexpr int HALO_K = KW - 1;
+  constexpr int STAGE_WK = SCOL + HALO_K;
+  __shared__ float s_stage[KW][STAGE_WK];
+
+  const long plane_off = static_cast<long>(blockIdx.z) * H * W;
+  const int tile_x = blockIdx.x * SCOL;
+  const int tile_y = blockIdx.y * tile_h;
+  const int tx = threadIdx.x;
+
+  float w[KW];
+  #pragma unroll
+  for (int j = 0; j < KW; ++j) w[j] = __ldg(win + j);
+
+  const int out_rows = min(tile_h, H - tile_y);
+  const int total_in_rows = out_rows + HALO_K;
+  const bool col_ok = tile_x + tx < W;
+  const int ix0 = tile_x + tx - OFF;
+  const int ix1 = tile_x + SCOL + tx - OFF;
+  const bool halo_t = tx < HALO_K;
+  const bool in0c = ix0 >= 0 && ix0 < W;
+  const bool in1c = ix1 < W;
+  float ring[KW];
+
+  for (int r0 = 0; r0 < total_in_rows; r0 += KW) {
+    __syncthreads();
+    #pragma unroll
+    for (int rr = 0; rr < KW; ++rr) {
+      const int iy = tile_y + r0 + rr - OFF;
+      const bool row_ok = (r0 + rr < total_in_rows) && iy >= 0 && iy < H;
+      const long row_off = plane_off + static_cast<long>(iy) * W;
+      s_stage[rr][tx] = (row_ok && in0c) ? src[row_off + ix0] : 0.0f;
+      if (halo_t) s_stage[rr][SCOL + tx] = (row_ok && in1c) ? src[row_off + ix1] : 0.0f;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int s = 0; s < KW; ++s) {
+      const int r = r0 + s;
+      if (r >= total_in_rows) break;   // block-uniform
+      float a = 0.f;
+      #pragma unroll
+      for (int j = 0; j < KW; ++j) a = fmaf(w[j], s_stage[s][tx + j], a);
+      ring[s] = a;
+      if (r < HALO_K) continue;        // block-uniform
+      float b = 0.f;
+      #pragma unroll
+      for (int j = 0; j < KW; ++j) b = fmaf(w[j], ring[(s + 1 + j) % KW], b);
+      if (!col_ok) continue;
+      dst[plane_off + static_cast<long>(tile_y + r - HALO_K) * W + tile_x + tx] = b;
+    }
+  }
+}
+
+// --------------------------------------------------------------------------
 // host-side plumbing
 // --------------------------------------------------------------------------
 
@@ -2398,6 +2469,22 @@ FA_API int fa_cuda_pool2_pair(const void* x, const void* y, int dtype,
   FA_DEVICE_SCOPE(device);
   return pool2_launch(x, y, dtype, planes, H, W, out_x, out_y,
                       sm_count(device), static_cast<cudaStream_t>(stream));
+}
+
+FA_API int fa_cuda_blur_same(const float* src, float* dst, int planes, int H,
+                             int W, const float* taps, int K, int device,
+                             void* stream) {
+  if (!src || !dst || !taps) return FA_E_ARG;
+  if (planes <= 0 || H <= 0 || W <= 0) return FA_E_SHAPE;
+  if (planes > 65535) return FA_E_SHAPE;   // gridDim.z
+  if (K != 11) return FA_E_WINDOW;          // SSIMULACRA 2's sigma = 1.5
+  FA_DEVICE_SCOPE(device);
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  const int th = ssim_tile_h(H, W, K);
+  dim3 grid((W + SCOL - 1) / SCOL, (H + th - 1) / th, planes);
+  blur_same_kernel<11><<<grid, SCOL, 0, st>>>(src, dst, taps, H, W, th);
+  FA_LAUNCH_CHECK();
+  return FA_OK;
 }
 
 FA_API int fa_cuda_gmsd_workspace(int H, int W, int downsample, int* out_bpp) {

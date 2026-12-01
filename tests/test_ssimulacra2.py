@@ -161,6 +161,43 @@ def test_rejects_bad_input():
         fa.ssimulacra2(x, y[:, :-1], data_range=255.0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_native_blur_matches_zero_padded_convolution():
+    """The native 'same' blur is the zero-padded separable FIR, H then V."""
+    from frame_analytics import backend as B
+    from frame_analytics.ssimulacra2 import recursive_gaussian_taps
+
+    taps = recursive_gaussian_taps(1.5)
+    x = torch.rand(2, 5, 67, 301, device="cuda")
+    if not B.blur_same_available(x, len(taps)):
+        pytest.skip("no native CUDA backend")
+    got = B.blur_same(x, torch.tensor(taps, device="cuda", dtype=torch.float32))
+    k = torch.tensor(taps, dtype=torch.float64, device="cuda")
+    xd = x.double().reshape(-1, 1, 67, 301)
+    want = torch.nn.functional.conv2d(xd, k.view(1, 1, 1, -1), padding=(0, 5))
+    want = torch.nn.functional.conv2d(want, k.view(1, 1, -1, 1), padding=(5, 0))
+    err = (got.double().reshape_as(want) - want).abs().max().item()
+    assert err < 2e-6, err
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_native_blur_path_matches_compiled_path(monkeypatch):
+    """Scales large enough for the native blur score as the fused compiled
+    region does (same taps, same accumulation order)."""
+    import importlib
+
+    S = importlib.import_module("frame_analytics.ssimulacra2")
+    rng = np.random.default_rng(3)
+    a = rng.integers(0, 256, (2, 3, 400, 520)).astype(np.uint8)
+    b = np.clip(a + rng.normal(0, 8, a.shape), 0, 255).astype(np.uint8)
+    x = torch.as_tensor(a, device="cuda")
+    y = torch.as_tensor(b, device="cuda")
+    native = fa.ssimulacra2(x, y, data_range=255.0, reduction="none")
+    monkeypatch.setattr(S, "_NATIVE_BLUR_MIN_PX", 1 << 62)
+    fused = fa.ssimulacra2(x, y, data_range=255.0, reduction="none")
+    assert (native - fused).abs().max().item() < 1e-4
+
+
 def test_blur_taps_are_the_recursive_gaussian():
     """The FIR the fast path convolves with is libjxl's recursion, exactly.
 

@@ -848,6 +848,29 @@ def ssim_cs_backward(x, y, gs, gcs, win, shift, C1, C2, need_dx, need_dy,
     return dx, dy
 
 
+def blur_same_available(t: torch.Tensor, ntaps: int) -> bool:
+    """Can :func:`blur_same` take this tensor (no autograd, CUDA float32)?"""
+    ext = load()
+    return (ext is not None and ext.has_cuda and t.is_cuda
+            and t.dtype == torch.float32 and t.dim() == 4 and ntaps == 11
+            and 0 < t.shape[0] * t.shape[1] <= _MAX_GRID_YZ
+            and not (t.requires_grad and torch.is_grad_enabled()))
+
+
+def blur_same(t: torch.Tensor, taps: torch.Tensor) -> torch.Tensor:
+    """Zero-padded 'same' separable blur of every plane of a CUDA float32
+    ``(N, P, H, W)`` tensor (SSIMULACRA 2's), horizontal then vertical."""
+    ext = load()
+    t = _contig(t)
+    out = torch.empty_like(t)
+    n, p, h, w = (int(s) for s in t.shape)
+    win = _win_f32(taps)
+    _check(ext.cuda.fa_cuda_blur_same(_ptr(t), _ptr(out), n * p, h, w,
+                                      _ptr(win), int(win.numel()), _dev(t),
+                                      _stream(t)), ext)
+    return out
+
+
 def pool2_pair(x: torch.Tensor, y: torch.Tensor):
     """2x2 floor-mode mean of a CUDA ``(N, C, H, W)`` pair into float32, in
     ATen's summation order (bit-identical to ``F.avg_pool2d(x.float(), 2)``).

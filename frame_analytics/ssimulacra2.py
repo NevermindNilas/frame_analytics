@@ -77,6 +77,10 @@ __all__ = ["ssimulacra2", "recursive_gaussian_taps", "SSIMULACRA2_WEIGHTS"]
 _C2 = 0.0009
 _NUM_SCALES = 6
 
+# Batch x pixels per scale above which the native blur replaces the compiled
+# one (CUDA float32 inference); see the scale loop in ssimulacra2().
+_NATIVE_BLUR_MIN_PX = 300_000
+
 # lib/jxl/cms/opsin_params.h
 _M = (
     (0.30, 1.0 - 0.078 - 0.30, 0.078),
@@ -339,6 +343,23 @@ def _scale_stats(lin1, lin2, mr, mg, mb, taps):
     # four groups are then plain views whatever the batch size, where
     # `f.split(3, 1)` hands the epilogue strided planes it would have to
     # copy before it could flatten them.
+    fv = f.view(f.shape[0], 4, 3, -1)
+    flat = x1.shape[0], 3, -1
+    return _scale_maps(x1.reshape(*flat), x2.reshape(*flat),
+                       fv[:, 0], fv[:, 1], fv[:, 2], fv[:, 3], x1.shape[-2])
+
+
+def _scale_pack(lin1, lin2, mr, mg, mb):
+    """The pre-blur half of :func:`_scale_stats`: both XYB images and the
+    12-plane pack, for the native blur to consume."""
+    x1 = _xyb_positive(lin1, mr, mg, mb)
+    x2 = _xyb_positive(lin2, mr, mg, mb)
+    dx = x1 - x2
+    return x1, x2, torch.cat([x1, x2, x1 * x1 + x2 * x2, dx * dx], dim=1)
+
+
+def _scale_from_blurred(x1, x2, f):
+    """The post-blur half of :func:`_scale_stats` (same views, same maps)."""
     fv = f.view(f.shape[0], 4, 3, -1)
     flat = x1.shape[0], 3, -1
     return _scale_maps(x1.reshape(*flat), x2.reshape(*flat),
@@ -610,6 +631,15 @@ def ssimulacra2(
                                    dynamic=False)
                     for i in range(_NUM_SCALES)]
 
+    # Native blur (CUDA float32 inference): the scale is split around it --
+    # XYB + pack compiled, the separable blur as one native pass, the maps and
+    # norms compiled -- because Inductor ran the blur as two full-frame passes
+    # (or, fused, slower still). Same arithmetic: the taps accumulate in the
+    # shifted-add order.
+    from . import backend as _backend
+    native_blur = (_backend.blur_same_available(lin1, len(taps))
+                   and _backend.blur_same_available(lin2, len(taps)))
+
     per_scale = []
     prev_h, prev_w = lin1.shape[-2], lin1.shape[-1]
     for scale in range(_NUM_SCALES):
@@ -623,7 +653,18 @@ def ssimulacra2(
             lin2 = _downsample2(lin2)
 
         fn = fused_scales[scale]
-        if fn.active:
+        # Only where there are pixels to save: the split costs two compiled
+        # calls and a launch more than the fused region, which outweighs the
+        # blur's saving below ~0.3 Mpx a scale (512x512: 0.70 -> 0.81 ms
+        # with every scale split).
+        if native_blur and lin1.numel() // 3 >= _NATIVE_BLUR_MIN_PX:
+            pack = _maybe_compile(_scale_pack, f"ssimu2:pack{scale}", dynamic=False)
+            maps = _maybe_compile(_scale_from_blurred, f"ssimu2:maps{scale}",
+                                  dynamic=False)
+            x1, x2, packed = pack(lin1, lin2, mr, mg, mb)
+            per_scale.append(maps(x1, x2, _backend.blur_same(packed, win)))
+            del x1, x2, packed
+        elif fn.active:
             per_scale.append(fn(lin1, lin2, mr, mg, mb, taps))
         else:
             per_scale.append(_scale_stats_eager(lin1, lin2, mr, mg, mb, win))

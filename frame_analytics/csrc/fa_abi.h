@@ -227,6 +227,13 @@ FA_API int fa_cuda_pool2_pair(const void* x, const void* y, int dtype,
                               int planes, int H, int W, float* out_x,
                               float* out_y, int device, void* stream);
 
+// Zero-padded 'same' separable blur of `planes` independent float32 HxW
+// planes with the K taps in `taps` (device floats), horizontal then vertical
+// (ABI 3). Only K == 11 is instantiated: SSIMULACRA 2's recursive Gaussian.
+FA_API int fa_cuda_blur_same(const float* src, float* dst, int planes, int H,
+                             int W, const float* taps, int K, int device,
+                             void* stream);
+
 // MS-SSIM, whole pyramid (ABI 2). `pyr` holds the pooled levels and must be
 // *out_pyr_floats floats (it may be null when that is 0); `partial` and
 // `partial_cs` are [C_planes, max_bpp] doubles each; s_all / cs_all are
