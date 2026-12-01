@@ -38,7 +38,7 @@ extern "C" {
 // Bumped whenever a signature in this header changes meaning.  The loader
 // checks it after dlopen/LoadLibrary, so a stale prebuilt binary sitting next
 // to newer Python sources is rejected loudly instead of corrupting results.
-#define FA_ABI_VERSION 2
+#define FA_ABI_VERSION 3
 
 // dtype codes -- mirrors frame_analytics.backend._DTYPE_CODE
 #define FA_U8    0
@@ -124,6 +124,13 @@ FA_API int fa_cpu_gmsd(const void* x, const void* y, int dtype,
                        double Tc, double eps, int downsample,
                        double* out_mean, double* out_std);
 
+// As fa_cuda_luma_pair, on the host (ABI 3).
+FA_API int fa_cpu_luma_pair(const void* x, const void* y, int dtype,
+                            int N, int Hc, int Wc,
+                            int64_t sN, int64_t sC, int64_t sH,
+                            double cr, double cg, double cb, double off,
+                            int out_dtype, void* out_x, void* out_y);
+
 // ------------------------------------------------------------------------- //
 // CUDA
 //
@@ -189,24 +196,43 @@ FA_API int fa_cuda_ssim_cs(const void* x, const void* y, int dtype,
 // aux: (dy ? 4 : 3) * N*C * (H-K+1) * (W-K+1) floats of scratch.
 // Exactly one of dL_dmap (a full map) and grad_scalar (a 1-element *device*
 // tensor) must be non-null; the scalar form is what keeps a training step free
-// of device->host syncs.
-FA_API int fa_cuda_ssim_backward(const float* x, const float* y,
+// of device->host syncs. dtype (ABI 3): FA_F16, FA_BF16 or FA_F32; x, y, dx
+// and dy are all of that dtype.
+FA_API int fa_cuda_ssim_backward(const void* x, const void* y, int dtype,
                                  const float* dL_dmap,
                                  const float* grad_scalar,
                                  const float* win, int K,
                                  int N, int C, int H, int W,
                                  double shift, double C1, double C2,
-                                 float* aux, float* dx, float* dy,
+                                 float* aux, void* dx, void* dy,
                                  int device, void* stream);
 
-// gs / gcs: N*C floats each, on the device.
-FA_API int fa_cuda_ssim_cs_backward(const float* x, const float* y,
+// gs / gcs: N*C floats each, on the device. dtype as fa_cuda_ssim_backward.
+FA_API int fa_cuda_ssim_cs_backward(const void* x, const void* y, int dtype,
                                     const float* gs, const float* gcs,
                                     const float* win, int K,
                                     int N, int C, int H, int W,
                                     double shift, double C1, double C2,
-                                    float* aux, float* dx, float* dy,
+                                    float* aux, void* dx, void* dy,
+                                    const float* up_dx, const float* up_dy,
                                     int device, void* stream);
+// up_dx / up_dy (ABI 3, may be null): float32 [N*C][H/2][W/2] gradients of the
+// next-coarser MS-SSIM level; each pixel of dx / dy additionally receives a
+// quarter of its 2x2 parent's, i.e. avg_pool2d's adjoint is folded in.
+
+// 2x2 floor-mode mean of an (x, y) pair of [planes][H][W] planes, into
+// float32 [planes][H/2][W/2] (ABI 3) -- the pyramid step of MS-SSIM, in the
+// order ATen's avg_pool2d sums, so bit-identical to it.
+FA_API int fa_cuda_pool2_pair(const void* x, const void* y, int dtype,
+                              int planes, int H, int W, float* out_x,
+                              float* out_y, int device, void* stream);
+
+// Zero-padded 'same' separable blur of `planes` independent float32 HxW
+// planes with the K taps in `taps` (device floats), horizontal then vertical
+// (ABI 3). Only K == 11 is instantiated: SSIMULACRA 2's recursive Gaussian.
+FA_API int fa_cuda_blur_same(const float* src, float* dst, int planes, int H,
+                             int W, const float* taps, int K, int device,
+                             void* stream);
 
 // MS-SSIM, whole pyramid (ABI 2). `pyr` holds the pooled levels and must be
 // *out_pyr_floats floats (it may be null when that is 0); `partial` and
@@ -228,13 +254,41 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
 
 FA_API int fa_cuda_gmsd_workspace(int H, int W, int downsample, int* out_bpp);
 
-// d(per-image mean of the GMS map)/d(x, y), float32 input (ABI 2). g: N
-// float64 upstream gradients on the device. dx / dy may each be null (not
-// both); every element of a non-null one is written.
-FA_API int fa_cuda_gms_backward(const float* x, const float* y,
+// d(per-image mean of the GMS map)/d(x, y); FA_F16 / FA_BF16 / FA_F32 input,
+// gradients in the same dtype (ABI 3). g: N float64 upstream gradients on the
+// device. dx / dy may each be null (not both); every element of a non-null one
+// is written.
+FA_API int fa_cuda_gms_backward(const void* x, const void* y, int dtype,
                                 const double* g, int N, int C, int H, int W,
                                 double Tc, double eps, int downsample,
-                                float* dx, float* dy, int device, void* stream);
+                                void* dx, void* dy, int device, void* stream);
+
+// RGB -> luma of both frames in one pass (ABI 3). x / y point at channel 0 of
+// an [N, 3, Hc, Wc] view with element strides (sN, sC, sH, 1) -- typically a
+// border crop of a larger frame, so not contiguous. Writes contiguous
+// [N, Hc, Wc] planes of out_dtype (FA_F32 or FA_F64):
+// ((cr*R + cg*G) + cb*B) + off, every step rounded in out_dtype.
+FA_API int fa_cuda_luma_pair(const void* x, const void* y, int dtype,
+                             int N, int Hc, int Wc,
+                             int64_t sN, int64_t sC, int64_t sH,
+                             double cr, double cg, double cb, double off,
+                             int out_dtype, void* out_x, void* out_y,
+                             int device, void* stream);
+
+// fa_cuda_pixel_reduce over the float32 luma of the same strided view, without
+// materialising it (ABI 3): luma as fa_cuda_luma_pair, then op / param /
+// psnr_bias / sinks as fa_cuda_pixel_reduce, with n_per_image = Hc*Wc and
+// bpi from fa_cuda_pixel_workspace(N, Hc*Wc).
+FA_API int fa_cuda_luma_pixel_reduce(const void* x, const void* y, int dtype,
+                                     int N, int Hc, int Wc,
+                                     int64_t sN, int64_t sC, int64_t sH,
+                                     double cr, double cg, double cb, double off,
+                                     int op, double param, double psnr_bias,
+                                     double* partial, int bpi,
+                                     double* out_per_image, double* out_total,
+                                     double* out_psnr_per_image,
+                                     double* out_psnr_total,
+                                     int device, void* stream);
 
 // psum / psumsq: [N*C, bpp] float64 each.  out_mean / out_std: N each.
 FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,

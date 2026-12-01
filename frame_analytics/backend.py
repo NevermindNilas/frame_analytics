@@ -231,6 +231,12 @@ _warned: set = set()
 # gridDim.y / gridDim.z cap: the tile kernels put one plane per z-block.
 _MAX_GRID_YZ = 65535
 
+# Inputs the fused SSIM / MS-SSIM / GMS backwards read directly. All compute in
+# float32 -- the portable path's working dtype for these -- so a half or
+# bfloat16 pair takes the same arithmetic without a float32 copy of either
+# frame, and gets its gradient back in its own dtype.
+_FUSED_GRAD_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 try:  # private, but the only way to see a functorch wrapper without unwrapping it
     from torch._C._functorch import is_functorch_wrapped_tensor as _ft_wrapped
 except Exception:  # pragma: no cover - depends on the torch build
@@ -294,6 +300,91 @@ def _usable(x: torch.Tensor, y: torch.Tensor) -> bool:
         and x.dtype == y.dtype
         and not grad_wanted
     )
+
+
+def try_luma_pair(x: torch.Tensor, y: torch.Tensor, coeffs, L: float,
+                  wdt: torch.dtype):
+    """``(luma_x, luma_y)``, each a contiguous ``(N, 1, H, W)`` plane of
+    ``wdt``, from an ``(N, 3, H, W)`` pair -- strided views (a border crop)
+    welcome. ``None`` when no kernel applies, so the caller runs
+    :func:`functional.rgb_to_luma` instead; the values are the same.
+    """
+    ext = load()
+    if ext is None or not _usable(x, y):
+        return None
+    if wdt not in (torch.float32, torch.float64):
+        return None
+    if (x.dim() != 4 or x.shape != y.shape or x.shape[1] != 3
+            or x.stride() != y.stride() or x.stride(-1) != 1):
+        return None
+    n, _, h, w = (int(s) for s in x.shape)
+    if n == 0 or h == 0 or w == 0:
+        return None
+    sn, sc, sh, _ = (int(s) for s in x.stride())
+    cr, cg, cb, off = coeffs
+    try:
+        ox = torch.empty((n, 1, h, w), device=x.device, dtype=wdt)
+        oy = torch.empty((n, 1, h, w), device=x.device, dtype=wdt)
+        args = (_ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, h, w, sn, sc, sh,
+                float(cr), float(cg), float(cb), float(off * L) if off else 0.0,
+                _DTYPE_CODE[wdt], _ptr(ox), _ptr(oy))
+        if x.is_cuda:
+            if not (ext.has_cuda and y.is_cuda and x.device == y.device):
+                return None
+            _check(ext.cuda.fa_cuda_luma_pair(*args, _dev(x), _stream(x)), ext)
+        elif x.is_cpu and y.is_cpu:
+            _check(ext.cpu.fa_cpu_luma_pair(*args), ext)
+        else:
+            return None
+    except Exception as exc:
+        _warn_once(exc)
+        return None
+    return ox, oy
+
+
+def try_luma_pixel(x: torch.Tensor, y: torch.Tensor, coeffs, L: float, *,
+                   op: int, param: float, per_image: bool,
+                   psnr_bias: Optional[float] = None) -> Optional[torch.Tensor]:
+    """A pixel reduction (MSE / PSNR / L1 / ...) of the float32 luma of an
+    ``(N, 3, H, W)`` pair -- strided views welcome -- in one CUDA pass, with
+    no luma plane in memory. ``None`` if it does not apply; the caller then
+    takes :func:`try_luma_pair` plus the ordinary reduction, which sums the
+    same terms.
+    """
+    ext = load()
+    if ext is None or not ext.has_cuda or not _usable(x, y):
+        return None
+    if not (x.is_cuda and y.is_cuda and x.device == y.device):
+        return None
+    if x.dtype == torch.float64:
+        return None   # the working dtype is float64 there: the two-pass path
+    if (x.dim() != 4 or x.shape != y.shape or x.shape[1] != 3
+            or x.stride() != y.stride() or x.stride(-1) != 1):
+        return None
+    n, _, h, w = (int(s) for s in x.shape)
+    if n == 0 or h == 0 or w == 0:
+        return None
+    sn, sc, sh, _ = (int(s) for s in x.stride())
+    cr, cg, cb, off = coeffs
+    try:
+        dev = _dev(x)
+        bpi = _pixel_workspace(ext, n, h * w, dev)
+        partial = _f64(x.device, n, bpi)
+        bias = psnr_bias if psnr_bias is not None else _PSNR_NONE
+        want_psnr = bias != _PSNR_NONE
+        out = _f64(x.device, n) if per_image else _f64(x.device)
+        sinks: list = [None, None, None, None]
+        sinks[(2 if want_psnr else 0) + (0 if per_image else 1)] = out
+        _check(ext.cuda.fa_cuda_luma_pixel_reduce(
+            _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, h, w, sn, sc, sh,
+            float(cr), float(cg), float(cb), float(off * L) if off else 0.0,
+            int(op), float(param), float(bias), _ptr(partial), bpi,
+            _ptr(sinks[0]), _ptr(sinks[1]), _ptr(sinks[2]), _ptr(sinks[3]),
+            dev, _stream(x)), ext)
+    except Exception as exc:
+        _warn_once(exc)
+        return None
+    return out
 
 
 # Block counts are a property of the kernel, so Python has to ask for them --
@@ -542,8 +633,8 @@ def ssim_autograd_available(x: torch.Tensor, y: torch.Tensor, win_size: int) -> 
         ext is not None
         and ext.has_cuda
         and x.is_cuda
-        and x.dtype == torch.float32
-        and y.dtype == torch.float32
+        and x.dtype in _FUSED_GRAD_DTYPES
+        and y.dtype is x.dtype
         and x.shape == y.shape
         and x.dim() == 4
         and win_size in (3, 5, 7, 9, 11)
@@ -603,7 +694,7 @@ def ssim_backward(x, y, dL_dmap, grad_scalar, win, shift, C1, C2,
     dy = torch.empty_like(y) if need_dy else None
 
     _check(ext.cuda.fa_cuda_ssim_backward(
-        _ptr(x), _ptr(y), _ptr(dmap), _ptr(gscalar), _ptr(winf), k,
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], _ptr(dmap), _ptr(gscalar), _ptr(winf), k,
         n, c, h, w, float(shift), float(C1), float(C2),
         _ptr(aux), _ptr(dx), _ptr(dy), _dev(x), _stream(x)), ext)
     return dx, dy
@@ -690,8 +781,8 @@ def ssim_cs_autograd_available(x: torch.Tensor, y: torch.Tensor,
         ext is not None
         and ext.has_cuda
         and x.is_cuda
-        and x.dtype == torch.float32
-        and y.dtype == torch.float32
+        and x.dtype in _FUSED_GRAD_DTYPES
+        and y.dtype is x.dtype
         and x.shape == y.shape
         and x.dim() == 4
         and win_size in (3, 5, 7, 9, 11)
@@ -724,7 +815,14 @@ def ssim_cs_forward(x, y, win, shift, C1, C2):
                          shift, C1, C2)
 
 
-def ssim_cs_backward(x, y, gs, gcs, win, shift, C1, C2, need_dx, need_dy):
+def ssim_cs_backward(x, y, gs, gcs, win, shift, C1, C2, need_dx, need_dy,
+                     up_dx=None, up_dy=None):
+    """``(dx, dy)`` of the per-plane ``(ssim, cs)`` means.
+
+    ``up_dx`` / ``up_dy``: optional float32 gradients w.r.t. the next-coarser
+    MS-SSIM level (``x`` pooled 2x2); the kernel adds their avg_pool2d
+    adjoint into ``dx`` / ``dy`` in the same pass.
+    """
     ext = load()
     x, y = _contig(x), _contig(y)
     winf = _win_f32(win)
@@ -742,10 +840,50 @@ def ssim_cs_backward(x, y, gs, gcs, win, shift, C1, C2, need_dx, need_dy):
     dy = torch.empty_like(y) if need_dy else None
 
     _check(ext.cuda.fa_cuda_ssim_cs_backward(
-        _ptr(x), _ptr(y), _ptr(gsf), _ptr(gcsf), _ptr(winf), k,
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], _ptr(gsf), _ptr(gcsf), _ptr(winf), k,
         n, c, h, w, float(shift), float(C1), float(C2),
-        _ptr(aux), _ptr(dx), _ptr(dy), _dev(x), _stream(x)), ext)
+        _ptr(aux), _ptr(dx), _ptr(dy),
+        _ptr(up_dx if need_dx else None), _ptr(up_dy if need_dy else None),
+        _dev(x), _stream(x)), ext)
     return dx, dy
+
+
+def blur_same_available(t: torch.Tensor, ntaps: int) -> bool:
+    """Can :func:`blur_same` take this tensor (no autograd, CUDA float32)?"""
+    ext = load()
+    return (ext is not None and ext.has_cuda and t.is_cuda
+            and t.dtype == torch.float32 and t.dim() == 4 and ntaps == 11
+            and 0 < t.shape[0] * t.shape[1] <= _MAX_GRID_YZ
+            and not (t.requires_grad and torch.is_grad_enabled()))
+
+
+def blur_same(t: torch.Tensor, taps: torch.Tensor) -> torch.Tensor:
+    """Zero-padded 'same' separable blur of every plane of a CUDA float32
+    ``(N, P, H, W)`` tensor (SSIMULACRA 2's), horizontal then vertical."""
+    ext = load()
+    t = _contig(t)
+    out = torch.empty_like(t)
+    n, p, h, w = (int(s) for s in t.shape)
+    win = _win_f32(taps)
+    _check(ext.cuda.fa_cuda_blur_same(_ptr(t), _ptr(out), n * p, h, w,
+                                      _ptr(win), int(win.numel()), _dev(t),
+                                      _stream(t)), ext)
+    return out
+
+
+def pool2_pair(x: torch.Tensor, y: torch.Tensor):
+    """2x2 floor-mode mean of a CUDA ``(N, C, H, W)`` pair into float32, in
+    ATen's summation order (bit-identical to ``F.avg_pool2d(x.float(), 2)``).
+    """
+    ext = load()
+    x, y = _contig(x), _contig(y)
+    n, c, h, w = (int(s) for s in x.shape)
+    ox = torch.empty((n, c, h // 2, w // 2), device=x.device, dtype=torch.float32)
+    oy = torch.empty((n, c, h // 2, w // 2), device=x.device, dtype=torch.float32)
+    _check(ext.cuda.fa_cuda_pool2_pair(
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n * c, h, w, _ptr(ox), _ptr(oy),
+        _dev(x), _stream(x)), ext)
+    return ox, oy
 
 
 def try_ssim_cs(x: torch.Tensor, y: torch.Tensor, *, win: torch.Tensor,
@@ -880,7 +1018,7 @@ def gms_autograd_available(x: torch.Tensor, y: torch.Tensor, eps: float,
         ext is not None
         and ext.has_cuda
         and x.is_cuda and y.is_cuda and x.device == y.device
-        and x.dtype == torch.float32 and y.dtype == torch.float32
+        and x.dtype in _FUSED_GRAD_DTYPES and y.dtype is x.dtype
         and x.shape == y.shape and x.dim() == 4
         and eps > 0
         and 0 < x.shape[0] * x.shape[1] <= _MAX_GRID_YZ
@@ -916,7 +1054,7 @@ def gms_backward(x, y, g, T: float, eps: float, downsample: bool,
     dx = torch.empty_like(x) if need_dx else None
     dy = torch.empty_like(y) if need_dy else None
     _check(ext.cuda.fa_cuda_gms_backward(
-        _ptr(x), _ptr(y), _ptr(gd), n, c, h, w, float(T), float(eps),
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], _ptr(gd), n, c, h, w, float(T), float(eps),
         int(downsample), _ptr(dx), _ptr(dy), _dev(x), _stream(x)), ext)
     return dx, dy
 

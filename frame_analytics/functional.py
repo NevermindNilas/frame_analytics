@@ -306,6 +306,18 @@ def _prep(x: torch.Tensor, y: torch.Tensor, luma, crop_border: int,
 def _apply_luma(x4, y4, mode, L, dtype):
     if mode is None:
         return x4, y4
+    # Native: both frames in one pass straight off the (possibly cropped)
+    # view, bit-identical to the torch chain below, which costs five
+    # full-frame kernels per frame plus a copy of the crop. Inference only --
+    # a wanted gradient keeps the differentiable chain.
+    if x4.dim() == 4 and x4.shape[1] == 3:
+        backend = _sys.modules.get("frame_analytics.backend")
+        if backend is None:
+            from . import backend
+        fast = backend.try_luma_pair(x4, y4, LUMA_COEFFS[mode], L,
+                                     _work_dtype(x4, dtype))
+        if fast is not None:
+            return fast
     return (rgb_to_luma(x4, mode, data_range=L, dtype=dtype),
             rgb_to_luma(y4, mode, data_range=L, dtype=dtype))
 
@@ -379,6 +391,12 @@ def mse(
 
     x4, y4, L, mode = _prep(x, y, luma, crop_border, None)
     wdt = _work_dtype(x4, dtype)
+    if mode is not None and wdt == torch.float32:
+        # luma and the reduction in one pass, no luma plane in memory
+        fast = backend.try_luma_pixel(x4, y4, LUMA_COEFFS[mode], L, op=_OP_MSE,
+                                      param=0.0, per_image=per_image)
+        if fast is not None:
+            return fast.to(out_dtype)
     x4, y4 = _apply_luma(x4, y4, mode, L, wdt)
 
     fast = backend.try_mse(x4, y4, per_image=per_image, dtype=out_dtype)
@@ -436,8 +454,15 @@ def psnr(
             return fast
 
     x4, y4, L, mode = _prep(x, y, luma, crop_border, data_range)
-    x4, y4 = _apply_luma(x4, y4, mode, L, _work_dtype(x4, dtype))
     bias = _psnr_bias(L)
+    if not eps and mode is not None and _work_dtype(x4, dtype) == torch.float32:
+        # Y-PSNR in one pass: luma, squared error and dB, no luma plane
+        fast = backend.try_luma_pixel(x4, y4, LUMA_COEFFS[mode], L, op=_OP_MSE,
+                                      param=0.0, per_image=reduction == "none",
+                                      psnr_bias=bias)
+        if fast is not None:
+            return fast.to(out_dtype)
+    x4, y4 = _apply_luma(x4, y4, mode, L, _work_dtype(x4, dtype))
 
     if not eps:
         # native path folds the dB conversion into the reduction kernel
@@ -875,6 +900,60 @@ class _FusedSSIMCS(torch.autograd.Function):
                 None, None, None, None)
 
 
+class _FusedMSSSIM(torch.autograd.Function):
+    """Differentiable native MS-SSIM pyramid: per-level ``(ssim, cs)`` means.
+
+    Returns two ``(M, N*C)`` float64 tensors. Same arithmetic as chaining
+    ``avg_pool2d`` and :class:`_FusedSSIMCS` per level, but one autograd node
+    for the whole pyramid, so the backward can run coarse-to-fine and fold
+    each level's pool adjoint (a quarter of the parent's gradient) straight
+    into the next-finer scatter. Chained, that was a separate
+    ``avg_pool2d_backward`` writing a full-size temporary at every level plus
+    an accumulate into the finer gradient -- a third of the whole loss step at
+    1080p x8. The pyramid itself comes from the native pool kernel, which sums
+    in avg_pool2d's order, so the levels are the chained path's bit for bit.
+    """
+
+    @staticmethod
+    def forward(ctx, x, y, win, shift, C1, C2, M):
+        from . import backend
+
+        xs, ys, s_all, cs_all = [x], [y], [], []
+        for i in range(M):
+            if i:
+                px, py = backend.pool2_pair(xs[-1], ys[-1])
+                xs.append(px)
+                ys.append(py)
+            s, cs = backend.ssim_cs_forward(xs[i], ys[i], win, shift, C1, C2)
+            s_all.append(s)
+            cs_all.append(cs)
+        # Every level is kept, as the chained path kept them: releasing them
+        # level by level during the backward would break retain_graph=True.
+        ctx.save_for_backward(win, *xs, *ys)
+        ctx.consts = (shift, C1, C2, M)
+        return torch.stack(s_all), torch.stack(cs_all)
+
+    @staticmethod
+    def backward(ctx, g_s, g_cs):
+        from . import backend
+
+        _reject_double_backward()
+        win, *levels = ctx.saved_tensors
+        shift, C1, C2, M = ctx.consts
+        xs, ys = levels[:M], levels[M:]
+        need_dx = ctx.needs_input_grad[0]
+        need_dy = ctx.needs_input_grad[1]
+        if not (need_dx or need_dy):
+            return (None,) * 7
+        dx = dy = None
+        for i in range(M - 1, -1, -1):
+            dx, dy = backend.ssim_cs_backward(
+                xs[i], ys[i], g_s[i], g_cs[i], win, shift, C1, C2,
+                need_dx, need_dy, up_dx=dx, up_dy=dy)
+        return (dx if need_dx else None, dy if need_dy else None,
+                None, None, None, None, None)
+
+
 def _ssim_cs_pair(x4, y4, win, wdt, shift, C1, C2, backend_hint):
     """``(ssim, cs)``, each ``(N, C)``, from whichever backend can serve it."""
     backend = _sys.modules.get("frame_analytics.backend")
@@ -980,20 +1059,34 @@ def ms_ssim(
         if fast is not None:
             return fast
 
-    cx, cy = x4, y4
-    terms = []
-    for i, wi in enumerate(w):
-        if i:
-            # Scale 0 is served straight from uint8 -- that is where most of
-            # the bandwidth is -- so the conversion only happens here, folded
-            # into the first pooling.
-            if cx.dtype != wdt:
-                pool = _maybe_compile(_cast_pool2, "cast_pool2")
-                cx, cy = pool(cx, wdt), pool(cy, wdt)
-            else:
-                cx, cy = F.avg_pool2d(cx, 2), F.avg_pool2d(cy, 2)
-        s, cs = _ssim_cs_pair(cx, cy, win, wdt, shift, C1, C2, backend_hint)
-        terms.append(s if i == len(w) - 1 else cs)
+    fused = None
+    if (backend_hint != "torch" and wdt == torch.float32
+            and (x4.requires_grad or y4.requires_grad) and torch.is_grad_enabled()):
+        backend = _sys.modules.get("frame_analytics.backend")
+        if backend is None:
+            from . import backend
+        if backend.ssim_cs_autograd_available(x4, y4, win_size):
+            # the whole differentiable pyramid as one autograd node
+            s_all, cs_all = _FusedMSSSIM.apply(x4, y4, win, shift, C1, C2, len(w))
+            fused = torch.cat([cs_all[:-1], s_all[-1:]]).view(
+                len(w), x4.shape[0], x4.shape[1])
+
+    if fused is None:
+        cx, cy = x4, y4
+        terms = []
+        for i, wi in enumerate(w):
+            if i:
+                # Scale 0 is served straight from uint8 -- that is where most
+                # of the bandwidth is -- so the conversion only happens here,
+                # folded into the first pooling.
+                if cx.dtype != wdt:
+                    pool = _maybe_compile(_cast_pool2, "cast_pool2")
+                    cx, cy = pool(cx, wdt), pool(cy, wdt)
+                else:
+                    cx, cy = F.avg_pool2d(cx, 2), F.avg_pool2d(cy, 2)
+            s, cs = _ssim_cs_pair(cx, cy, win, wdt, shift, C1, C2, backend_hint)
+            terms.append(s if i == len(w) - 1 else cs)
+        fused = torch.stack(terms)
 
     # One stacked power and one product, rather than a clamp/pow/multiply per
     # scale: these are (N, C) tensors, so every one of those was a kernel
@@ -1003,7 +1096,7 @@ def ms_ssim(
     # real; every implementation in circulation clamps the same way, and it
     # only ever engages on anti-correlated content, where the factor is meant
     # to be ~0 anyway.
-    stacked = torch.stack(terms).clamp_min(0.0)
+    stacked = fused.clamp_min(0.0)
     per_plane = stacked.pow(_ms_weights(w, x4.device)).prod(dim=0)
 
     per_image = per_plane.mean(dim=1)           # channels averaged after the product
@@ -1396,13 +1489,19 @@ def _pixel_loss(name, x, y, param, reduction, dtype, out_dtype, luma,
         raise ValueError(f"reduction must be 'mean' or 'none', got {reduction!r}")
     x4, y4, L, mode = _prep(x, y, luma, crop_border, None)
     wdt = _work_dtype(x4, dtype)
-    x4, y4 = _apply_luma(x4, y4, mode, L, wdt)
     op, fn_mean, fn_per_image = _PIXEL_OPS[name]
     per_image = reduction == "none"
 
     backend = _sys.modules.get("frame_analytics.backend")
     if backend is None:
         from . import backend
+
+    if backend_hint != "torch" and mode is not None and wdt == torch.float32:
+        fast = backend.try_luma_pixel(x4, y4, LUMA_COEFFS[mode], L, op=op,
+                                      param=param, per_image=per_image)
+        if fast is not None:
+            return fast.to(out_dtype)
+    x4, y4 = _apply_luma(x4, y4, mode, L, wdt)
 
     if backend_hint != "torch":
         fast = backend.try_pixel(x4, y4, op=op, param=param,

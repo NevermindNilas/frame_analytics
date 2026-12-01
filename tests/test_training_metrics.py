@@ -154,6 +154,75 @@ def test_ms_ssim_native_backward_matches_autograd(shape, wrt):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dt", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fn", ["ssim", "ms_ssim", "gms", "gms_full"])
+@pytest.mark.parametrize("wrt", [("x",), ("x", "y")])
+def test_half_precision_native_backward(dt, fn, wrt):
+    """Half / bfloat16 frames take the fused backward directly (no float32
+    copy) and must give what the portable float32 chain gives: the same
+    float32 arithmetic, rounded once into the input dtype."""
+    from frame_analytics import backend as B
+
+    torch.manual_seed(0)
+    x0 = torch.rand(2, 3, 192, 200, device="cuda")
+    y0 = (x0 + 0.05 * torch.randn_like(x0)).clamp(0, 1)
+    x0, y0 = x0.to(dt), y0.to(dt)
+    call = {"ssim": lambda a, b, h: 1 - fa.ssim(a, b, data_range=1.0, backend_hint=h),
+            "ms_ssim": lambda a, b, h: 1 - fa.ms_ssim(a, b, data_range=1.0, backend_hint=h),
+            "gms": lambda a, b, h: 1 - fa.gms(a, b, data_range=1.0, backend_hint=h),
+            "gms_full": lambda a, b, h: 1 - fa.gms(a, b, data_range=1.0, backend_hint=h,
+                                                   downsample=False)}[fn]
+
+    def grads(hint):
+        x = x0.clone().requires_grad_("x" in wrt)
+        y = y0.clone().requires_grad_("y" in wrt)
+        loss = call(x, y, hint)
+        loss.backward()
+        return loss.detach(), x.grad, y.grad
+
+    if B.status()["cuda"]:
+        probe = x0.clone().requires_grad_(True)
+        avail = (B.gms_autograd_available(probe, y0, 1e-12) if fn.startswith("gms")
+                 else B.ssim_autograd_available(probe, y0, 11))
+        assert avail, "half-precision input should take the fused backward"
+    lt, *gt = grads("torch")
+    ln, *gn = grads("auto")
+    assert abs(float(lt) - float(ln)) < 1e-6
+    for r, n in zip(gt, gn):
+        assert (r is None) == (n is None)
+        if r is None:
+            continue
+        assert n.dtype == dt
+        # a mean over ~10^5 pixels puts these gradients near 1e-5, inside
+        # half's subnormal range, so the yardstick is an absolute quantum
+        # there (2^-24) and a relative one (a few ulp) for bfloat16
+        err = (r.double() - n.double()).abs().max().item()
+        scale = r.double().abs().max().item()
+        tol = 8e-3 * scale if dt == torch.bfloat16 else max(1e-3 * scale, 4 * 2.0 ** -24)
+        assert err <= tol, f"max |diff| {err:.3e} > {tol:.3e} (scale {scale:.3e})"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_ms_ssim_fused_pyramid_backward_retain_graph():
+    """The whole-pyramid autograd node folds each level's pool adjoint into
+    the next-finer scatter; a retained graph must replay it identically, and
+    odd level sizes (floor-mode pooling drops a row/column) must match the
+    portable chain."""
+    torch.manual_seed(1)
+    x0 = torch.rand(1, 3, 181, 203, device="cuda")
+    y0 = (x0 + 0.05 * torch.randn_like(x0)).clamp(0, 1)
+    x = x0.clone().requires_grad_(True)
+    loss = 1 - fa.ms_ssim(x, y0, data_range=1.0)
+    g1, = torch.autograd.grad(loss, x, retain_graph=True)
+    g2, = torch.autograd.grad(loss, x)
+    assert torch.equal(g1, g2)
+    xr = x0.clone().requires_grad_(True)
+    (1 - fa.ms_ssim(xr, y0, data_range=1.0, backend_hint="torch")).backward()
+    rel = (xr.grad - g1).abs().max().item() / xr.grad.abs().max().item()
+    assert rel < 2e-4, f"{rel:.2e}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_ms_ssim_backward_matches_finite_differences():
     """Independent check against the float64 forward, not against autograd."""
     rng = np.random.default_rng(2)
@@ -260,7 +329,8 @@ def test_gms_loss_gradient_is_finite_at_the_optimum(dev):
 
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("hint", HINTS)
-@pytest.mark.parametrize("dt", [torch.uint8, torch.float32, torch.float64])
+@pytest.mark.parametrize("dt", [torch.uint8, torch.float16, torch.bfloat16,
+                                torch.float32, torch.float64])
 def test_pixel_losses_match_reference(dev, hint, dt):
     a, b = _pair()
     x, y = _t(a, dev, dt)[None, None], _t(b, dev, dt)[None, None]
@@ -276,6 +346,28 @@ def test_pixel_losses_match_reference(dev, hint, dt):
     ]
     for got, want, tol in checks:
         assert abs(float(got) - want) < tol * max(1.0, abs(want))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("dt", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(2, 3, 64, 64), (3, 1, 37, 53), (1, 1, 1, 9)])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_half_pixel_reductions_vector_and_tail(dev, dt, shape, offset):
+    """Half inputs take a 16-byte vector path on CUDA when aligned, the scalar
+    one otherwise (odd sizes, offset views); both must sum the same terms."""
+    g = torch.Generator().manual_seed(5)
+    n = int(np.prod(shape))
+    xa = torch.rand(n + offset, generator=g).to(dt).to(dev)[offset:].view(shape)
+    ya = torch.rand(n + offset, generator=g).to(dt).to(dev)[offset:].view(shape)
+    xd, yd = xa.double(), ya.double()
+    for red in ("mean", "none"):
+        for got, want in (
+            (fa.mse(xa, ya, reduction=red), ((xd - yd) ** 2)),
+            (fa.l1(xa, ya, reduction=red), (xd - yd).abs()),
+        ):
+            want = want.mean() if red == "mean" else want.flatten(1).mean(1)
+            torch.testing.assert_close(got.double().cpu(), want.cpu(),
+                                       rtol=1e-6, atol=0)
 
 
 @pytest.mark.parametrize("dev", DEVICES)
@@ -355,6 +447,64 @@ def test_luma_and_crop_match_reference(dev, mode, crop):
                - ref.psnr_reference(ya, yb, 255.0)) < 1e-5
     assert abs(float(fa.mse(x, y, **kw)) - ref.mse_reference(ya, yb)) < 1e-4
     assert abs(float(fa.l1(x, y, **kw)) - ref.l1_reference(ya, yb)) < 1e-4
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("dt", [torch.uint8, torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize("mode", ["bt601", "matlab"])
+@pytest.mark.parametrize("crop", [0, 3])
+def test_native_luma_matches_rgb_to_luma(dev, dt, mode, crop):
+    """The fused luma+crop pass is rgb_to_luma on the cropped view: bit for bit
+    on CUDA (same rounding sequence), to an ulp on CPU (built -ffast-math,
+    which may contract a multiply-add)."""
+    from frame_analytics import backend as B
+    from frame_analytics import functional as F_
+
+    if not B.status()["available"]:
+        pytest.skip("no native backend")
+    g = torch.Generator().manual_seed(3)
+    x = (torch.rand(2, 3, 41, 57, generator=g) * 255).to(dt).to(dev)
+    y = (torch.rand(2, 3, 41, 57, generator=g) * 255).to(dt).to(dev)
+    x4, y4, L, m = F_._prep(x, y, mode, crop, None)
+    want = (F_.rgb_to_luma(x4, m, data_range=L), F_.rgb_to_luma(y4, m, data_range=L))
+    got = F_._apply_luma(x4, y4, m, L, F_._work_dtype(x4, None))
+    for w, o in zip(want, got):
+        assert o.dtype == w.dtype and o.shape == w.shape and o.is_contiguous()
+        if dev == "cuda":
+            assert torch.equal(o, w)
+        else:
+            rel = 2e-16 if w.dtype == torch.float64 else 1.2e-7
+            torch.testing.assert_close(o, w, rtol=2 * rel, atol=0)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("dt", [torch.uint8, torch.float16, torch.float32])
+@pytest.mark.parametrize("crop", [0, 3])
+def test_fused_luma_pixel_matches_two_pass(dev, dt, crop):
+    """Y-PSNR / Y-MSE / Y-L1 / ... computed in one pass (CUDA) must equal the
+    same reduction over the explicit luma planes, to the accumulator's
+    rounding."""
+    from frame_analytics import functional as F_
+
+    g = torch.Generator().manual_seed(4)
+    x = (torch.rand(2, 3, 45, 61, generator=g) * 255).to(dt).to(dev)
+    y = (torch.rand(2, 3, 45, 61, generator=g) * 255).to(dt).to(dev)
+    x4, y4, L, m = F_._prep(x, y, "matlab", crop, None)
+    lx = F_.rgb_to_luma(x4, m, data_range=L)
+    ly = F_.rgb_to_luma(y4, m, data_range=L)
+    kw = dict(luma="matlab", crop_border=crop)
+    for red in ("mean", "none"):
+        for got, want in (
+            (fa.psnr(x, y, reduction=red, **kw), fa.psnr(lx, ly, data_range=L, reduction=red)),
+            (fa.mse(x, y, reduction=red, **kw), fa.mse(lx, ly, reduction=red)),
+            (fa.l1(x, y, reduction=red, **kw), fa.l1(lx, ly, reduction=red)),
+            (fa.charbonnier(x, y, reduction=red, **kw), fa.charbonnier(lx, ly, reduction=red)),
+            (fa.huber(x, y, reduction=red, **kw), fa.huber(lx, ly, reduction=red)),
+        ):
+            assert got.dtype == want.dtype and got.shape == want.shape
+            # CPU: the native luma pass is within an ulp of rgb_to_luma
+            torch.testing.assert_close(got, want, atol=0,
+                                       rtol=1e-12 if dev == "cuda" else 1e-6)
 
 
 @pytest.mark.parametrize("dev", DEVICES)

@@ -64,21 +64,25 @@ namespace cpu {
 
 struct half_t {
   uint16_t bits;
+  // Branch-free, so a loop over half data auto-vectorises (integer shifts and
+  // adds, one int->float convert, two selects). The three-way if/else this
+  // replaced kept every half-input kernel scalar: MSE over a 1080p half pair
+  // ran at a quarter of its float32 speed while reading half the bytes.
   operator float() const {
-    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
-    const uint32_t exp = (bits >> 10) & 0x1Fu;
-    const uint32_t man = bits & 0x3FFu;
-    uint32_t u;
-    if (exp == 0) {
-      // subnormal (or zero): value is man * 2^-24, which float32 holds exactly
-      float f = static_cast<float>(man) * (1.0f / 16777216.0f);
-      std::memcpy(&u, &f, 4);
-      u |= sign;
-    } else if (exp == 31) {
-      u = sign | 0x7F800000u | (man << 13);
-    } else {
-      u = sign | ((exp + (127u - 15u)) << 23) | (man << 13);
-    }
+    const uint32_t h = bits;
+    const uint32_t sign = (h & 0x8000u) << 16;
+    const uint32_t em = h & 0x7FFFu;                 // exponent | mantissa
+    // normal: exponent rebiased 15 -> 127; inf/nan (exponent 31) needs the
+    // float exponent all-ones, i.e. rebiased twice
+    uint32_t u = (em << 13) + 0x38000000u;
+    u = em >= 0x7C00u ? u + 0x38000000u : u;
+    // subnormal or zero: value is mantissa * 2^-24, which float32 holds
+    // exactly (computed, not bit-shifted, so it is immune to DAZ/FTZ)
+    const float fs = static_cast<float>(static_cast<int32_t>(em)) * (1.0f / 16777216.0f);
+    uint32_t us;
+    std::memcpy(&us, &fs, 4);
+    u = em < 0x0400u ? us : u;
+    u |= sign;
     float out;
     std::memcpy(&out, &u, 4);
     return out;
@@ -191,13 +195,24 @@ class TaskPool {
     fn_ = &fn;
     total_.store(ntasks, std::memory_order_relaxed);
     cursor_.store(0, std::memory_order_relaxed);
-    target_.store(want, std::memory_order_relaxed);
     active_.store(want, std::memory_order_relaxed);
     // seq_cst, not release: this store and the `parked_` load below must not
     // be reordered against each other.  Under acquire/release alone both this
     // thread and a worker on its way into the condition variable can read a
     // stale value of the other's flag, and the wake-up is lost.
-    generation_.fetch_add(1, std::memory_order_seq_cst);
+    //
+    // The job's generation and its helper count travel in *one* atomic. They
+    // used to be two (a generation counter and a separate `target_`), and a
+    // worker that read the generation of job A, got preempted, and then read
+    // the target of job B joined B while still believing it had seen A -- so
+    // it joined B a second time on its next spin and decremented `active_`
+    // twice. B then returned with a task still running, the next job's
+    // bookkeeping inherited the stray decrement, and the pool eventually
+    // deadlocked (every thread in futex_wait). It took a small job followed by
+    // a large one under CPU contention, e.g. a 4-task luma pass and then SSIM.
+    const uint64_t next = ((job_.load(std::memory_order_relaxed) >> kJobBits) + 1);
+    job_.exchange((next << kJobBits) | static_cast<uint64_t>(want),
+                  std::memory_order_seq_cst);
 
     if (parked_.load(std::memory_order_seq_cst) > 0) {
       std::lock_guard<std::mutex> lk(mu_);
@@ -230,7 +245,7 @@ class TaskPool {
       bool woke = false;
       for (int i = 0; i < SPIN_ROUNDS; ++i) {
         if (stop_.load(std::memory_order_acquire)) return;
-        if (generation_.load(std::memory_order_acquire) != seen) { woke = true; break; }
+        if ((job_.load(std::memory_order_acquire) >> kJobBits) != seen) { woke = true; break; }
         cpu_relax();
       }
       if (!woke) {
@@ -240,16 +255,18 @@ class TaskPool {
         // lands between the spin ending and the lock being taken is not lost
         cv_work_.wait(lk, [&] {
           return stop_.load(std::memory_order_acquire) ||
-                 generation_.load(std::memory_order_seq_cst) != seen;
+                 (job_.load(std::memory_order_seq_cst) >> kJobBits) != seen;
         });
         parked_.fetch_sub(1, std::memory_order_seq_cst);
         if (stop_.load(std::memory_order_acquire)) return;
       }
-      seen = generation_.load(std::memory_order_acquire);
+      // generation and helper count from the same load: see run()
+      const uint64_t job = job_.load(std::memory_order_acquire);
+      seen = job >> kJobBits;
       in_pool_ = true;
       // no share this round -- back to spinning without touching `cursor_` or
       // `active_`, both of which the participating threads are hammering
-      if (id >= target_.load(std::memory_order_acquire)) continue;
+      if (static_cast<uint64_t>(id) >= (job & kJobMask)) continue;
       drain();
       // Only the thread that finishes last takes the mutex.  Having every
       // worker take it to decrement turned each call into a 15-way convoy,
@@ -270,9 +287,11 @@ class TaskPool {
   FA_PAD std::atomic<int64_t> cursor_{0};
   FA_PAD std::atomic<int64_t> total_{0};
   FA_PAD std::atomic<int> active_{0};
-  FA_PAD std::atomic<int> target_{0};
   FA_PAD std::atomic<int> parked_{0};
-  FA_PAD std::atomic<uint64_t> generation_{0};
+  // (generation << kJobBits) | helpers wanted for that generation's job
+  static constexpr int kJobBits = 20;
+  static constexpr uint64_t kJobMask = (uint64_t{1} << kJobBits) - 1;
+  FA_PAD std::atomic<uint64_t> job_{0};
   FA_PAD std::atomic<bool> stop_{false};
 };
 
@@ -960,6 +979,71 @@ static void gmsd_tile(const T* xp, const T* yp, int H, int W, int Hout,
   (void)Wout;
 }
 
+// -------------------------------------------------------------------------
+// RGB -> luma with the border crop folded in (see fa_cuda.cu's
+// luma_pair_kernel): one pass over the strided, cropped RGB view of each
+// frame, writing the contiguous luma plane in the working dtype. Same
+// ((cr*r + cg*g) + cb*b) + off chain as functional.rgb_to_luma.
+// -------------------------------------------------------------------------
+
+template <typename T, typename O>
+static void luma_rows(const T* FA_RESTRICT src, O* FA_RESTRICT dst, int64_t sC,
+                      int Wc, O cr, O cg, O cb, O off, bool has_off) {
+  const T* FA_RESTRICT r = src;
+  const T* FA_RESTRICT g = src + sC;
+  const T* FA_RESTRICT b = src + 2 * sC;
+  if (has_off) {
+    for (int c = 0; c < Wc; ++c)
+      dst[c] = ((cr * static_cast<O>(static_cast<float>(r[c])) +
+                 cg * static_cast<O>(static_cast<float>(g[c]))) +
+                cb * static_cast<O>(static_cast<float>(b[c]))) + off;
+  } else {
+    for (int c = 0; c < Wc; ++c)
+      dst[c] = (cr * static_cast<O>(static_cast<float>(r[c])) +
+                cg * static_cast<O>(static_cast<float>(g[c]))) +
+               cb * static_cast<O>(static_cast<float>(b[c]));
+  }
+}
+
+// float64 input widens exactly rather than through float
+template <>
+inline void luma_rows<double, double>(const double* FA_RESTRICT src,
+                                      double* FA_RESTRICT dst, int64_t sC,
+                                      int Wc, double cr, double cg, double cb,
+                                      double off, bool has_off) {
+  const double* FA_RESTRICT r = src;
+  const double* FA_RESTRICT g = src + sC;
+  const double* FA_RESTRICT b = src + 2 * sC;
+  for (int c = 0; c < Wc; ++c) {
+    const double v = (cr * r[c] + cg * g[c]) + cb * b[c];
+    dst[c] = has_off ? v + off : v;
+  }
+}
+
+template <typename T, typename O>
+static void luma_pair(const T* x, const T* y, O* ox, O* oy, int N, int Hc,
+                      int Wc, int64_t sN, int64_t sC, int64_t sH, double cr,
+                      double cg, double cb, double off) {
+  const int64_t rows = static_cast<int64_t>(N) * Hc;
+  // ~64k pixels per task: enough to amortise the hand-off, small enough to
+  // spread a single 1080p frame over every core
+  const int64_t per = std::max<int64_t>(1, 65536 / std::max(Wc, 1));
+  const int64_t ntasks = (rows + per - 1) / per;
+  const O fr = static_cast<O>(cr), fg = static_cast<O>(cg),
+          fb = static_cast<O>(cb), fo = static_cast<O>(off);
+  const bool has_off = off != 0.0;
+  pool().run(ntasks, [&](int64_t t) {
+    const int64_t r0 = t * per, r1 = std::min(rows, r0 + per);
+    for (int64_t rr = r0; rr < r1; ++rr) {
+      const int64_t n = rr / Hc, row = rr - n * Hc;
+      const int64_t si = n * sN + row * sH;
+      const int64_t di = rr * Wc;
+      luma_rows<T, O>(x + si, ox + di, sC, Wc, fr, fg, fb, fo, has_off);
+      luma_rows<T, O>(y + si, oy + di, sC, Wc, fr, fg, fb, fo, has_off);
+    }
+  });
+}
+
 }  // namespace cpu
 }  // namespace fa
 
@@ -1004,6 +1088,33 @@ FA_API int fa_cpu_set_num_threads(int n) {
 }
 
 FA_API int fa_cpu_num_threads(void) { return pool().size(); }
+
+FA_API int fa_cpu_luma_pair(const void* x, const void* y, int dtype,
+                            int N, int Hc, int Wc,
+                            int64_t sN, int64_t sC, int64_t sH,
+                            double cr, double cg, double cb, double off,
+                            int out_dtype, void* out_x, void* out_y) {
+  if (!x || !y || !out_x || !out_y) return FA_E_ARG;
+  if (N <= 0 || Hc <= 0 || Wc <= 0) return FA_E_SHAPE;
+  if (out_dtype == FA_F32) {
+    FA_DISPATCH(dtype, {
+      luma_pair<scalar_t, float>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          static_cast<float*>(out_x), static_cast<float*>(out_y), N, Hc, Wc,
+          sN, sC, sH, cr, cg, cb, off);
+    })
+  } else if (out_dtype == FA_F64) {
+    FA_DISPATCH(dtype, {
+      luma_pair<scalar_t, double>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          static_cast<double*>(out_x), static_cast<double*>(out_y), N, Hc, Wc,
+          sN, sC, sH, cr, cg, cb, off);
+    })
+  } else {
+    return FA_E_DTYPE;
+  }
+  return FA_OK;
+}
 
 // psnr_bias == FA_PSNR_NONE means "skip the dB conversion", matching the CUDA
 // side's sentinel.

@@ -324,6 +324,44 @@ __global__ void pixel_kernel(const T* __restrict__ a, const T* __restrict__ b,
   if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
 }
 
+// half / bfloat16: 8-wide (16-byte) vectorised loads. The generic kernel
+// moved 2 bytes per load and tops out near 660 GB/s on a 3090 -- the loop,
+// not DRAM, was the limit -- where float32 input reaches ~910. Every term is
+// the generic kernel's term, folded into the same TwoSum accumulator; only
+// which thread folds which element changes.
+template <typename T, int OP>
+__global__ void pixel_kernel_v8(const uint4* __restrict__ a, const uint4* __restrict__ b,
+                                double* __restrict__ partial, long n_vec, long tail_start,
+                                const T* __restrict__ a_raw, const T* __restrict__ b_raw,
+                                long n_per_image, float param, int blocks_per_image,
+                                int img0) {
+  __shared__ double warp_sums[32];
+  const int img = img0 + static_cast<int>(blockIdx.y);   // chunked, as above
+  const long vec_base = static_cast<long>(img) * n_vec;
+  float thi = 0.0f, tlo = 0.0f;
+  const long stride = static_cast<long>(blockDim.x) * blocks_per_image;
+  for (long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_vec; i += stride) {
+    const uint4 va = a[vec_base + i];
+    const uint4 vb = b[vec_base + i];
+    const T* ea = reinterpret_cast<const T*>(&va);
+    const T* eb = reinterpret_cast<const T*>(&vb);
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float d = Ld<T>::get(ea, k) - Ld<T>::get(eb, k);
+      two_sum_acc(thi, tlo, pix_term<OP, float>(d, param));
+    }
+  }
+  const long img_base = static_cast<long>(img) * n_per_image;
+  for (long i = tail_start + static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n_per_image; i += stride) {
+    const float d = Ld<T>::get(a_raw, img_base + i) - Ld<T>::get(b_raw, img_base + i);
+    two_sum_acc(thi, tlo, pix_term<OP, float>(d, param));
+  }
+  const double s = block_reduce_sum(
+      static_cast<double>(thi) + static_cast<double>(tlo), warp_sums);
+  if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
+}
+
 // uint8 specialisation: 4-wide vectorised loads. MSE and L1 additionally
 // accumulate in 64-bit integers, so their sums are bit-exact.
 template <int OP>
@@ -765,14 +803,21 @@ __global__ __launch_bounds__(SCOL, 6) void ssim_fused_kernel(
 // the 0.7.0 kernel's.
 // --------------------------------------------------------------------------
 
-template <int KW, bool NEED_DY>
+template <typename T, int KW, bool NEED_DY>
 __global__ __launch_bounds__(SCOL, 4) void ssim_bwd_scatter_kernel(
-    const float* __restrict__ xp, const float* __restrict__ yp,
+    const T* __restrict__ xp, const T* __restrict__ yp,
     const float* __restrict__ mb, const float* __restrict__ mc,
     const float* __restrict__ mtx, const float* __restrict__ mty,
-    float* __restrict__ dx, float* __restrict__ dy,
+    T* __restrict__ dx, T* __restrict__ dy,
     const float* __restrict__ win,
-    int H, int W, int Hout, int Wout, float shift, int tile_h) {
+    int H, int W, int Hout, int Wout, float shift, int tile_h,
+    const float* __restrict__ upx, const float* __restrict__ upy,
+    int Hu, int Wu) {
+  // upx / upy (may be null): the gradient w.r.t. the next-coarser pyramid
+  // level, [planes][Hu][Wu] with Hu = H/2, Wu = W/2 (floor). Each pixel adds
+  // a quarter of its 2x2 parent's -- avg_pool2d's adjoint -- so the MS-SSIM
+  // backward needs no separate pool-backward pass, full-resolution temporary,
+  // or accumulate. Rows/columns floor-mode pooling dropped get nothing.
 
   constexpr int NP = NEED_DY ? 4 : 3;
   constexpr int HALO_K = KW - 1;
@@ -854,12 +899,99 @@ __global__ __launch_bounds__(SCOL, 4) void ssim_bwd_scatter_kernel(
       if (!col_ok) continue;
 
       const long o = img_col + static_cast<long>(r - HALO_K) * W;
-      const float xv = xp[o] - shift;
-      const float yv = yp[o] - shift;
+      const float xv = Ld<T>::get(xp, o) - shift;
+      const float yv = Ld<T>::get(yp, o) - shift;
       const float P1 = acc[0];
       const float P2 = acc[1];
-      if (dx) dx[o] = 2.0f * xv * P1 + yv * P2 + acc[2];
-      if (NEED_DY && dy) dy[o] = 2.0f * yv * P1 + xv * P2 + acc[3];
+      float gx = 2.0f * xv * P1 + yv * P2 + acc[2];
+      float gy = NEED_DY ? 2.0f * yv * P1 + xv * P2 + acc[3] : 0.0f;
+      if (upx || upy) {
+        const int pr = (tile_y + r - HALO_K) >> 1;
+        const int pc = (tile_x + tx) >> 1;
+        if (pr < Hu && pc < Wu) {
+          const long u = static_cast<long>(plane) * Hu * Wu +
+                         static_cast<long>(pr) * Wu + pc;
+          // g / 4, as avg_pool2d_backward forms it; then the same add the
+          // autograd graph's accumulation performed
+          if (upx) gx = gx + upx[u] / 4.0f;
+          if (NEED_DY && upy) gy = gy + upy[u] / 4.0f;
+        }
+      }
+      // formed in float32 and rounded once into the input dtype: what the
+      // portable chain's float32 cast and its backward hand back
+      if (dx) St<T>::put(dx, o, gx);
+      if (NEED_DY && dy) St<T>::put(dy, o, gy);
+    }
+  }
+}
+
+// --------------------------------------------------------------------------
+// Zero-padded 'same' separable blur of independent float32 planes
+//
+// SSIMULACRA 2's blur (libjxl reads 0 outside the image and does not
+// renormalise): out(r, c) = sum_i w_i sum_j w_j in(r + i - K/2, c + j - K/2).
+// The scatter kernel's column-sliding machinery with the origin moved back by
+// K/2 instead of K-1, one plane per block row. The compiled shifted-add form
+// ran the two passes as separate full-frame kernels (0.23 + 0.42 ms for the
+// 12 planes of a 1080p scale, ~1 ms when Inductor fused them), against one
+// read and one write here. Taps accumulate in the same order (an FMA chain
+// from w_0), so it is the compiled form's arithmetic.
+// --------------------------------------------------------------------------
+
+template <int KW>
+__global__ __launch_bounds__(SCOL, 6) void blur_same_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    const float* __restrict__ win, int H, int W, int tile_h) {
+  constexpr int OFF = KW / 2;
+  constexpr int HALO_K = KW - 1;
+  constexpr int STAGE_WK = SCOL + HALO_K;
+  __shared__ float s_stage[KW][STAGE_WK];
+
+  const long plane_off = static_cast<long>(blockIdx.z) * H * W;
+  const int tile_x = blockIdx.x * SCOL;
+  const int tile_y = blockIdx.y * tile_h;
+  const int tx = threadIdx.x;
+
+  float w[KW];
+  #pragma unroll
+  for (int j = 0; j < KW; ++j) w[j] = __ldg(win + j);
+
+  const int out_rows = min(tile_h, H - tile_y);
+  const int total_in_rows = out_rows + HALO_K;
+  const bool col_ok = tile_x + tx < W;
+  const int ix0 = tile_x + tx - OFF;
+  const int ix1 = tile_x + SCOL + tx - OFF;
+  const bool halo_t = tx < HALO_K;
+  const bool in0c = ix0 >= 0 && ix0 < W;
+  const bool in1c = ix1 < W;
+  float ring[KW];
+
+  for (int r0 = 0; r0 < total_in_rows; r0 += KW) {
+    __syncthreads();
+    #pragma unroll
+    for (int rr = 0; rr < KW; ++rr) {
+      const int iy = tile_y + r0 + rr - OFF;
+      const bool row_ok = (r0 + rr < total_in_rows) && iy >= 0 && iy < H;
+      const long row_off = plane_off + static_cast<long>(iy) * W;
+      s_stage[rr][tx] = (row_ok && in0c) ? src[row_off + ix0] : 0.0f;
+      if (halo_t) s_stage[rr][SCOL + tx] = (row_ok && in1c) ? src[row_off + ix1] : 0.0f;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int s = 0; s < KW; ++s) {
+      const int r = r0 + s;
+      if (r >= total_in_rows) break;   // block-uniform
+      float a = 0.f;
+      #pragma unroll
+      for (int j = 0; j < KW; ++j) a = fmaf(w[j], s_stage[s][tx + j], a);
+      ring[s] = a;
+      if (r < HALO_K) continue;        // block-uniform
+      float b = 0.f;
+      #pragma unroll
+      for (int j = 0; j < KW; ++j) b = fmaf(w[j], ring[(s + 1 + j) % KW], b);
+      if (!col_ok) continue;
+      dst[plane_off + static_cast<long>(tile_y + r - HALO_K) * W + tile_x + tx] = b;
     }
   }
 }
@@ -955,11 +1087,15 @@ static inline int finalize(const double* partial, int nrows, int ncols,
 // maps convolved back through the Gaussian and combined with x and y. Shared
 // verbatim between the single-scale and the multi-scale entry points -- only
 // how the maps were *produced* differs.
-static int ssim_bwd_scatter(const float* x, const float* y, const float* ab,
+template <typename T>
+static int ssim_bwd_scatter(const T* x, const T* y, const float* ab,
                             const float* ac, const float* atx, const float* aty,
                             const float* win, int H, int W, int Hout, int Wout,
-                            int K, int planes, double shift, float* dx,
-                            float* dy, cudaStream_t stream) {
+                            int K, int planes, double shift, T* dx,
+                            T* dy, cudaStream_t stream,
+                            const float* upx = nullptr,
+                            const float* upy = nullptr, int Hu = 0,
+                            int Wu = 0) {
   // the scatter's output grid is the full HxW frame, not the valid map
   const int th = ssim_tile_h(H, W, K);
   const int gx = (W + SCOL - 1) / SCOL;
@@ -967,8 +1103,9 @@ static int ssim_bwd_scatter(const float* x, const float* y, const float* ab,
   dim3 block(SCOL);
   dim3 grid(gx, gy, planes);
 #define FA_SCAT(KW, DY)                                                        \
-  ssim_bwd_scatter_kernel<KW, DY><<<grid, block, 0, stream>>>(                 \
-      x, y, ab, ac, atx, aty, dx, dy, win, H, W, Hout, Wout, (float)shift, th)
+  ssim_bwd_scatter_kernel<T, KW, DY><<<grid, block, 0, stream>>>(              \
+      x, y, ab, ac, atx, aty, dx, dy, win, H, W, Hout, Wout, (float)shift, th, \
+      upx, upy, Hu, Wu)
 #define FA_SCAT_KW(DY)                                                         \
   switch (K) {                                                                 \
     case 11: FA_SCAT(11, DY); break;                                           \
@@ -1173,12 +1310,12 @@ __global__ __launch_bounds__(GCOL) void gmsd_kernel(
 constexpr int GB_T = 32;   // downsampled-grid tile edge
 constexpr int GB_BY = 8;   // threads in y
 
-template <bool DOWN, bool NEED_DY>
+template <typename T, bool DOWN, bool NEED_DY>
 __global__ __launch_bounds__(GB_T * GB_BY) void gms_bwd_kernel(
-    const float* __restrict__ xp, const float* __restrict__ yp,
+    const T* __restrict__ xp, const T* __restrict__ yp,
     const double* __restrict__ g, double npix, int C,
     int H, int W, int Hd, int Wd, int Hout, int Wout, float Tc, float eps,
-    float* __restrict__ dx, float* __restrict__ dy) {
+    T* __restrict__ dx, T* __restrict__ dy) {
   constexpr int SS = GB_T + 4;   // staged edge: 2-pixel halo each side
   constexpr int SG = GB_T + 2;   // coefficient-map edge: 2 above/left
   __shared__ float s_x[SS][SS];
@@ -1204,12 +1341,14 @@ __global__ __launch_bounds__(GB_T * GB_BY) void gms_bwd_kernel(
     if (gy >= 0 && gy < Hd && gx >= 0 && gx < Wd) {
       if (DOWN) {
         const long o = plane_off + static_cast<long>(2 * gy) * W + 2 * gx;
-        xv = 0.25f * (xp[o] + xp[o + 1] + xp[o + W] + xp[o + W + 1]);
-        yv = 0.25f * (yp[o] + yp[o + 1] + yp[o + W] + yp[o + W + 1]);
+        xv = 0.25f * (Ld<T>::get(xp, o) + Ld<T>::get(xp, o + 1) +
+                      Ld<T>::get(xp, o + W) + Ld<T>::get(xp, o + W + 1));
+        yv = 0.25f * (Ld<T>::get(yp, o) + Ld<T>::get(yp, o + 1) +
+                      Ld<T>::get(yp, o + W) + Ld<T>::get(yp, o + W + 1));
       } else {
         const long o = plane_off + static_cast<long>(gy) * W + gx;
-        xv = xp[o];
-        yv = yp[o];
+        xv = Ld<T>::get(xp, o);
+        yv = Ld<T>::get(yp, o);
       }
     }
     s_x[r][c] = xv;
@@ -1288,14 +1427,14 @@ __global__ __launch_bounds__(GB_T * GB_BY) void gms_bwd_kernel(
         for (int fc = 2 * j; fc < c_end; ++fc) {
           const bool in = fr < 2 * i + 2 && fc < 2 * j + 2;
           const long o = plane_off + static_cast<long>(fr) * W + fc;
-          if (dx) dx[o] = in ? 0.25f * d1 : 0.0f;
-          if (NEED_DY && dy) dy[o] = in ? 0.25f * d2 : 0.0f;
+          if (dx) St<T>::put(dx, o, in ? 0.25f * d1 : 0.0f);
+          if (NEED_DY && dy) St<T>::put(dy, o, in ? 0.25f * d2 : 0.0f);
         }
       }
     } else {
       const long o = plane_off + static_cast<long>(i) * W + j;
-      if (dx) dx[o] = d1;
-      if (NEED_DY && dy) dy[o] = d2;
+      if (dx) St<T>::put(dx, o, d1);
+      if (NEED_DY && dy) St<T>::put(dy, o, d2);
     }
   }
 }
@@ -1351,6 +1490,48 @@ __global__ void pool2_pair_kernel(const T* __restrict__ xs, const T* __restrict_
              Ld<T>::get(xs, o + W + 1)) / 4.0f;
     yd[i] = (((Ld<T>::get(ys, o) + Ld<T>::get(ys, o + 1)) + Ld<T>::get(ys, o + W)) +
              Ld<T>::get(ys, o + W + 1)) / 4.0f;
+  }
+}
+
+// Two output columns per thread from one 4-wide load per input row (float4
+// for float, uchar4 for uint8), on a (column-block, row, plane) grid: no
+// per-pixel 64-bit index divisions, half the load instructions. Needs
+// W % 4 == 0 and 16-/4-byte-aligned bases, which every pyramid level of a
+// frame with W % 2^scales == 0 satisfies; same sums, so the pyramid is
+// bit-identical. Worth 1-3% of a whole MS-SSIM call (7.23 -> 7.04 ms at
+// 4K x8 uint8); the flat kernel above remains for everything else.
+template <typename T> struct Ld4;
+template <> struct Ld4<float> {
+  __device__ static inline float4 get(const float* p, long i) {
+    return *reinterpret_cast<const float4*>(p + i);
+  }
+};
+template <> struct Ld4<unsigned char> {
+  __device__ static inline float4 get(const unsigned char* p, long i) {
+    const uchar4 v = *reinterpret_cast<const uchar4*>(p + i);
+    return make_float4(v.x, v.y, v.z, v.w);
+  }
+};
+
+template <typename T>
+__global__ void pool2_pair_vec_kernel(const T* __restrict__ xs, const T* __restrict__ ys,
+                                      float* __restrict__ xd, float* __restrict__ yd,
+                                      int H, int W, int Ho, int Wo) {
+  const int ox = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
+  if (ox >= Wo) return;
+  const int oy = blockIdx.y;
+  const long plane = blockIdx.z;
+  const long o = plane * H * W + static_cast<long>(2 * oy) * W + 2 * ox;
+  const long d = (plane * Ho + oy) * Wo + ox;
+  const bool two = ox + 1 < Wo;   // Wo odd: the last thread owns one column
+  #pragma unroll
+  for (int which = 0; which < 2; ++which) {
+    const T* s = which ? ys : xs;
+    float* dst = which ? yd : xd;
+    const float4 r0 = Ld4<T>::get(s, o);
+    const float4 r1 = Ld4<T>::get(s, o + W);
+    dst[d] = (((r0.x + r0.y) + r1.x) + r1.y) / 4.0f;
+    if (two) dst[d + 1] = (((r0.z + r0.w) + r1.z) + r1.w) / 4.0f;
   }
 }
 
@@ -1441,6 +1622,136 @@ static int ms_levels(int H, int W, int K, int M, int planes, MsLevel* lv,
 }
 
 constexpr int MS_MAX_SCALES = 16;
+
+// One 2x2 floor-mode pool of an (x, y) pair of [planes][H][W] planes into
+// float32 [planes][H/2][W/2]: the vector kernel when the layout allows it,
+// the flat one otherwise. Shared by the inference pyramid and the
+// differentiable MS-SSIM's forward.
+static int pool2_launch(const void* cx, const void* cy, int cdt, int planes,
+                        int H, int W, float* xd, float* yd, int nsm,
+                        cudaStream_t st) {
+  const int Ho = H / 2, Wo = W / 2;
+  if (Ho <= 0 || Wo <= 0) return FA_E_SHAPE;
+  const long total = static_cast<long>(planes) * Ho * Wo;
+  const uintptr_t align = (cdt == FA_F32) ? 16 : 4;
+  const bool vec = (cdt == FA_F32 || cdt == FA_U8) && W % 4 == 0 &&
+                   reinterpret_cast<uintptr_t>(cx) % align == 0 &&
+                   reinterpret_cast<uintptr_t>(cy) % align == 0;
+  if (vec && Ho <= 65535 && planes <= 65535) {
+    dim3 pgrid((Wo / 2 + 127) / 128, Ho, planes);
+    if (cdt == FA_F32) {
+      pool2_pair_vec_kernel<float><<<pgrid, 128, 0, st>>>(
+          static_cast<const float*>(cx), static_cast<const float*>(cy),
+          xd, yd, H, W, Ho, Wo);
+    } else {
+      pool2_pair_vec_kernel<unsigned char><<<pgrid, 128, 0, st>>>(
+          static_cast<const unsigned char*>(cx),
+          static_cast<const unsigned char*>(cy), xd, yd, H, W, Ho, Wo);
+    }
+  } else {
+    const int blocks = static_cast<int>(
+        std::min<long>((total + 255) / 256, static_cast<long>(nsm) * 16));
+    FA_DISPATCH(cdt, {
+      pool2_pair_kernel<scalar_t><<<blocks, 256, 0, st>>>(
+          static_cast<const scalar_t*>(cx), static_cast<const scalar_t*>(cy),
+          xd, yd, H, W, Ho, Wo, total);
+    })
+  }
+  FA_LAUNCH_CHECK();
+  return FA_OK;
+}
+
+// --------------------------------------------------------------------------
+// RGB -> luma, with the border crop folded in
+//
+// The super-resolution reporting convention (Y-PSNR / Y-SSIM on a cropped
+// frame) used to cost five full-frame torch kernels per input -- a widening
+// cast, three scaled channel slices summed pairwise, the offset -- plus a
+// contiguous copy of the cropped view, all before the metric itself ran. At
+// 4K x8 that was 25x the cost of the PSNR it fed. Here both frames go through
+// one launch that reads each RGB pixel once, straight out of the (strided,
+// cropped) view, and writes the contiguous luma plane the metric kernels take.
+//
+// The arithmetic is torch's, operation for operation and rounding for
+// rounding -- ((cr*r + cg*g) + cb*b) + off, each step rounded in the working
+// dtype, no FMA contraction -- so the plane is bit-identical to what
+// functional.rgb_to_luma produces.
+// --------------------------------------------------------------------------
+
+template <typename O> struct LumaOp;
+template <> struct LumaOp<float> {
+  template <typename T>
+  __device__ static inline float ld(const T* p, long i) { return Ld<T>::get(p, i); }
+  __device__ static inline float mul(float a, float b) { return __fmul_rn(a, b); }
+  __device__ static inline float add(float a, float b) { return __fadd_rn(a, b); }
+};
+template <> struct LumaOp<double> {
+  template <typename T>
+  __device__ static inline double ld(const T* p, long i) { return Ld<T>::getd(p, i); }
+  __device__ static inline double mul(double a, double b) { return __dmul_rn(a, b); }
+  __device__ static inline double add(double a, double b) { return __dadd_rn(a, b); }
+};
+
+template <typename T, typename O>
+__global__ void luma_pair_kernel(const T* __restrict__ xs, const T* __restrict__ ys,
+                                 O* __restrict__ xd, O* __restrict__ yd,
+                                 int Hc, int Wc, long sN, long sC, long sH,
+                                 O cr, O cg, O cb, O off, int has_off) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= Wc) return;
+  const int row = blockIdx.y;
+  const int n = blockIdx.z;
+  const long i = static_cast<long>(n) * sN + static_cast<long>(row) * sH + col;
+  const long o = (static_cast<long>(n) * Hc + row) * Wc + col;
+  using Op = LumaOp<O>;
+  #pragma unroll
+  for (int which = 0; which < 2; ++which) {
+    const T* s = which ? ys : xs;
+    O v = Op::add(Op::add(Op::mul(cr, Op::ld(s, i)), Op::mul(cg, Op::ld(s, i + sC))),
+                  Op::mul(cb, Op::ld(s, i + 2 * sC)));
+    if (has_off) v = Op::add(v, off);
+    (which ? yd : xd)[o] = v;
+  }
+}
+
+// Luma and the pixel reduction in one pass: Y-PSNR / Y-MSE / Y-L1 straight
+// off the cropped RGB view, with no luma plane in memory at all. Each luma
+// value is luma_pair_kernel's (same rounding sequence) and each term is
+// pixel_kernel's on it, so the result matches luma-then-reduce up to the
+// order the float-float accumulator folds the terms in. Blocks walk whole
+// rows (block b takes rows b, b + bpi, ...), so there is no per-pixel index
+// division.
+template <typename T, int OP>
+__global__ void luma_pixel_kernel(const T* __restrict__ xs, const T* __restrict__ ys,
+                                  double* __restrict__ partial, int Hc, int Wc,
+                                  long sN, long sC, long sH, float cr, float cg,
+                                  float cb, float off, int has_off, float param,
+                                  int blocks_per_image, int img0) {
+  __shared__ double warp_sums[32];
+  const int img = img0 + static_cast<int>(blockIdx.y);
+  using Op = LumaOp<float>;
+  float thi = 0.0f, tlo = 0.0f;
+  for (int row = blockIdx.x; row < Hc; row += blocks_per_image) {
+    const long rbase = static_cast<long>(img) * sN + static_cast<long>(row) * sH;
+    for (int col = threadIdx.x; col < Wc; col += blockDim.x) {
+      const long i = rbase + col;
+      float lx = Op::add(Op::add(Op::mul(cr, Ld<T>::get(xs, i)),
+                                 Op::mul(cg, Ld<T>::get(xs, i + sC))),
+                         Op::mul(cb, Ld<T>::get(xs, i + 2 * sC)));
+      float ly = Op::add(Op::add(Op::mul(cr, Ld<T>::get(ys, i)),
+                                 Op::mul(cg, Ld<T>::get(ys, i + sC))),
+                         Op::mul(cb, Ld<T>::get(ys, i + 2 * sC)));
+      if (has_off) {
+        lx = Op::add(lx, off);
+        ly = Op::add(ly, off);
+      }
+      two_sum_acc(thi, tlo, pix_term<OP, float>(lx - ly, param));
+    }
+  }
+  const double s = block_reduce_sum(
+      static_cast<double>(thi) + static_cast<double>(tlo), warp_sums);
+  if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
+}
 
 }  // namespace fa
 
@@ -1557,6 +1868,36 @@ FA_API int fa_cuda_pixel_reduce(const void* a, const void* b, int dtype,
       done = true;
     }
   }
+
+  // half / bfloat16, 8 to a 16-byte load: same alignment rules as above
+#define FA_PIX_V8(OP)                                                          \
+  for (int64_t i0 = 0; i0 < n_images; i0 += kMaxGridY) {                       \
+    dim3 grid(bpi, static_cast<unsigned>(std::min(kMaxGridY, n_images - i0))); \
+    pixel_kernel_v8<SC16, OP><<<grid, threads, 0, st>>>(                       \
+        reinterpret_cast<const uint4*>(a), reinterpret_cast<const uint4*>(b),  \
+        partial, n_vec, tail, static_cast<const SC16*>(a),                     \
+        static_cast<const SC16*>(b), n_per_image, p, bpi,                      \
+        static_cast<int>(i0));                                                 \
+  }
+  if (!done && (dtype == FA_F16 || dtype == FA_BF16) &&
+      (n_per_image % 8 == 0 || n_images == 1)) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    if (pa % 16 == 0 && pb % 16 == 0) {
+      const long n_vec = static_cast<long>(n_per_image / 8);
+      const long tail = n_vec * 8;
+      if (dtype == FA_F16) {
+        using SC16 = half_t;
+        FA_PIX_DISPATCH(FA_PIX_V8);
+      } else {
+        using SC16 = bf16_t;
+        FA_PIX_DISPATCH(FA_PIX_V8);
+      }
+      FA_LAUNCH_CHECK();
+      done = true;
+    }
+  }
+#undef FA_PIX_V8
 
 // Hoisted out of the dispatch macro below: a preprocessor directive may not
 // appear inside a macro's argument list.
@@ -1827,15 +2168,9 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
     if (i) {
       float* xd = pyr + lv[i].off;
       float* yd = xd + static_cast<long>(planes) * lv[i].H * lv[i].W;
-      const long total = static_cast<long>(planes) * lv[i].H * lv[i].W;
-      const int blocks = static_cast<int>(
-          std::min<long>((total + 255) / 256, static_cast<long>(nsm) * 16));
-      FA_DISPATCH(cdt, {
-        pool2_pair_kernel<scalar_t><<<blocks, 256, 0, st>>>(
-            static_cast<const scalar_t*>(cx), static_cast<const scalar_t*>(cy),
-            xd, yd, lv[i - 1].H, lv[i - 1].W, lv[i].H, lv[i].W, total);
-      })
-      FA_LAUNCH_CHECK();
+      const int rp = pool2_launch(cx, cy, cdt, planes, lv[i - 1].H, lv[i - 1].W,
+                                  xd, yd, nsm, st);
+      if (rp != FA_OK) return rp;
       cx = xd;
       cy = yd;
       cdt = FA_F32;
@@ -1868,13 +2203,25 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
 // once per training step.
 // --------------------------------------------------------------------------
 
-FA_API int fa_cuda_ssim_backward(const float* x, const float* y,
+// The differentiable kernels take the floating dtypes autograd can hand them
+// (half, bfloat16, float32): the moments are formed in float32 either way, so
+// a half input is read as-is instead of being cast to a float32 copy first,
+// and its gradient is written straight back in half.
+#define FA_DISPATCH_GRAD(CODE, ...)                                            \
+  switch (CODE) {                                                              \
+    case FA_F16:  { using scalar_t = half_t; __VA_ARGS__ } break;              \
+    case FA_BF16: { using scalar_t = bf16_t; __VA_ARGS__ } break;              \
+    case FA_F32:  { using scalar_t = float;  __VA_ARGS__ } break;              \
+    default: return FA_E_DTYPE;                                                \
+  }
+
+FA_API int fa_cuda_ssim_backward(const void* x, const void* y, int dtype,
                                  const float* dL_dmap,
                                  const float* grad_scalar,
                                  const float* win, int K,
                                  int N, int C, int H, int W,
                                  double shift, double C1, double C2,
-                                 float* aux, float* dx, float* dy,
+                                 float* aux, void* dx, void* dy,
                                  int device, void* stream) {
   if (!x || !y || !win || !aux) return FA_E_ARG;
   if (!dx && !dy) return FA_E_ARG;
@@ -1905,24 +2252,29 @@ FA_API int fa_cuda_ssim_backward(const float* x, const float* y,
     dim3 block(SCOL);
     dim3 grid(gx, gy, planes);
 #define FA_PREP(KW)                                                            \
-  ssim_fused_kernel<float, MODE_PREP, KW><<<grid, block, 0, st>>>(             \
-      x, y, nullptr, nullptr, dL_dmap, grad_scalar, grad_norm, ab, ac, atx,    \
+  ssim_fused_kernel<scalar_t, MODE_PREP, KW><<<grid, block, 0, st>>>(          \
+      static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),        \
+      nullptr, nullptr, dL_dmap, grad_scalar, grad_norm, ab, ac, atx,          \
       aty, H, W, Hout, Wout, (float)shift, (float)C1, (float)C2, win, 0,       \
       nullptr, nullptr, nullptr, th)
-    switch (K) {
-      case 11: FA_PREP(11); break;
-      case 9:  FA_PREP(9);  break;
-      case 7:  FA_PREP(7);  break;
-      case 5:  FA_PREP(5);  break;
-      case 3:  FA_PREP(3);  break;
-      default: return FA_E_WINDOW;
-    }
+    FA_DISPATCH_GRAD(dtype, {
+      switch (K) {
+        case 11: FA_PREP(11); break;
+        case 9:  FA_PREP(9);  break;
+        case 7:  FA_PREP(7);  break;
+        case 5:  FA_PREP(5);  break;
+        case 3:  FA_PREP(3);  break;
+        default: return FA_E_WINDOW;
+      }
+      FA_LAUNCH_CHECK();
+      return ssim_bwd_scatter(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          ab, ac, atx, aty, win, H, W, Hout, Wout, K, planes, shift,
+          static_cast<scalar_t*>(dx), static_cast<scalar_t*>(dy), st);
+    })
 #undef FA_PREP
-    FA_LAUNCH_CHECK();
   }
-
-  return ssim_bwd_scatter(x, y, ab, ac, atx, aty, win, H, W, Hout, Wout, K,
-                          planes, shift, dx, dy, st);
+  return FA_E_INTERNAL;   // unreachable: every dispatch arm returns
 }
 
 // --------------------------------------------------------------------------
@@ -1935,16 +2287,18 @@ FA_API int fa_cuda_ssim_backward(const float* x, const float* y,
 // device->host syncs.
 // --------------------------------------------------------------------------
 
-FA_API int fa_cuda_ssim_cs_backward(const float* x, const float* y,
+FA_API int fa_cuda_ssim_cs_backward(const void* x, const void* y, int dtype,
                                     const float* gs, const float* gcs,
                                     const float* win, int K,
                                     int N, int C, int H, int W,
                                     double shift, double C1, double C2,
-                                    float* aux, float* dx, float* dy,
+                                    float* aux, void* dx, void* dy,
+                                    const float* up_dx, const float* up_dy,
                                     int device, void* stream) {
   if (!x || !y || !gs || !gcs || !win || !aux) return FA_E_ARG;
   if (!dx && !dy) return FA_E_ARG;
   if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return FA_E_SHAPE;
+  if ((up_dx && !dx) || (up_dy && !dy)) return FA_E_ARG;
   if (K < 3 || K > MAX_WIN) return FA_E_WINDOW;
   const int Hout = H - K + 1, Wout = W - K + 1;
   if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
@@ -1967,32 +2321,39 @@ FA_API int fa_cuda_ssim_cs_backward(const float* x, const float* y,
     dim3 block(SCOL);
     dim3 grid(gx, gy, planes);
 #define FA_PREP_CS(KW)                                                         \
-  ssim_fused_kernel<float, MODE_PREP_CS, KW><<<grid, block, 0, st>>>(          \
-      x, y, nullptr, nullptr, nullptr, nullptr, grad_norm, ab, ac, atx, aty,   \
+  ssim_fused_kernel<scalar_t, MODE_PREP_CS, KW><<<grid, block, 0, st>>>(       \
+      static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),        \
+      nullptr, nullptr, nullptr, nullptr, grad_norm, ab, ac, atx, aty,         \
       H, W, Hout, Wout, (float)shift, (float)C1, (float)C2, win, 0, nullptr,   \
       gs, gcs, th)
-    switch (K) {
-      case 11: FA_PREP_CS(11); break;
-      case 9:  FA_PREP_CS(9);  break;
-      case 7:  FA_PREP_CS(7);  break;
-      case 5:  FA_PREP_CS(5);  break;
-      case 3:  FA_PREP_CS(3);  break;
-      default: return FA_E_WINDOW;
-    }
+    FA_DISPATCH_GRAD(dtype, {
+      switch (K) {
+        case 11: FA_PREP_CS(11); break;
+        case 9:  FA_PREP_CS(9);  break;
+        case 7:  FA_PREP_CS(7);  break;
+        case 5:  FA_PREP_CS(5);  break;
+        case 3:  FA_PREP_CS(3);  break;
+        default: return FA_E_WINDOW;
+      }
+      FA_LAUNCH_CHECK();
+      return ssim_bwd_scatter(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          ab, ac, atx, aty, win, H, W, Hout, Wout, K, planes, shift,
+          static_cast<scalar_t*>(dx), static_cast<scalar_t*>(dy), st,
+          up_dx, up_dy, H / 2, W / 2);
+    })
 #undef FA_PREP_CS
-    FA_LAUNCH_CHECK();
   }
-
-  return ssim_bwd_scatter(x, y, ab, ac, atx, aty, win, H, W, Hout, Wout, K,
-                          planes, shift, dx, dy, st);
+  return FA_E_INTERNAL;   // unreachable: every dispatch arm returns
 }
 
-// d(per-image mean GMS)/d(x, y) for float32 input (ABI 2). g: N float64
-// upstream gradients on the device. dx / dy may each be null (not both).
-FA_API int fa_cuda_gms_backward(const float* x, const float* y,
+// d(per-image mean GMS)/d(x, y) (ABI 3: half / bfloat16 / float32 input, the
+// gradients written in the same dtype). g: N float64 upstream gradients on the
+// device. dx / dy may each be null (not both).
+FA_API int fa_cuda_gms_backward(const void* x, const void* y, int dtype,
                                 const double* g, int N, int C, int H, int W,
                                 double Tc, double eps, int downsample,
-                                float* dx, float* dy, int device, void* stream) {
+                                void* dx, void* dy, int device, void* stream) {
   if (!x || !y || !g) return FA_E_ARG;
   if (!dx && !dy) return FA_E_ARG;
   if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return FA_E_SHAPE;
@@ -2006,14 +2367,122 @@ FA_API int fa_cuda_gms_backward(const float* x, const float* y,
   dim3 block(GB_T, GB_BY);
   dim3 grid((Wd + GB_T - 1) / GB_T, (Hd + GB_T - 1) / GB_T, N * C);
 #define FA_GMSB(DOWN, DY)                                                      \
-  gms_bwd_kernel<DOWN, DY><<<grid, block, 0, st>>>(                            \
-      x, y, g, npix, C, H, W, Hd, Wd, Hout, Wout, (float)Tc, (float)eps, dx, dy)
-  if (downsample) {
-    if (dy) { FA_GMSB(true, true); } else { FA_GMSB(true, false); }
-  } else {
-    if (dy) { FA_GMSB(false, true); } else { FA_GMSB(false, false); }
-  }
+  gms_bwd_kernel<scalar_t, DOWN, DY><<<grid, block, 0, st>>>(                  \
+      static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), g,    \
+      npix, C, H, W, Hd, Wd, Hout, Wout, (float)Tc, (float)eps,                \
+      static_cast<scalar_t*>(dx), static_cast<scalar_t*>(dy))
+  FA_DISPATCH_GRAD(dtype, {
+    if (downsample) {
+      if (dy) { FA_GMSB(true, true); } else { FA_GMSB(true, false); }
+    } else {
+      if (dy) { FA_GMSB(false, true); } else { FA_GMSB(false, false); }
+    }
+  })
 #undef FA_GMSB
+  FA_LAUNCH_CHECK();
+  return FA_OK;
+}
+
+FA_API int fa_cuda_luma_pair(const void* x, const void* y, int dtype,
+                             int N, int Hc, int Wc,
+                             int64_t sN, int64_t sC, int64_t sH,
+                             double cr, double cg, double cb, double off,
+                             int out_dtype, void* out_x, void* out_y,
+                             int device, void* stream) {
+  if (!x || !y || !out_x || !out_y) return FA_E_ARG;
+  if (N <= 0 || Hc <= 0 || Wc <= 0) return FA_E_SHAPE;
+  if (N > 65535 || Hc > 65535) return FA_E_SHAPE;   // gridDim.y / .z
+  FA_DEVICE_SCOPE(device);
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  constexpr int TB = 256;
+  dim3 grid((Wc + TB - 1) / TB, Hc, N);
+  const int has_off = off != 0.0;
+  if (out_dtype == FA_F32) {
+    FA_DISPATCH(dtype, {
+      luma_pair_kernel<scalar_t, float><<<grid, TB, 0, st>>>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          static_cast<float*>(out_x), static_cast<float*>(out_y), Hc, Wc,
+          static_cast<long>(sN), static_cast<long>(sC), static_cast<long>(sH),
+          (float)cr, (float)cg, (float)cb, (float)off, has_off);
+    })
+  } else if (out_dtype == FA_F64) {
+    FA_DISPATCH(dtype, {
+      luma_pair_kernel<scalar_t, double><<<grid, TB, 0, st>>>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          static_cast<double*>(out_x), static_cast<double*>(out_y), Hc, Wc,
+          static_cast<long>(sN), static_cast<long>(sC), static_cast<long>(sH),
+          cr, cg, cb, off, has_off);
+    })
+  } else {
+    return FA_E_DTYPE;
+  }
+  FA_LAUNCH_CHECK();
+  return FA_OK;
+}
+
+FA_API int fa_cuda_luma_pixel_reduce(const void* x, const void* y, int dtype,
+                                     int N, int Hc, int Wc,
+                                     int64_t sN, int64_t sC, int64_t sH,
+                                     double cr, double cg, double cb, double off,
+                                     int op, double param, double psnr_bias,
+                                     double* partial, int bpi,
+                                     double* out_per_image, double* out_total,
+                                     double* out_psnr_per_image,
+                                     double* out_psnr_total,
+                                     int device, void* stream) {
+  if (!x || !y || !partial) return FA_E_ARG;
+  if (op < 0 || op > 3) return FA_E_OP;
+  if (N <= 0 || Hc <= 0 || Wc <= 0 || bpi <= 0) return FA_E_SHAPE;
+  FA_DEVICE_SCOPE(device);
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  constexpr int64_t kMaxGridY = 65535;
+  const int has_off = off != 0.0;
+#define FA_LPIX(OP)                                                            \
+  for (int64_t i0 = 0; i0 < N; i0 += kMaxGridY) {                              \
+    dim3 grid(bpi, static_cast<unsigned>(std::min<int64_t>(kMaxGridY, N - i0)));\
+    luma_pixel_kernel<scalar_t, OP><<<grid, 256, 0, st>>>(                     \
+        static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),      \
+        partial, Hc, Wc, static_cast<long>(sN), static_cast<long>(sC),         \
+        static_cast<long>(sH), (float)cr, (float)cg, (float)cb, (float)off,    \
+        has_off, (float)param, bpi, static_cast<int>(i0));                     \
+  }
+  FA_DISPATCH(dtype, {
+    switch (op) {
+      case FA_OP_MSE:   FA_LPIX(FA_OP_MSE);   break;
+      case FA_OP_L1:    FA_LPIX(FA_OP_L1);    break;
+      case FA_OP_CHARB: FA_LPIX(FA_OP_CHARB); break;
+      default:          FA_LPIX(FA_OP_HUBER); break;
+    }
+  })
+#undef FA_LPIX
+  FA_LAUNCH_CHECK();
+  const double per = static_cast<double>(Hc) * Wc;
+  return finalize(partial, N, bpi, per, per * N, psnr_bias, out_per_image,
+                  out_total, out_psnr_per_image, out_psnr_total, st);
+}
+
+FA_API int fa_cuda_pool2_pair(const void* x, const void* y, int dtype,
+                              int planes, int H, int W, float* out_x,
+                              float* out_y, int device, void* stream) {
+  if (!x || !y || !out_x || !out_y) return FA_E_ARG;
+  if (planes <= 0 || H < 2 || W < 2) return FA_E_SHAPE;
+  FA_DEVICE_SCOPE(device);
+  return pool2_launch(x, y, dtype, planes, H, W, out_x, out_y,
+                      sm_count(device), static_cast<cudaStream_t>(stream));
+}
+
+FA_API int fa_cuda_blur_same(const float* src, float* dst, int planes, int H,
+                             int W, const float* taps, int K, int device,
+                             void* stream) {
+  if (!src || !dst || !taps) return FA_E_ARG;
+  if (planes <= 0 || H <= 0 || W <= 0) return FA_E_SHAPE;
+  if (planes > 65535) return FA_E_SHAPE;   // gridDim.z
+  if (K != 11) return FA_E_WINDOW;          // SSIMULACRA 2's sigma = 1.5
+  FA_DEVICE_SCOPE(device);
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  const int th = ssim_tile_h(H, W, K);
+  dim3 grid((W + SCOL - 1) / SCOL, (H + th - 1) / th, planes);
+  blur_same_kernel<11><<<grid, SCOL, 0, st>>>(src, dst, taps, H, W, th);
   FA_LAUNCH_CHECK();
   return FA_OK;
 }
