@@ -810,7 +810,14 @@ __global__ __launch_bounds__(SCOL, 4) void ssim_bwd_scatter_kernel(
     const float* __restrict__ mtx, const float* __restrict__ mty,
     T* __restrict__ dx, T* __restrict__ dy,
     const float* __restrict__ win,
-    int H, int W, int Hout, int Wout, float shift, int tile_h) {
+    int H, int W, int Hout, int Wout, float shift, int tile_h,
+    const float* __restrict__ upx, const float* __restrict__ upy,
+    int Hu, int Wu) {
+  // upx / upy (may be null): the gradient w.r.t. the next-coarser pyramid
+  // level, [planes][Hu][Wu] with Hu = H/2, Wu = W/2 (floor). Each pixel adds
+  // a quarter of its 2x2 parent's -- avg_pool2d's adjoint -- so the MS-SSIM
+  // backward needs no separate pool-backward pass, full-resolution temporary,
+  // or accumulate. Rows/columns floor-mode pooling dropped get nothing.
 
   constexpr int NP = NEED_DY ? 4 : 3;
   constexpr int HALO_K = KW - 1;
@@ -896,10 +903,24 @@ __global__ __launch_bounds__(SCOL, 4) void ssim_bwd_scatter_kernel(
       const float yv = Ld<T>::get(yp, o) - shift;
       const float P1 = acc[0];
       const float P2 = acc[1];
+      float gx = 2.0f * xv * P1 + yv * P2 + acc[2];
+      float gy = NEED_DY ? 2.0f * yv * P1 + xv * P2 + acc[3] : 0.0f;
+      if (upx || upy) {
+        const int pr = (tile_y + r - HALO_K) >> 1;
+        const int pc = (tile_x + tx) >> 1;
+        if (pr < Hu && pc < Wu) {
+          const long u = static_cast<long>(plane) * Hu * Wu +
+                         static_cast<long>(pr) * Wu + pc;
+          // g / 4, as avg_pool2d_backward forms it; then the same add the
+          // autograd graph's accumulation performed
+          if (upx) gx = gx + upx[u] / 4.0f;
+          if (NEED_DY && upy) gy = gy + upy[u] / 4.0f;
+        }
+      }
       // formed in float32 and rounded once into the input dtype: what the
       // portable chain's float32 cast and its backward hand back
-      if (dx) St<T>::put(dx, o, 2.0f * xv * P1 + yv * P2 + acc[2]);
-      if (NEED_DY && dy) St<T>::put(dy, o, 2.0f * yv * P1 + xv * P2 + acc[3]);
+      if (dx) St<T>::put(dx, o, gx);
+      if (NEED_DY && dy) St<T>::put(dy, o, gy);
     }
   }
 }
@@ -1000,7 +1021,10 @@ static int ssim_bwd_scatter(const T* x, const T* y, const float* ab,
                             const float* ac, const float* atx, const float* aty,
                             const float* win, int H, int W, int Hout, int Wout,
                             int K, int planes, double shift, T* dx,
-                            T* dy, cudaStream_t stream) {
+                            T* dy, cudaStream_t stream,
+                            const float* upx = nullptr,
+                            const float* upy = nullptr, int Hu = 0,
+                            int Wu = 0) {
   // the scatter's output grid is the full HxW frame, not the valid map
   const int th = ssim_tile_h(H, W, K);
   const int gx = (W + SCOL - 1) / SCOL;
@@ -1008,8 +1032,9 @@ static int ssim_bwd_scatter(const T* x, const T* y, const float* ab,
   dim3 block(SCOL);
   dim3 grid(gx, gy, planes);
 #define FA_SCAT(KW, DY)                                                        \
-  ssim_bwd_scatter_kernel<T, KW, DY><<<grid, block, 0, stream>>>(                 \
-      x, y, ab, ac, atx, aty, dx, dy, win, H, W, Hout, Wout, (float)shift, th)
+  ssim_bwd_scatter_kernel<T, KW, DY><<<grid, block, 0, stream>>>(              \
+      x, y, ab, ac, atx, aty, dx, dy, win, H, W, Hout, Wout, (float)shift, th, \
+      upx, upy, Hu, Wu)
 #define FA_SCAT_KW(DY)                                                         \
   switch (K) {                                                                 \
     case 11: FA_SCAT(11, DY); break;                                           \
@@ -1527,6 +1552,44 @@ static int ms_levels(int H, int W, int K, int M, int planes, MsLevel* lv,
 
 constexpr int MS_MAX_SCALES = 16;
 
+// One 2x2 floor-mode pool of an (x, y) pair of [planes][H][W] planes into
+// float32 [planes][H/2][W/2]: the vector kernel when the layout allows it,
+// the flat one otherwise. Shared by the inference pyramid and the
+// differentiable MS-SSIM's forward.
+static int pool2_launch(const void* cx, const void* cy, int cdt, int planes,
+                        int H, int W, float* xd, float* yd, int nsm,
+                        cudaStream_t st) {
+  const int Ho = H / 2, Wo = W / 2;
+  if (Ho <= 0 || Wo <= 0) return FA_E_SHAPE;
+  const long total = static_cast<long>(planes) * Ho * Wo;
+  const uintptr_t align = (cdt == FA_F32) ? 16 : 4;
+  const bool vec = (cdt == FA_F32 || cdt == FA_U8) && W % 4 == 0 &&
+                   reinterpret_cast<uintptr_t>(cx) % align == 0 &&
+                   reinterpret_cast<uintptr_t>(cy) % align == 0;
+  if (vec && Ho <= 65535 && planes <= 65535) {
+    dim3 pgrid((Wo / 2 + 127) / 128, Ho, planes);
+    if (cdt == FA_F32) {
+      pool2_pair_vec_kernel<float><<<pgrid, 128, 0, st>>>(
+          static_cast<const float*>(cx), static_cast<const float*>(cy),
+          xd, yd, H, W, Ho, Wo);
+    } else {
+      pool2_pair_vec_kernel<unsigned char><<<pgrid, 128, 0, st>>>(
+          static_cast<const unsigned char*>(cx),
+          static_cast<const unsigned char*>(cy), xd, yd, H, W, Ho, Wo);
+    }
+  } else {
+    const int blocks = static_cast<int>(
+        std::min<long>((total + 255) / 256, static_cast<long>(nsm) * 16));
+    FA_DISPATCH(cdt, {
+      pool2_pair_kernel<scalar_t><<<blocks, 256, 0, st>>>(
+          static_cast<const scalar_t*>(cx), static_cast<const scalar_t*>(cy),
+          xd, yd, H, W, Ho, Wo, total);
+    })
+  }
+  FA_LAUNCH_CHECK();
+  return FA_OK;
+}
+
 // --------------------------------------------------------------------------
 // RGB -> luma, with the border crop folded in
 //
@@ -2034,34 +2097,9 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
     if (i) {
       float* xd = pyr + lv[i].off;
       float* yd = xd + static_cast<long>(planes) * lv[i].H * lv[i].W;
-      const long total = static_cast<long>(planes) * lv[i].H * lv[i].W;
-      const int blocks = static_cast<int>(
-          std::min<long>((total + 255) / 256, static_cast<long>(nsm) * 16));
-      const int pW = lv[i - 1].W;
-      const uintptr_t align = (cdt == FA_F32) ? 16 : 4;
-      const bool vec = (cdt == FA_F32 || cdt == FA_U8) && pW % 4 == 0 &&
-                       reinterpret_cast<uintptr_t>(cx) % align == 0 &&
-                       reinterpret_cast<uintptr_t>(cy) % align == 0;
-      if (vec && lv[i].H <= 65535 && planes <= 65535) {
-        dim3 pgrid((lv[i].W / 2 + 127) / 128, lv[i].H, planes);
-        if (cdt == FA_F32) {
-          pool2_pair_vec_kernel<float><<<pgrid, 128, 0, st>>>(
-              static_cast<const float*>(cx), static_cast<const float*>(cy),
-              xd, yd, lv[i - 1].H, pW, lv[i].H, lv[i].W);
-        } else {
-          pool2_pair_vec_kernel<unsigned char><<<pgrid, 128, 0, st>>>(
-              static_cast<const unsigned char*>(cx),
-              static_cast<const unsigned char*>(cy),
-              xd, yd, lv[i - 1].H, pW, lv[i].H, lv[i].W);
-        }
-      } else {
-        FA_DISPATCH(cdt, {
-          pool2_pair_kernel<scalar_t><<<blocks, 256, 0, st>>>(
-              static_cast<const scalar_t*>(cx), static_cast<const scalar_t*>(cy),
-              xd, yd, lv[i - 1].H, lv[i - 1].W, lv[i].H, lv[i].W, total);
-        })
-      }
-      FA_LAUNCH_CHECK();
+      const int rp = pool2_launch(cx, cy, cdt, planes, lv[i - 1].H, lv[i - 1].W,
+                                  xd, yd, nsm, st);
+      if (rp != FA_OK) return rp;
       cx = xd;
       cy = yd;
       cdt = FA_F32;
@@ -2184,10 +2222,12 @@ FA_API int fa_cuda_ssim_cs_backward(const void* x, const void* y, int dtype,
                                     int N, int C, int H, int W,
                                     double shift, double C1, double C2,
                                     float* aux, void* dx, void* dy,
+                                    const float* up_dx, const float* up_dy,
                                     int device, void* stream) {
   if (!x || !y || !gs || !gcs || !win || !aux) return FA_E_ARG;
   if (!dx && !dy) return FA_E_ARG;
   if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return FA_E_SHAPE;
+  if ((up_dx && !dx) || (up_dy && !dy)) return FA_E_ARG;
   if (K < 3 || K > MAX_WIN) return FA_E_WINDOW;
   const int Hout = H - K + 1, Wout = W - K + 1;
   if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
@@ -2228,7 +2268,8 @@ FA_API int fa_cuda_ssim_cs_backward(const void* x, const void* y, int dtype,
       return ssim_bwd_scatter(
           static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
           ab, ac, atx, aty, win, H, W, Hout, Wout, K, planes, shift,
-          static_cast<scalar_t*>(dx), static_cast<scalar_t*>(dy), st);
+          static_cast<scalar_t*>(dx), static_cast<scalar_t*>(dy), st,
+          up_dx, up_dy, H / 2, W / 2);
     })
 #undef FA_PREP_CS
   }
@@ -2347,6 +2388,16 @@ FA_API int fa_cuda_luma_pixel_reduce(const void* x, const void* y, int dtype,
   const double per = static_cast<double>(Hc) * Wc;
   return finalize(partial, N, bpi, per, per * N, psnr_bias, out_per_image,
                   out_total, out_psnr_per_image, out_psnr_total, st);
+}
+
+FA_API int fa_cuda_pool2_pair(const void* x, const void* y, int dtype,
+                              int planes, int H, int W, float* out_x,
+                              float* out_y, int device, void* stream) {
+  if (!x || !y || !out_x || !out_y) return FA_E_ARG;
+  if (planes <= 0 || H < 2 || W < 2) return FA_E_SHAPE;
+  FA_DEVICE_SCOPE(device);
+  return pool2_launch(x, y, dtype, planes, H, W, out_x, out_y,
+                      sm_count(device), static_cast<cudaStream_t>(stream));
 }
 
 FA_API int fa_cuda_gmsd_workspace(int H, int W, int downsample, int* out_bpp) {

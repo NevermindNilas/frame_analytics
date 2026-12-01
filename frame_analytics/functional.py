@@ -900,6 +900,60 @@ class _FusedSSIMCS(torch.autograd.Function):
                 None, None, None, None)
 
 
+class _FusedMSSSIM(torch.autograd.Function):
+    """Differentiable native MS-SSIM pyramid: per-level ``(ssim, cs)`` means.
+
+    Returns two ``(M, N*C)`` float64 tensors. Same arithmetic as chaining
+    ``avg_pool2d`` and :class:`_FusedSSIMCS` per level, but one autograd node
+    for the whole pyramid, so the backward can run coarse-to-fine and fold
+    each level's pool adjoint (a quarter of the parent's gradient) straight
+    into the next-finer scatter. Chained, that was a separate
+    ``avg_pool2d_backward`` writing a full-size temporary at every level plus
+    an accumulate into the finer gradient -- a third of the whole loss step at
+    1080p x8. The pyramid itself comes from the native pool kernel, which sums
+    in avg_pool2d's order, so the levels are the chained path's bit for bit.
+    """
+
+    @staticmethod
+    def forward(ctx, x, y, win, shift, C1, C2, M):
+        from . import backend
+
+        xs, ys, s_all, cs_all = [x], [y], [], []
+        for i in range(M):
+            if i:
+                px, py = backend.pool2_pair(xs[-1], ys[-1])
+                xs.append(px)
+                ys.append(py)
+            s, cs = backend.ssim_cs_forward(xs[i], ys[i], win, shift, C1, C2)
+            s_all.append(s)
+            cs_all.append(cs)
+        # Every level is kept, as the chained path kept them: releasing them
+        # level by level during the backward would break retain_graph=True.
+        ctx.save_for_backward(win, *xs, *ys)
+        ctx.consts = (shift, C1, C2, M)
+        return torch.stack(s_all), torch.stack(cs_all)
+
+    @staticmethod
+    def backward(ctx, g_s, g_cs):
+        from . import backend
+
+        _reject_double_backward()
+        win, *levels = ctx.saved_tensors
+        shift, C1, C2, M = ctx.consts
+        xs, ys = levels[:M], levels[M:]
+        need_dx = ctx.needs_input_grad[0]
+        need_dy = ctx.needs_input_grad[1]
+        if not (need_dx or need_dy):
+            return (None,) * 7
+        dx = dy = None
+        for i in range(M - 1, -1, -1):
+            dx, dy = backend.ssim_cs_backward(
+                xs[i], ys[i], g_s[i], g_cs[i], win, shift, C1, C2,
+                need_dx, need_dy, up_dx=dx, up_dy=dy)
+        return (dx if need_dx else None, dy if need_dy else None,
+                None, None, None, None, None)
+
+
 def _ssim_cs_pair(x4, y4, win, wdt, shift, C1, C2, backend_hint):
     """``(ssim, cs)``, each ``(N, C)``, from whichever backend can serve it."""
     backend = _sys.modules.get("frame_analytics.backend")
@@ -1005,20 +1059,34 @@ def ms_ssim(
         if fast is not None:
             return fast
 
-    cx, cy = x4, y4
-    terms = []
-    for i, wi in enumerate(w):
-        if i:
-            # Scale 0 is served straight from uint8 -- that is where most of
-            # the bandwidth is -- so the conversion only happens here, folded
-            # into the first pooling.
-            if cx.dtype != wdt:
-                pool = _maybe_compile(_cast_pool2, "cast_pool2")
-                cx, cy = pool(cx, wdt), pool(cy, wdt)
-            else:
-                cx, cy = F.avg_pool2d(cx, 2), F.avg_pool2d(cy, 2)
-        s, cs = _ssim_cs_pair(cx, cy, win, wdt, shift, C1, C2, backend_hint)
-        terms.append(s if i == len(w) - 1 else cs)
+    fused = None
+    if (backend_hint != "torch" and wdt == torch.float32
+            and (x4.requires_grad or y4.requires_grad) and torch.is_grad_enabled()):
+        backend = _sys.modules.get("frame_analytics.backend")
+        if backend is None:
+            from . import backend
+        if backend.ssim_cs_autograd_available(x4, y4, win_size):
+            # the whole differentiable pyramid as one autograd node
+            s_all, cs_all = _FusedMSSSIM.apply(x4, y4, win, shift, C1, C2, len(w))
+            fused = torch.cat([cs_all[:-1], s_all[-1:]]).view(
+                len(w), x4.shape[0], x4.shape[1])
+
+    if fused is None:
+        cx, cy = x4, y4
+        terms = []
+        for i, wi in enumerate(w):
+            if i:
+                # Scale 0 is served straight from uint8 -- that is where most
+                # of the bandwidth is -- so the conversion only happens here,
+                # folded into the first pooling.
+                if cx.dtype != wdt:
+                    pool = _maybe_compile(_cast_pool2, "cast_pool2")
+                    cx, cy = pool(cx, wdt), pool(cy, wdt)
+                else:
+                    cx, cy = F.avg_pool2d(cx, 2), F.avg_pool2d(cy, 2)
+            s, cs = _ssim_cs_pair(cx, cy, win, wdt, shift, C1, C2, backend_hint)
+            terms.append(s if i == len(w) - 1 else cs)
+        fused = torch.stack(terms)
 
     # One stacked power and one product, rather than a clamp/pow/multiply per
     # scale: these are (N, C) tensors, so every one of those was a kernel
@@ -1028,7 +1096,7 @@ def ms_ssim(
     # real; every implementation in circulation clamps the same way, and it
     # only ever engages on anti-correlated content, where the factor is meant
     # to be ~0 anyway.
-    stacked = torch.stack(terms).clamp_min(0.0)
+    stacked = fused.clamp_min(0.0)
     per_plane = stacked.pow(_ms_weights(w, x4.device)).prod(dim=0)
 
     per_image = per_plane.mean(dim=1)           # channels averaged after the product

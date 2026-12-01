@@ -203,6 +203,26 @@ def test_half_precision_native_backward(dt, fn, wrt):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_ms_ssim_fused_pyramid_backward_retain_graph():
+    """The whole-pyramid autograd node folds each level's pool adjoint into
+    the next-finer scatter; a retained graph must replay it identically, and
+    odd level sizes (floor-mode pooling drops a row/column) must match the
+    portable chain."""
+    torch.manual_seed(1)
+    x0 = torch.rand(1, 3, 181, 203, device="cuda")
+    y0 = (x0 + 0.05 * torch.randn_like(x0)).clamp(0, 1)
+    x = x0.clone().requires_grad_(True)
+    loss = 1 - fa.ms_ssim(x, y0, data_range=1.0)
+    g1, = torch.autograd.grad(loss, x, retain_graph=True)
+    g2, = torch.autograd.grad(loss, x)
+    assert torch.equal(g1, g2)
+    xr = x0.clone().requires_grad_(True)
+    (1 - fa.ms_ssim(xr, y0, data_range=1.0, backend_hint="torch")).backward()
+    rel = (xr.grad - g1).abs().max().item() / xr.grad.abs().max().item()
+    assert rel < 2e-4, f"{rel:.2e}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_ms_ssim_backward_matches_finite_differences():
     """Independent check against the float64 forward, not against autograd."""
     rng = np.random.default_rng(2)

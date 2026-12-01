@@ -815,7 +815,14 @@ def ssim_cs_forward(x, y, win, shift, C1, C2):
                          shift, C1, C2)
 
 
-def ssim_cs_backward(x, y, gs, gcs, win, shift, C1, C2, need_dx, need_dy):
+def ssim_cs_backward(x, y, gs, gcs, win, shift, C1, C2, need_dx, need_dy,
+                     up_dx=None, up_dy=None):
+    """``(dx, dy)`` of the per-plane ``(ssim, cs)`` means.
+
+    ``up_dx`` / ``up_dy``: optional float32 gradients w.r.t. the next-coarser
+    MS-SSIM level (``x`` pooled 2x2); the kernel adds their avg_pool2d
+    adjoint into ``dx`` / ``dy`` in the same pass.
+    """
     ext = load()
     x, y = _contig(x), _contig(y)
     winf = _win_f32(win)
@@ -835,8 +842,25 @@ def ssim_cs_backward(x, y, gs, gcs, win, shift, C1, C2, need_dx, need_dy):
     _check(ext.cuda.fa_cuda_ssim_cs_backward(
         _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], _ptr(gsf), _ptr(gcsf), _ptr(winf), k,
         n, c, h, w, float(shift), float(C1), float(C2),
-        _ptr(aux), _ptr(dx), _ptr(dy), _dev(x), _stream(x)), ext)
+        _ptr(aux), _ptr(dx), _ptr(dy),
+        _ptr(up_dx if need_dx else None), _ptr(up_dy if need_dy else None),
+        _dev(x), _stream(x)), ext)
     return dx, dy
+
+
+def pool2_pair(x: torch.Tensor, y: torch.Tensor):
+    """2x2 floor-mode mean of a CUDA ``(N, C, H, W)`` pair into float32, in
+    ATen's summation order (bit-identical to ``F.avg_pool2d(x.float(), 2)``).
+    """
+    ext = load()
+    x, y = _contig(x), _contig(y)
+    n, c, h, w = (int(s) for s in x.shape)
+    ox = torch.empty((n, c, h // 2, w // 2), device=x.device, dtype=torch.float32)
+    oy = torch.empty((n, c, h // 2, w // 2), device=x.device, dtype=torch.float32)
+    _check(ext.cuda.fa_cuda_pool2_pair(
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n * c, h, w, _ptr(ox), _ptr(oy),
+        _dev(x), _stream(x)), ext)
+    return ox, oy
 
 
 def try_ssim_cs(x: torch.Tensor, y: torch.Tensor, *, win: torch.Tensor,

@@ -507,7 +507,8 @@ def _bind_cuda(lib: ctypes.CDLL) -> ctypes.CDLL:
               _P, _I, _P], _I),
         "fa_cuda_ssim_cs_backward":
             ([_P, _P, _I, _P, _P, _P, _I, _I, _I, _I, _I, _D, _D, _D, _P, _P,
-              _P, _I, _P], _I),
+              _P, _P, _P, _I, _P], _I),
+        "fa_cuda_pool2_pair": ([_P, _P, _I, _I, _I, _I, _P, _P, _I, _P], _I),
         "fa_cuda_ms_ssim_workspace": ([_I, _I, _I, _I, _I, _P, _P], _I),
         "fa_cuda_ms_ssim":
             ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _I, _P, _P, _P, _P,

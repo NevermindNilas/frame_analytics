@@ -214,7 +214,18 @@ FA_API int fa_cuda_ssim_cs_backward(const void* x, const void* y, int dtype,
                                     int N, int C, int H, int W,
                                     double shift, double C1, double C2,
                                     float* aux, void* dx, void* dy,
+                                    const float* up_dx, const float* up_dy,
                                     int device, void* stream);
+// up_dx / up_dy (ABI 3, may be null): float32 [N*C][H/2][W/2] gradients of the
+// next-coarser MS-SSIM level; each pixel of dx / dy additionally receives a
+// quarter of its 2x2 parent's, i.e. avg_pool2d's adjoint is folded in.
+
+// 2x2 floor-mode mean of an (x, y) pair of [planes][H][W] planes, into
+// float32 [planes][H/2][W/2] (ABI 3) -- the pyramid step of MS-SSIM, in the
+// order ATen's avg_pool2d sums, so bit-identical to it.
+FA_API int fa_cuda_pool2_pair(const void* x, const void* y, int dtype,
+                              int planes, int H, int W, float* out_x,
+                              float* out_y, int device, void* stream);
 
 // MS-SSIM, whole pyramid (ABI 2). `pyr` holds the pooled levels and must be
 // *out_pyr_floats floats (it may be null when that is 0); `partial` and
