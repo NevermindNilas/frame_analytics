@@ -64,21 +64,25 @@ namespace cpu {
 
 struct half_t {
   uint16_t bits;
+  // Branch-free, so a loop over half data auto-vectorises (integer shifts and
+  // adds, one int->float convert, two selects). The three-way if/else this
+  // replaced kept every half-input kernel scalar: MSE over a 1080p half pair
+  // ran at a quarter of its float32 speed while reading half the bytes.
   operator float() const {
-    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
-    const uint32_t exp = (bits >> 10) & 0x1Fu;
-    const uint32_t man = bits & 0x3FFu;
-    uint32_t u;
-    if (exp == 0) {
-      // subnormal (or zero): value is man * 2^-24, which float32 holds exactly
-      float f = static_cast<float>(man) * (1.0f / 16777216.0f);
-      std::memcpy(&u, &f, 4);
-      u |= sign;
-    } else if (exp == 31) {
-      u = sign | 0x7F800000u | (man << 13);
-    } else {
-      u = sign | ((exp + (127u - 15u)) << 23) | (man << 13);
-    }
+    const uint32_t h = bits;
+    const uint32_t sign = (h & 0x8000u) << 16;
+    const uint32_t em = h & 0x7FFFu;                 // exponent | mantissa
+    // normal: exponent rebiased 15 -> 127; inf/nan (exponent 31) needs the
+    // float exponent all-ones, i.e. rebiased twice
+    uint32_t u = (em << 13) + 0x38000000u;
+    u = em >= 0x7C00u ? u + 0x38000000u : u;
+    // subnormal or zero: value is mantissa * 2^-24, which float32 holds
+    // exactly (computed, not bit-shifted, so it is immune to DAZ/FTZ)
+    const float fs = static_cast<float>(static_cast<int32_t>(em)) * (1.0f / 16777216.0f);
+    uint32_t us;
+    std::memcpy(&us, &fs, 4);
+    u = em < 0x0400u ? us : u;
+    u |= sign;
     float out;
     std::memcpy(&out, &u, 4);
     return out;
