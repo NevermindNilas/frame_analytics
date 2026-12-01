@@ -42,9 +42,12 @@ _SRGB_TO_XYZ = (
 # D65 reference white, as reciprocals (multiply, never divide).
 _INV_XN, _INV_YN, _INV_ZN = 1.0 / 0.95047, 1.0 / 1.0, 1.0 / 1.08883
 
-# Hoisted once: 25**7 needs 10 digits, float32 only carries ~7 (6103515625
-# rounds to 6103515648), so every ratio against it runs in float64.
-_P25_7 = 6103515625.0
+# C**7 / (C**7 + 25**7) is evaluated as q**7 / (q**7 + 1), q = C / 25, in
+# the working precision. (25**7 itself rounds to 6103515648 in float32, a
+# 4e-9 relative error -- well under float32's own 6e-8 step, so float32 loses
+# nothing there; the q form also keeps q**7 finite: q is clamped at 1e5,
+# where the ratio is 1 to every float32 and float64 digit.)
+_Q_MAX = 1e5
 
 _D2R = math.pi / 180.0
 _R2D = 180.0 / math.pi
@@ -54,7 +57,13 @@ _DELTA3 = (6.0 / 29.0) ** 3
 _DELTA2_3 = 3.0 * (6.0 / 29.0) ** 2
 _DELTA_OFF = 4.0 / 29.0
 
-_F64 = torch.float64
+
+
+def _chroma7_ratio(c: torch.Tensor) -> torch.Tensor:
+    """``c**7 / (c**7 + 25**7)`` for nonnegative chroma, in ``c``'s dtype."""
+    q = (c * (1.0 / 25.0)).clamp_max(_Q_MAX)
+    q7 = q ** 7
+    return q7 / (q7 + 1.0)
 
 
 def compile_status() -> dict:
@@ -102,14 +111,19 @@ def _lab_f(t: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _convert_one(t, inv_l: float, cr, cg, cb):
-    """NCHW sRGB (already in the working dtype) -> NCHW CIELAB, D65."""
+def _lab_planes(t, inv_l: float, cr, cg, cb):
+    """NCHW sRGB (already in the working dtype) -> CIELAB ``(L, a, b)`` planes."""
     lin = _srgb_to_linear((t * inv_l).clamp(0.0, 1.0))
     xyz = cr * lin[:, 0:1] + cg * lin[:, 1:2] + cb * lin[:, 2:3]
     fx = _lab_f(xyz[:, 0:1] * _INV_XN)
     fy = _lab_f(xyz[:, 1:2] * _INV_YN)
     fz = _lab_f(xyz[:, 2:3] * _INV_ZN)
-    return torch.cat([116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)], dim=1)
+    return 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
+
+
+def _convert_one(t, inv_l: float, cr, cg, cb):
+    """NCHW sRGB (already in the working dtype) -> NCHW CIELAB, D65."""
+    return torch.cat(_lab_planes(t, inv_l, cr, cg, cb), dim=1)
 
 
 def srgb_to_lab(
@@ -131,19 +145,20 @@ def srgb_to_lab(
 
 # --------------------------------------------------------------------------- #
 # vectorised CIEDE2000 (Sharma et al.). Plane-based: every argument is one
-# broadcastable plane. Chroma/hue in the input precision; the T/SL/SC/SH/RT
-# block (and G/Rc, whose 25**7 denominator is not float32-exact) in float64.
+# broadcastable plane, all of it in the input precision. (Until 0.8 the
+# T/SL/SC/SH/RT block ran in float64: on consumer GPUs, whose float64 rate is
+# 1/64 of float32, that was 90% of the CUDA time, for no accuracy -- its
+# inputs are already rounded to the input precision; see
+# bench/COLOR_HVS_OPTIMIZATION_2026-12.md.)
 # --------------------------------------------------------------------------- #
 
 def _de00_planes(L1, a1, b1, L2, a2, b2, kL: float, kC: float, kH: float):
     C1 = _F._safe_sqrt(a1 * a1 + b1 * b1)
     C2 = _F._safe_sqrt(a2 * a2 + b2 * b2)
-    Cb7 = (C1 + C2).to(_F64) / 2.0
-    Cb7 = Cb7**7
-    G = 0.5 * (1.0 - _F._safe_sqrt(Cb7 / (Cb7 + _P25_7)))
+    G = 0.5 * (1.0 - _F._safe_sqrt(_chroma7_ratio((C1 + C2) * 0.5)))
 
-    a1p = (1.0 + G.to(a1.dtype)) * a1
-    a2p = (1.0 + G.to(a2.dtype)) * a2
+    a1p = (1.0 + G) * a1
+    a2p = (1.0 + G) * a2
     C1p = _F._safe_sqrt(a1p * a1p + b1 * b1)
     C2p = _F._safe_sqrt(a2p * a2p + b2 * b2)
     # Hue is defined as zero for achromatic colors. Mask its operands too:
@@ -169,28 +184,24 @@ def _de00_planes(L1, a1, b1, L2, a2, b2, kL: float, kC: float, kH: float):
     hbar = hs / 2.0 + 180.0 * over * (1.0 - 2.0 * (hs >= 360.0))
     hbarp = torch.where(zero_prod, hs, hbar)
 
-    h64 = hbarp.to(_F64)
-    Cb64 = Cbarp.to(_F64)
-    Lb64 = Lbarp.to(_F64)
     T = (
         1.0
-        - 0.17 * torch.cos((h64 - 30.0) * _D2R)
-        + 0.24 * torch.cos(2.0 * h64 * _D2R)
-        + 0.32 * torch.cos((3.0 * h64 + 6.0) * _D2R)
-        - 0.20 * torch.cos((4.0 * h64 - 63.0) * _D2R)
+        - 0.17 * torch.cos((hbarp - 30.0) * _D2R)
+        + 0.24 * torch.cos(2.0 * hbarp * _D2R)
+        + 0.32 * torch.cos((3.0 * hbarp + 6.0) * _D2R)
+        - 0.20 * torch.cos((4.0 * hbarp - 63.0) * _D2R)
     )
-    dRo = 30.0 * torch.exp(-(((h64 - 275.0) / 25.0) ** 2))
-    Cp7 = Cb64**7
-    Rc = 2.0 * _F._safe_sqrt(Cp7 / (Cp7 + _P25_7))
-    Ld = Lb64 - 50.0
+    dRo = 30.0 * torch.exp(-(((hbarp - 275.0) / 25.0) ** 2))
+    Rc = 2.0 * _F._safe_sqrt(_chroma7_ratio(Cbarp))
+    Ld = Lbarp - 50.0
     SL = 1.0 + (0.015 * Ld * Ld) / torch.sqrt(20.0 + Ld * Ld)
-    SC = 1.0 + 0.045 * Cb64
-    SH = 1.0 + 0.015 * Cb64 * T
+    SC = 1.0 + 0.045 * Cbarp
+    SH = 1.0 + 0.015 * Cbarp * T
     RT = -torch.sin(2.0 * dRo * _D2R) * Rc
 
-    l_term = (L2 - L1).to(_F64) / (kL * SL)
-    c_term = (C2p - C1p).to(_F64) / (kC * SC)
-    h_term = dHp.to(_F64) / (kH * SH)
+    l_term = (L2 - L1) / (kL * SL)
+    c_term = (C2p - C1p) / (kC * SC)
+    h_term = dHp / (kH * SH)
     return _F._safe_sqrt(
         (l_term * l_term + c_term * c_term + h_term * h_term
          + RT * c_term * h_term).clamp_min(0.0)
@@ -204,14 +215,16 @@ def _de00_fn(device):
 
 def _rgb_pair_to_demap(x4, y4, inv_l: float, cr, cg, cb,
                        kL: float, kC: float, kH: float):
-    """Single fused RGB->Lab->dE region for the image path."""
-    lab1 = _convert_one(x4, inv_l, cr, cg, cb)
-    lab2 = _convert_one(y4, inv_l, cr, cg, cb)
-    return _de00_planes(
-        lab1[:, 0:1], lab1[:, 1:2], lab1[:, 2:3],
-        lab2[:, 0:1], lab2[:, 1:2], lab2[:, 2:3],
-        kL, kC, kH,
-    )
+    """Single fused RGB->Lab->dE region for the image path.
+
+    The Lab planes stay separate: concatenating them (as ``srgb_to_lab``
+    returns) made Inductor materialise each image's Lab in its own kernels --
+    three extra full-frame passes, 80% of the CUDA forward once the dE00 block
+    itself ran in float32.
+    """
+    L1, a1, b1 = _lab_planes(x4, inv_l, cr, cg, cb)
+    L2, a2, b2 = _lab_planes(y4, inv_l, cr, cg, cb)
+    return _de00_planes(L1, a1, b1, L2, a2, b2, kL, kC, kH)
 
 
 def _rgb_demap_fn(device):
