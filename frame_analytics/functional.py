@@ -816,6 +816,7 @@ MS_SSIM_WEIGHTS = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
 _ms_weight_cache: dict = {}
 
 
+@torch.inference_mode(False)  # cached: must stay usable under autograd
 def _ms_weights(w, device) -> torch.Tensor:
     """The scale weights as a cached ``(M, 1, 1)`` device tensor.
 

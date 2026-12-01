@@ -200,6 +200,7 @@ def _lpips_layer_mean(f0, f1, lin):
     return _lpips_layer_map(f0, f1, lin).mean(dim=(2, 3))
 
 
+@torch.inference_mode(False)  # cached: must stay usable under autograd
 def _load_net(net: str, device: torch.device, dtype: torch.dtype) -> _LpipsNet:
     key = (net, device, dtype)
     hit = _cache.get(key)

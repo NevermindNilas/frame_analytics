@@ -211,6 +211,7 @@ _blur_cache: dict = {}
 _weight_cache: dict = {}
 
 
+@torch.inference_mode(False)  # cached: must stay usable under autograd
 def _blur_window(sigma: float, device, dtype) -> torch.Tensor:
     """Cached tap vector on the right device.
 
@@ -227,6 +228,7 @@ def _blur_window(sigma: float, device, dtype) -> torch.Tensor:
     return w
 
 
+@torch.inference_mode(False)  # cached: must stay usable under autograd
 def _weights_tensor(device) -> torch.Tensor:
     key = device
     w = _weight_cache.get(key)
@@ -239,6 +241,7 @@ def _weights_tensor(device) -> torch.Tensor:
 _opsin_cache: dict = {}
 
 
+@torch.inference_mode(False)  # cached: must stay usable under autograd
 def _opsin_cols(device, dtype) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The opsin matrix as three ``(1,3,1,1)`` columns, cached per device.
 
