@@ -675,7 +675,27 @@ whatever the frame buffer's padding holds — 0 here.
 CLI tools on a y4m of the same content (dusk-sky gradient with 8-bit banding
 over a textured horizon), RTX 3090 / 24-thread CPU, frames per second:
 
-SPEED_TABLE
+| fps, 8 frames per call | CAMBI 1080p | CAMBI 4K | XPSNR 1080p | XPSNR 4K |
+|---|---:|---:|---:|---:|
+| **frame_analytics, CUDA** | **1 540–2 700** | **420–765** | **1 140–1 155** | **300–313** |
+| frame_analytics, CPU, 24 threads ¹ | 195–363 | 46–81 | 228 | 64 |
+| frame_analytics, CPU, 1 thread ¹ | 72–98 | 21–25 | 270 | 76 |
+| libvmaf 3.2.0 `vmaf --threads 24` ¹ | 283–362 | 58–88 | — | — |
+| libvmaf `--threads 1` ¹ | 79–127 | 27–29 | — | — |
+| ffmpeg n9.1 `-lavfi xpsnr` (single-threaded filter) ¹ | — | — | 166–241 | 39–63 |
+
+¹ CPU figures were taken while another workload (an Android emulator plus
+Gradle/C++ builds) shared the machine, so absolute numbers move a lot between
+runs; each range spans separate runs, and within a run ours and the reference
+tool were timed interleaved. The ratios are the stable part: CAMBI on the CPU
+runs at 0.7–1.0× libvmaf's speed at 24 threads and 0.8–0.9× single-threaded
+(it is libvmaf's algorithm, so parity is the expectation), XPSNR at 1.3–1.6×
+ffmpeg single-threaded. XPSNR's per-call work at 1080p is small enough that 24
+oversubscribed threads lose to fewer (613 fps at 8 threads in the same session).
+The two CUDA runs differ because the card is shared too.
+
+Against the tools, the GPU path is ~5–9× libvmaf's 24-thread CAMBI and ~5–8×
+ffmpeg's XPSNR.
 
 The CUDA path is one preprocessing kernel, two for the mask and two per scale;
 the c-value kernel gives each thread one output column with a private

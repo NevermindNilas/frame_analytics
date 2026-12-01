@@ -31,9 +31,9 @@ Pipeline, per frame (``x`` is the luma plane):
    at ``cambi_max_val``.
 
 The c-value stage -- a windowed histogram per pixel -- is the whole cost.
-CPU uses a C++ kernel with libvmaf's sliding column histograms, split into
-row bands across threads; CUDA uses one thread per output column with a
-private histogram column in shared memory. Both live in
+CPU uses a C++ kernel with libvmaf's sliding column histograms, run on
+L2-sized column tiles and row bands across threads; CUDA uses one thread per
+output column with a private histogram column in shared memory. Both live in
 ``csrc/fa_video_{cpu.cpp,cuda.cu}`` (a separate library from the main kernels,
 built on first use). Without them, a portable PyTorch path computes the same
 numbers by box-filtering one indicator plane per grey level in use -- correct,
