@@ -382,6 +382,14 @@ def _fused_sum(x, y, data_range, c1, c2, c3, alpha, rho, q, o, gradient,
         return None
     if x4.shape[1] == 1 or luma not in (None, False):
         return None  # rare paths: keep the original front end and warnings
+    if not x4.is_cuda:
+        # CPU: fused only for small, non-downsampled inputs (256 px: 0.46x
+        # fwd, 0.38x bwd). With the box downsample or larger maps, Inductor's
+        # CPU code measured 1.3-7x slower than the original pieces.
+        h, w = x4.shape[-2], x4.shape[-1]
+        k = max(1, round(min(h, w) / 256)) if downsample else 1
+        if k > 1 or h * w > (1 << 18):
+            return None
     taps = _host_kernels(gradient, wdt)
     return core(x4.to(wdt), y4.to(wdt), 255.0 / L, bool(downsample), taps,
                 float(c1), float(c2), float(c3), float(alpha), float(q),
