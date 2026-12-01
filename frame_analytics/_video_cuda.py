@@ -1,4 +1,4 @@
-"""CUDA driver for CAMBI (``fa_video_cuda``).
+"""CUDA drivers for CAMBI and VMAF (``fa_video_cuda``).
 
 Per call: one preprocessing kernel (10-bit conversion, encode-size decimation,
 anti-dithering), two for the spatial mask, then per scale one kernel for
@@ -143,3 +143,53 @@ def _scores(lib, img, ws, mask_index, P, speedup, stream):
         scores.append(_pool_topk(out, P.topk))
         prev, ph, pw = filt, h, w
     return torch.stack(scores, 1)
+
+
+# --------------------------------------------------------------------------- #
+# VMAF
+# --------------------------------------------------------------------------- #
+
+_RCP_DEV: dict = {}
+
+
+def _rcp_table(dev):
+    """The host CPU's reciprocal-estimate table on ``dev`` (or ``None`` and
+    0: the kernels then divide)."""
+    key = str(dev)
+    hit = _RCP_DEV.get(key)
+    if hit is None:
+        from . import _video_native
+        table, bits = _video_native.rcp_table()
+        if bits > 0:
+            t = torch.from_numpy(table.view("int32")).to(dev)
+            hit = (t, bits)
+        else:
+            hit = (None, 0)
+        _RCP_DEV[key] = hit
+    return hit
+
+
+def vmaf_acc(lib, r, d, dtype_code, n, h, w, div, flags, params, sigma_nsq, adm_egl,
+             prev_blur):
+    """``fav_cuda_vmaf`` on ``r``'s device and current stream: the raw
+    accumulators as device tensors, no synchronisation."""
+    dev = r.device
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    nbytes = ctypes.c_int64(0)
+    _check(lib.fav_cuda_vmaf_workspace(n, h, w, flags, ctypes.byref(nbytes)),
+           "fav_cuda_vmaf_workspace")
+    ws = torch.empty(max(1, nbytes.value), dtype=torch.uint8, device=dev)
+    f64 = dict(dtype=torch.float64, device=dev)
+    vif = torch.zeros((n, 4, 2), **f64)
+    adm = torch.zeros((n, 4, 6), **f64)
+    sad = torch.zeros(n, **f64)
+    blur = torch.empty((1, 1, h, w), dtype=torch.float32, device=dev) if flags & 4 else None
+    tab, bits = _rcp_table(dev)
+    code = lib.fav_cuda_vmaf(
+        r.data_ptr(), None if d is None else d.data_ptr(), dtype_code, n, h, w, r.stride(0),
+        r.stride(-2), div, flags, params.ctypes.data, sigma_nsq, adm_egl,
+        None if prev_blur is None else prev_blur.data_ptr(),
+        None if blur is None else blur.data_ptr(), vif.data_ptr(), adm.data_ptr(),
+        sad.data_ptr(), None if tab is None else tab.data_ptr(), bits, ws.data_ptr(), stream)
+    _check(code, "fav_cuda_vmaf")
+    return {"vif": vif, "adm": adm, "sad": sad, "blur_last": blur}

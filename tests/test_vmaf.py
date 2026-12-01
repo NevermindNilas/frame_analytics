@@ -23,9 +23,11 @@ from frame_analytics.vmaf import VMAF_FEATURE_NAMES, load_vmaf_model  # noqa: E4
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
-# Absolute tolerances. VIF and motion are bit-identical to libvmaf (CPU and
-# CUDA); ADM differs only where libvmaf's hardware reciprocal estimate
-# (rcp_s) does.
+# Absolute tolerances. With the native kernels every feature is bit-identical
+# to libvmaf on the machine that ran it (they use the host's rcp_s, as libvmaf
+# does); the stored numbers below come from an Intel CPU, whose reciprocal
+# estimate an AMD one does not reproduce, and the torch fallback divides --
+# either can move ADM by ~1e-7.
 FEAT_TOL = 5e-7
 MOTION_TOL = 1e-6
 VMAF_TOL = 5e-5
@@ -304,3 +306,93 @@ def test_exact_false_is_close():
         torch.testing.assert_close(fa_[k], fb[k], rtol=0, atol=1e-5)
     m = fa.vmaf_motion(r, exact=False)
     torch.testing.assert_close(m, fa_["motion2"], rtol=0, atol=1e-5)
+
+
+# --------------------------------------------------------------------------- #
+# native kernels vs the torch path
+# --------------------------------------------------------------------------- #
+
+def _native_available(device="cpu"):
+    from frame_analytics import _video_native as vn
+    lib = vn.load_cuda() if device == "cuda" else vn.load_cpu()
+    return lib is not None
+
+
+def _torch_path(monkeypatch):
+    vm = sys.modules["frame_analytics.vmaf"]
+    monkeypatch.setattr(vm, "_native_acc", lambda *a, **k: None)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("case", ["8bit", "10bit-odd", "yuv-strided", "float-units"])
+def test_native_matches_torch_path(device, case, monkeypatch):
+    """The native kernels and the torch path are the same arithmetic: bit for
+    bit when both divide (``_USE_RCP = False``), ADM within the reciprocal
+    estimate's reach otherwise."""
+    if not _native_available(device):
+        pytest.skip("native kernels unavailable")
+    vm = sys.modules["frame_analytics.vmaf"]
+    kw = {}
+    if case == "8bit":
+        ref, dist = _clip(3, 64, 80, 8)
+        r, d = _tensors(ref, dist, 8, device)
+    elif case == "10bit-odd":
+        ref, dist = _clip(3, 67, 93, 10)
+        r, d = _tensors(ref, dist, 10, device)
+        r, d = r.to(torch.int16), d.to(torch.int16)
+        kw["bit_depth"] = 10
+    elif case == "yuv-strided":
+        ref, dist = _clip(2, 48, 72, 8)
+        r, d = _tensors(ref, dist, 8, device)
+        r = torch.cat([r, torch.full_like(r, 128), torch.zeros_like(r)], 1)
+        d = torch.cat([d, torch.zeros_like(d), torch.full_like(d, 9)], 1)
+        kw["yuv"] = True
+    else:
+        ref, dist = _clip(2, 48, 72, 8)
+        r = torch.from_numpy(ref / 255.0).unsqueeze(1).to(device)
+        d = torch.from_numpy(dist / 255.0).unsqueeze(1).to(device)
+    native = fa.vmaf_features(r, d, **kw)
+    monkeypatch.setattr(vm, "_USE_RCP", False)
+    native_div = fa.vmaf_features(r, d, **kw)
+    _torch_path(monkeypatch)
+    reference = fa.vmaf_features(r, d, **kw)
+    for k in VMAF_FEATURE_NAMES:
+        assert torch.equal(native_div[k], reference[k]), k
+        if k.startswith("adm"):
+            torch.testing.assert_close(native[k], reference[k], rtol=0, atol=1e-6)
+        else:
+            assert torch.equal(native[k], reference[k]), k
+
+
+def test_native_chunks_and_streams_match(monkeypatch):
+    """prev_blur handed between native calls and between native and torch
+    calls carries the same motion chain."""
+    if not _native_available():
+        pytest.skip("native kernels unavailable")
+    vm = sys.modules["frame_analytics.vmaf"]
+    ref, dist = _clip(6, 40, 56, 8)
+    r, d = _tensors(ref, dist, 8, "cpu")
+    whole = fa.vmaf_motion(r, motion2=False)
+    m = fa.VMAF(reduction="none")
+    m.update(r[:2], d[:2])
+    _torch_path(monkeypatch)
+    m.update(r[2:4], d[2:4])                 # torch, continuing a native chain
+    monkeypatch.undo()
+    m.update(r[4:], d[4:])                   # native, continuing a torch chain
+    m.flush()
+    torch.testing.assert_close(m.compute(), fa.vmaf(r, d, reduction="none"), rtol=0, atol=1e-9)
+    assert whole[0] == 0
+
+
+def test_no_torch_compile_needed(monkeypatch):
+    """Neither path needs torch.compile (the old Inductor path compiled for
+    minutes at each new frame size)."""
+    def boom(*a, **k):
+        raise AssertionError("torch.compile called")
+    monkeypatch.setattr(torch, "compile", boom)
+    ref, dist = _clip(2, 270, 300, 8)
+    r, d = _tensors(ref, dist, 8, "cpu")
+    a = fa.vmaf(r, d, reduction="none")
+    _torch_path(monkeypatch)
+    b = fa.vmaf(r, d, reduction="none")
+    torch.testing.assert_close(a, b, rtol=0, atol=1e-4)
