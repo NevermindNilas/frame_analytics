@@ -228,6 +228,29 @@ def _pool_ratio(det_o: torch.Tensor, det_d: torch.Tensor,
         det_o, det_d, T, eps)
 
 
+def _haar_scale(cur_o: torch.Tensor, cur_d: torch.Tensor, T: float, eps: float):
+    """One Haar/box level: ``(low_o, low_d, restoration ratio map)``.
+
+    Pool, nearest upsample, residual and the :func:`_restore_pool` ratio in
+    one pointwise region, so the two full-resolution detail maps are never
+    written (eager, pool / upsample / subtract were 70% of the CPU time at
+    1080p). No reduction inside: the region is compiled ``dynamic=True`` --
+    one graph for every pyramid level -- and a dynamic reduction kernel is
+    the slow kind (see functional._LazyCompiled); the caller's eager float64
+    mean is a well-split reduction on any device.
+    """
+    low_o = F.avg_pool2d(cur_o, 2)
+    low_d = F.avg_pool2d(cur_d, 2)
+    size = cur_o.shape[-2:]
+    det_o = cur_o - F.interpolate(low_o, size=size, mode="nearest")
+    det_d = cur_d - F.interpolate(low_d, size=size, mode="nearest")
+    ao = det_o.abs()
+    ad = det_d.abs()
+    denom = ao.clamp_min(eps)
+    ratio = torch.where(ao > T, torch.minimum(ad, ao) / denom, torch.ones_like(denom))
+    return low_o, low_d, ratio
+
+
 def adm_like(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -288,7 +311,19 @@ def adm_like(
     else:
         cur_o = x4.to(wdt)
         cur_d = y4.to(wdt)
+        # The fused level only where it measured faster: CPU inference. Its
+        # compiled backward (pool/upsample gradients, dynamic shapes) was
+        # 17-49% slower than eager autograd on CPU, and CUDA, where every
+        # step is already one kernel, came out even.
+        fused = (x4.device.type == "cpu"
+                 and not ((x4.requires_grad or y4.requires_grad)
+                          and torch.is_grad_enabled()))
+        step = _F._maybe_compile(_haar_scale, "adm_like:haar_scale:cpu", dynamic=True)
         for s in range(scales):
+            if fused:
+                cur_o, cur_d, ratio = step(cur_o, cur_d, Ts[s], eps)
+                acc += ratio.reshape(n, -1).mean(dim=1, dtype=torch.float64) * w[s]
+                continue
             low_o = F.avg_pool2d(cur_o, 2)
             low_d = F.avg_pool2d(cur_d, 2)
             size = cur_o.shape[-2:]
