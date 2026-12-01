@@ -295,3 +295,34 @@ def test_vapoursynth_cambi_xpsnr():
         for name in ("cambi", "cambi_source", "cambi_full_reference"):
             assert props[k][name] == float(want_c[name][k])
         assert "psnr_y" in props[k]
+
+
+def test_vapoursynth_vmaf_with_video_features():
+    """VMAF (27) requested together with CAMBI/XPSNR still sees its neighbours."""
+    vs = pytest.importorskip("vapoursynth")
+    fa_vs = pytest.importorskip("frame_analytics.vapoursynth")
+    core = vs.core
+    h, w, n = 240, 320, 4
+    ref = rc.make_clip("texture", h, w, 10, n, seed=5)
+    dist = rc.distort(ref, 10, 3.0, seed=9)
+
+    def to_clip(c):
+        base = core.std.BlankClip(width=w, height=h, format=vs.YUV420P10, length=n,
+                                  fpsnum=60, fpsden=1)
+
+        def fill(n, f):
+            out = f.copy()
+            for p in range(3):
+                np.asarray(out[p])[...] = c[n][p]
+            return out
+        return core.std.ModifyFrame(base, base, fill)
+
+    R, D = to_clip(ref), to_clip(dist)
+    alone = [dict(f.props) for f in fa_vs.Metric(R, D, ["vmaf"], accelerator="cpu").frames()]
+    mixed = [dict(f.props) for f in
+             fa_vs.Metric(R, D, ["vmaf", "xpsnr", "cambi"], accelerator="cpu").frames()]
+    for a, b in zip(alone, mixed):
+        for k in ("vmaf", "adm2", "motion2", "vif_scale0"):
+            assert a[k] == b[k]
+        assert "xpsnr_y" in b and "cambi" in b
+    assert any(p["motion2"] > 0 for p in mixed[1:])

@@ -11,3 +11,5 @@ recursive-include tools *.py
 # only ever appear in wheels
 prune frame_analytics/lib
 global-exclude __pycache__/* *.py[cod] *.so *.pyd *.dll *.dylib
+# VMAF: the libvmaf float models (BSD+Patent, Netflix; LICENSE.vmaf)
+recursive-include frame_analytics/weights/vmaf *.json

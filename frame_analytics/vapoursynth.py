@@ -39,6 +39,7 @@ id    feature        frame properties
 24    haarpsi        ``haarpsi``
 25    flip           ``flip``           *(RGB clips only)*
 26    scielab        ``scielab``        *(RGB clips only)*
+27    vmaf           ``vmaf`` + features *(GRAY/YUV, temporal)*
 28    cambi          ``cambi`` (+ ``cambi_source``, ``cambi_full_reference``)
 29    xpsnr          ``xpsnr_y``, ``xpsnr_u``, ``xpsnr_v``
 ====  =============  ==============================================
@@ -47,6 +48,13 @@ Ids 0–4 follow libvmaf's own numbering; everything from 5 up is an
 extension (ids 5–12 predate this release, 13–26 are new here), and every
 feature can also be named as a string --
 ``Metric(ref, dist, ["psnr", "ssim"])`` -- which is the readable form.
+
+Feature 27 is libvmaf's float VMAF (``vmaf_float_v0.6.1`` unless
+``options={"vmaf": {"model": ...}}`` says otherwise), scored on the luma
+plane, with libvmaf's own feature names as extra properties: ``vmaf``,
+``adm2``, ``motion2``, ``vif_scale0`` .. ``vif_scale3``. It is temporal --
+``motion2`` needs the previous and next reference frames, which the filter
+requests itself -- so frame *n* gets the score the whole clip would give it.
 
 Differences from the plugin, all of them widenings:
 
@@ -162,6 +170,29 @@ def _scielab_vs(x, y, dtype=None, data_range=None, crop_border=0, **options):
     x, y = _crop_apply(x, y, crop_border)
     return _scielab(x, y, data_range=data_range, dtype=dtype, **options)
 
+
+# --- VMAF (feature 27) --------------------------------------------------- #
+from .vmaf import _score_with_neighbours as _vmaf_neighbours  # noqa: E402
+
+#: Frame properties written by feature 27, libvmaf's names.
+_VMAF_PROPS = ("vmaf", "adm2", "motion2", "vif_scale0", "vif_scale1",
+               "vif_scale2", "vif_scale3")
+
+
+def _vmaf_vs(x, y, prev, nxt, dtype=None, data_range=None, crop_border=0,
+             bit_depth=None, **options):  # noqa: ARG001
+    """``{prop: value}`` for one frame; ``prev``/``nxt`` are the neighbouring
+    reference planes (``None`` at the clip's ends)."""
+    if crop_border:
+        b = int(crop_border)
+        x, y = _F._crop_border(x, b), _F._crop_border(y, b)
+        prev = None if prev is None else _F._crop_border(prev, b)
+        nxt = None if nxt is None else _F._crop_border(nxt, b)
+    out = _vmaf_neighbours(x, y, prev, nxt, bit_depth=bit_depth,
+                           data_range=None if bit_depth else data_range, **options)
+    return {k: float(out[k]) for k in _VMAF_PROPS}
+# --- end VMAF ------------------------------------------------------------ #
+
 __all__ = [
     "ACCELERATORS",
     "Metric",
@@ -192,6 +223,7 @@ __all__ = [
     "HAARPSI",
     "FLIP",
     "SCIELAB",
+    "VMAF",
     "available_features",
     "resolve_device",
     "pooled_scores",
@@ -273,6 +305,14 @@ _FEATURE_LIST = (
     _Feature(25, "flip", "rgb", "flip", _flip_vs),
     _Feature(26, "scielab", "rgb", "scielab", _scielab_vs),
 )
+
+# --- VMAF (feature 27) --------------------------------------------------- #
+# kind "temporal": fed the luma plane plus the neighbouring reference frames,
+# returns a dict of properties (see _Runner.scores / Metric).
+_FEATURE_LIST = _FEATURE_LIST + (
+    _Feature(27, "vmaf", "temporal", _VMAF_PROPS, _vmaf_vs),
+)
+# --- end VMAF ------------------------------------------------------------ #
 
 _BY_NAME = {f.name: f for f in _FEATURE_LIST}
 _BY_ID = {f.id: f for f in _FEATURE_LIST}
@@ -391,6 +431,11 @@ class _Runner:
                 kw["data_range"] = self.data_range
             if f.backend_hint:
                 kw["backend_hint"] = backend_hint
+            # --- VMAF: libvmaf reads integer clips as code values ---
+            if f.kind == "temporal":
+                kw["bit_depth"] = (fmt.bits_per_sample
+                                   if fmt.sample_type == vs.INTEGER else None)
+            # --- end VMAF ---
             kw.update((options or {}).get(f.name, {}))
             self.kwargs[f.name] = kw
 
@@ -400,11 +445,18 @@ class _Runner:
         for f in self.feats:
             if f.kind == "per_plane":
                 names.extend(f.prop + s for s in self.suffix[:self.n_planes])
+            elif f.kind == "temporal":          # VMAF: several properties
+                names.extend(f.prop)
             else:
                 names.append(f.prop)
         return names
 
-    def scores(self, fref, fdist) -> Dict[str, float]:
+    @property
+    def temporal(self) -> bool:
+        """Whether a feature needs the neighbouring reference frames (VMAF)."""
+        return any(f.kind == "temporal" for f in self.feats)
+
+    def scores(self, fref, fdist, fprev=None, fnext=None) -> Dict[str, float]:
         planes: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
 
         def plane(p):
@@ -422,6 +474,13 @@ class _Runner:
                     for p in range(self.n_planes):
                         x, y = plane(p)
                         out[f.prop + self.suffix[p]] = float(f.fn(x, y, **kw))
+                elif f.kind == "temporal":      # VMAF: luma + neighbours
+                    x, y = plane(0)
+                    prev = (None if fprev is None
+                            else _plane_to_tensor(fprev, 0, self.device))
+                    nxt = (None if fnext is None
+                           else _plane_to_tensor(fnext, 0, self.device))
+                    out.update(f.fn(x, y, prev, nxt, **kw))
                 else:
                     if image is None:
                         if self.is_rgb:
@@ -603,6 +662,14 @@ def _check_clips(reference, distorted, feats):
                        f"of frames ({reference.num_frames} vs "
                        f"{distorted.num_frames})")
 
+    # --- VMAF: luma-only, like libvmaf ---
+    temporal = [f.name for f in feats if f.kind == "temporal"]
+    if temporal and reference.format.color_family == vs.RGB:
+        raise vs.Error(
+            f"Metric: {', '.join(temporal)} scores the luma plane of a GRAY/YUV "
+            f"clip, got {reference.format.name}; convert to YUV first")
+    # --- end VMAF ---
+
     rgb_only = [f.name for f in feats if f.kind == "rgb"]
     if rgb_only and reference.format.color_family != vs.RGB:
         raise vs.Error(
@@ -727,8 +794,22 @@ def Metric(
     logger = _Logger(log_path, log_format, runner.prop_names, distorted) \
         if log_path is not None else None
 
+    # --- VMAF: neighbouring reference frames for motion2 ---
+    clips = [reference, distorted]
+    last = reference.num_frames - 1
+    if runner.temporal:
+        if last > 0:
+            clips += [reference[0] + reference[:-1], reference[1:] + reference[-1]]
+        else:
+            clips += [reference, reference]
+    # --- end VMAF ---
+
     def _selector(n: int, f: Sequence[vs.VideoFrame]) -> vs.VideoFrame:
-        scores = runner.scores(f[0], f[1])
+        if runner.temporal:
+            scores = runner.scores(f[0], f[1], f[2] if n > 0 else None,
+                                   f[3] if n < last else None)
+        else:
+            scores = runner.scores(f[0], f[1])
         out = f[1].copy()
         for name, value in scores.items():
             out.props[name] = value
@@ -736,7 +817,7 @@ def Metric(
             logger.add(n, scores)
         return out
 
-    return core.std.ModifyFrame(clip=distorted, clips=[reference, distorted],
+    return core.std.ModifyFrame(clip=distorted, clips=clips,
                                 selector=_selector)
 
 
@@ -779,6 +860,7 @@ MDSI = _wrapper("mdsi")
 HAARPSI = _wrapper("haarpsi")
 FLIP = _wrapper("flip")
 SCIELAB = _wrapper("scielab")
+VMAF = _wrapper("vmaf")   # feature 27
 
 
 def pooled_scores(clip: vs.VideoNode,
@@ -965,8 +1047,24 @@ def Metric(  # noqa: F811 -- extends the definition above
     props = (runner.prop_names if runner else []) + vrun.prop_names
     logger = _Logger(log_path, log_format, props, distorted) if log_path is not None else None
 
+    clips = [reference, distorted] + vrun.extra_clips
+    temporal = runner is not None and runner.temporal
+    last = reference.num_frames - 1
+    t0 = len(clips)                      # VMAF's previous / next reference frames
+    if temporal:
+        if last > 0:
+            clips += [reference[0] + reference[:-1], reference[1:] + reference[-1]]
+        else:
+            clips += [reference, reference]
+
     def _selector(n: int, f: Sequence[vs.VideoFrame]) -> vs.VideoFrame:
-        scores = runner.scores(f[0], f[1]) if runner is not None else {}
+        if runner is None:
+            scores = {}
+        elif temporal:
+            scores = runner.scores(f[0], f[1], f[t0] if n > 0 else None,
+                                   f[t0 + 1] if n < last else None)
+        else:
+            scores = runner.scores(f[0], f[1])
         scores.update(vrun.scores(f))
         out = f[1].copy()
         for name, value in scores.items():
@@ -975,9 +1073,7 @@ def Metric(  # noqa: F811 -- extends the definition above
             logger.add(n, scores)
         return out
 
-    return core.std.ModifyFrame(clip=distorted,
-                                clips=[reference, distorted] + vrun.extra_clips,
-                                selector=_selector)
+    return core.std.ModifyFrame(clip=distorted, clips=clips, selector=_selector)
 
 
 Metric.__doc__ = _metric_base.__doc__

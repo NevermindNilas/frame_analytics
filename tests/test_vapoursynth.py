@@ -361,7 +361,7 @@ def test_bad_feature_arguments():
     with pytest.raises(ValueError, match="feature is required"):
         fa_vs.Metric(r, d, None)
     with pytest.raises(ValueError, match="unknown feature"):
-        fa_vs.Metric(r, d, "vmaf")
+        fa_vs.Metric(r, d, "no_such_metric")  # (vmaf is feature 27 now)
     with pytest.raises(ValueError, match="unknown feature id"):
         fa_vs.Metric(r, d, 99)
     with pytest.raises(TypeError):
