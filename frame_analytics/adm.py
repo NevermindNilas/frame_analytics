@@ -123,6 +123,63 @@ def _db2_dwt2(x: torch.Tensor, wh: torch.Tensor, wv: torch.Tensor):
     return quad[:, :, 0], quad[:, :, 1], quad[:, :, 2], quad[:, :, 3]
 
 
+def _ratio_map(det_o: torch.Tensor, det_d: torch.Tensor, T: float,
+               eps: float) -> torch.Tensor:
+    """:func:`_restore_pool`'s per-pixel restoration ratio, unreduced."""
+    ao = det_o.abs()
+    ad = det_d.abs()
+    denom = ao.clamp_min(eps)
+    return torch.where(ao > T, torch.minimum(ad, ao) / denom, torch.ones_like(denom))
+
+
+def _reflect_1r(x: torch.Tensor, dim: int, r: int) -> torch.Tensor:
+    """``reflect`` padding of 1 before and ``r`` (1 or 2) after along ``dim``."""
+    n = x.shape[dim]
+    return torch.cat([x.narrow(dim, 1, 1), x, x.narrow(dim, n - 1 - r, r).flip(dim)],
+                     dim=dim)
+
+
+def _db2_level(cur: torch.Tensor, pair: torch.Tensor, wh: torch.Tensor,
+               wv: torch.Tensor, n: int, T: float, eps: float):
+    """One Db2 level of the stacked ``[ref; dist]`` batch:
+    ``(LL, ratio maps (3n, C, H2, W2) of LH / HL / HH)``.
+
+    Compiled: the strided 4-tap passes as shifted multiply-adds (``pair`` is
+    ``[lo; hi]``), which Inductor fuses with the reflect pad and the ratio
+    into one kernel per level -- PyTorch's native depthwise kernels for these
+    stride-2 convolutions were two thirds of the CUDA time, backward
+    included. Anywhere else (compile off or failed, Dynamo's eager fallback)
+    :func:`_db2_dwt2`'s two grouped convolutions, as before.
+    """
+    if torch.compiler.is_compiling():
+        h, w = cur.shape[-2], cur.shape[-1]
+        h2, w2 = (h + 1) // 2, (w + 1) // 2
+        # F.pad(cur, (1, 1 + (w & 1), 1, 1 + (h & 1)), mode="reflect"), as
+        # concatenated edge slices: identical values, and its gradient is a
+        # few border adds -- Inductor's reflection_pad2d_backward was the
+        # largest kernel of the backward pass (1 ms at 1080p).
+        xp = _reflect_1r(_reflect_1r(cur, -1, 1 + (w & 1)), -2, 1 + (h & 1))
+        xs = [xp[..., k:k + 2 * w2 - 1:2] for k in range(4)]
+        lo_h = pair[0, 0] * xs[0]
+        hi_h = pair[1, 0] * xs[0]
+        for k in range(1, 4):
+            lo_h = lo_h + pair[0, k] * xs[k]
+            hi_h = hi_h + pair[1, k] * xs[k]
+
+        def vert(t, f):
+            acc = pair[f, 0] * t[..., 0:2 * h2 - 1:2, :]
+            for k in range(1, 4):
+                acc = acc + pair[f, k] * t[..., k:k + 2 * h2 - 1:2, :]
+            return acc
+
+        LL, LH, HL, HH = vert(lo_h, 0), vert(lo_h, 1), vert(hi_h, 0), vert(hi_h, 1)
+    else:
+        LL, LH, HL, HH = _db2_dwt2(cur, wh, wv)
+    det_o = torch.cat([LH[:n], HL[:n], HH[:n]], dim=0)
+    det_d = torch.cat([LH[n:], HL[n:], HH[n:]], dim=0)
+    return LL, _ratio_map(det_o, det_d, T, eps)
+
+
 def _resolve_thresholds(thresholds, scales: int, L: float):
     if thresholds is None:
         return [ADM_LIKE_THRESHOLD_REL * L] * scales
@@ -298,15 +355,17 @@ def adm_like(
         # halves the number of reflect-pad and convolution dispatches.
         cur = torch.cat([x4.to(wdt), y4.to(wdt)], dim=0)
         wh, wv = _db2_weights(cur.shape[1], wdt, cur.device)
+        pair = wh.view(-1, 2, 4)[0]                       # [lo; hi], (2, 4)
         g = _resolve_csf(csf, cur.device)
+        # dynamic=True: one graph for every level (pointwise only; the float64
+        # means below stay eager).
+        level = _F._maybe_compile(_db2_level, f"adm_like:db2_level:{x4.device.type}",
+                                  dynamic=True)
         for s in range(scales):
-            cur, LH, HL, HH = _db2_dwt2(cur, wh, wv)
-            LHo, LHd = LH.split(n, dim=0)
-            HLo, HLd = HL.split(n, dim=0)
-            HHo, HHd = HH.split(n, dim=0)
-            det_o = torch.cat([LHo, HLo, HHo], dim=0)
-            det_d = torch.cat([LHd, HLd, HHd], dim=0)
-            sub = (epi(det_o, det_d, Ts[s], eps).view(3, n) * g.view(3, 1)).sum(dim=0)
+            with _F._no_autocast(cur):
+                cur, ratio = level(cur, pair, wh, wv, n, Ts[s], eps)
+            sub = (ratio.reshape(3 * n, -1).mean(dim=1, dtype=torch.float64).view(3, n)
+                   * g.view(3, 1)).sum(dim=0)
             acc += sub * w[s]
     else:
         cur_o = x4.to(wdt)
