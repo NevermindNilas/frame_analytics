@@ -23,9 +23,9 @@ from frame_analytics.vmaf import VMAF_FEATURE_NAMES, load_vmaf_model  # noqa: E4
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
-# Absolute tolerances. On CPU VIF and motion are bit-identical to libvmaf and
-# ADM differs only where libvmaf's hardware reciprocal estimate (rcp_s) does;
-# CUDA (Triton contracts multiply-adds into FMAs) is ~1e-7 off on features.
+# Absolute tolerances. VIF and motion are bit-identical to libvmaf (CPU and
+# CUDA); ADM differs only where libvmaf's hardware reciprocal estimate
+# (rcp_s) does.
 FEAT_TOL = 5e-7
 MOTION_TOL = 1e-6
 VMAF_TOL = 5e-5
@@ -237,9 +237,10 @@ def test_cuda_matches_cpu():
     rc, dc = _tensors(ref, dist, 8, "cpu")
     a, fa_cpu = fa.vmaf(rc, dc, reduction="none", return_features=True)
     b, fa_gpu = fa.vmaf(rc.cuda(), dc.cuda(), reduction="none", return_features=True)
-    torch.testing.assert_close(b.cpu(), a, rtol=0, atol=1e-4)
+    # same arithmetic on both devices
+    torch.testing.assert_close(b.cpu(), a, rtol=0, atol=1e-9)
     for k in VMAF_FEATURE_NAMES:
-        torch.testing.assert_close(fa_gpu[k].cpu(), fa_cpu[k], rtol=0, atol=2e-6)
+        torch.testing.assert_close(fa_gpu[k].cpu(), fa_cpu[k], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("fmt_name,bpc", [("YUV420P8", 8), ("YUV420P10", 10), ("GRAY8", 8)])

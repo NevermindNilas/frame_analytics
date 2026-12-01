@@ -50,14 +50,17 @@ units by ``* 255 / data_range``.
 
 Accuracy
 --------
-Every filter tap, ratio and threshold runs in float32 in libvmaf's own
-operation order, so the per-pixel maps match libvmaf to the last bit or
-two. The spatial sums are taken in float64 where libvmaf accumulates in
-float32, which is the dominant remaining difference (~1e-7 relative on the
-features). ``adm`` divides with ``1/x`` where libvmaf uses a hardware
-reciprocal estimate refined by one Newton step (``rcp_s``), which differs in
-the last bit for a fraction of pixels. Measured agreement with
-``libvmaf.so`` 3.2: see the README ("VMAF") and ``bench/validate_vmaf.py``.
+Every filter tap, ratio, threshold and constant is computed in float32 in
+libvmaf's own operation order, and (``exact=True``, the default) every sum is
+accumulated as libvmaf accumulates it: float32, row by row. On CPU that
+makes ``vif_scale*`` and ``motion*`` bit-identical to libvmaf, on CPU and on
+CUDA (the compiled kernels run with Inductor's strict numerics: no FMA
+contraction, IEEE division). ``adm`` divides with an exact ``1/x`` where
+libvmaf multiplies by ``rcp_s`` -- a hardware reciprocal *estimate* refined
+by one Newton step, whose table differs between CPU vendors -- so a few
+pixels per frame can differ in the last bit, which moves ``adm*`` by ~1e-7
+at most. Measured against ``libvmaf.so`` 3.2: README ("VMAF") and
+``bench/validate_vmaf.py``.
 
 Not implemented: libvmaf's integer VMAF (``vmaf_v0.6.1.json`` without
 ``float``), bootstrap models (``vmaf_b_*``), ``vif_kernelscale`` /
@@ -273,17 +276,77 @@ def _prep_pair(ref, dist, bit_depth, yuv, luma, data_range):
 _COMPILE_MIN_PIXELS = 256 * 256
 
 
+#: Inductor's strict pointwise numerics (what ``numerics="strict_pointwise"``
+#: implies): no FMA contraction in Triton, IEEE-rounded float32 division, no
+#: flush-to-zero. Without them CUDA is not libvmaf: Triton contracts
+#: ``a * b + c`` into an FMA, and VIF's ``E[x^2] - mu^2`` and ADM's angle
+#: test are cancellations, where rounding the product first (as libvmaf does)
+#: or not moves a variance across the ``sigma_nsq`` threshold -- measured
+#: VMAF moved by up to 3e-3. No effect on the CPU (C++) kernels.
+_STRICT_NUMERICS = {
+    "emulate_precision_casts": True,
+    "eager_numerics.division_rounding": True,
+    "eager_numerics.disable_ftz": True,
+}
+
+
+class _Compiled:
+    """``torch.compile`` with the shared eager fallback of
+    :class:`frame_analytics.functional._LazyCompiled`, compiled with
+    :data:`_STRICT_NUMERICS`."""
+
+    __slots__ = ("_fn", "_key", "_compiled", "_eager_only")
+
+    def __init__(self, fn, key: str):
+        self._fn = fn
+        self._key = key
+        self._compiled = None
+        self._eager_only = False
+
+    @property
+    def active(self) -> bool:
+        return _F._COMPILE_ENABLED and not self._eager_only
+
+    def __call__(self, *args):
+        if not self.active:
+            return self._fn(*args)
+        if self._compiled is None:
+            try:
+                from . import backend
+
+                backend.ensure_host_compiler()
+                self._compiled = torch.compile(
+                    self._fn, dynamic=False, options=_STRICT_NUMERICS)
+            except Exception:  # noqa: BLE001
+                self._eager_only = True
+                return self._fn(*args)
+        try:
+            return self._compiled(*args)
+        except Exception as exc:  # noqa: BLE001
+            import warnings
+
+            warnings.warn(f"torch.compile failed for {self._key} "
+                          f"({type(exc).__name__}); falling back to eager",
+                          RuntimeWarning, stacklevel=2)
+            self._eager_only = True
+            return self._fn(*args)
+
+
+_compiled_fns: dict = {}
+
+
 def _compiled(fn, key: str, like: torch.Tensor):
-    """``fn`` under ``torch.compile`` (one specialisation per shape -- the
+    """``fn`` under ``torch.compile`` (one specialisation per frame size; the
     pyramid hands it several), or plain ``fn`` for small frames.
 
     Compiling keeps the arithmetic: Inductor preserves the order of the tap
-    sums. On CUDA, Triton may contract a multiply-add into an FMA, which moves
-    results by an ulp; measured effect on VMAF < 1e-5.
+    sums, and :class:`_Compiled` turns FMA contraction off.
     """
     if like.shape[-2] * like.shape[-1] < _COMPILE_MIN_PIXELS:
         return fn
-    compiled = _F._maybe_compile(fn, key, dynamic=False)
+    compiled = _compiled_fns.get(key)
+    if compiled is None:
+        compiled = _compiled_fns.setdefault(key, _Compiled(fn, key))
     if not compiled.active:
         return compiled
 
@@ -423,8 +486,11 @@ def _seq_rows_c(fn, x: torch.Tensor) -> torch.Tensor:
         fn(x.data_ptr(), out.data_ptr(), r, w)
         return out
     if _seq_pool is None:
-        from concurrent.futures import ThreadPoolExecutor
-        _seq_pool = ThreadPoolExecutor(max_workers=max(1, torch.get_num_threads()))
+        with _seq_lib_lock:          # VapourSynth calls from many threads
+            if _seq_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _seq_pool = ThreadPoolExecutor(
+                    max_workers=max(1, torch.get_num_threads()))
     step = -(-r // threads)
     step += -step % 8
     xp, op = x.data_ptr(), out.data_ptr()
@@ -624,7 +690,6 @@ def _vif_down(cur: torch.Tensor, scale: int) -> torch.Tensor:
 def _vif_scores(r: torch.Tensor, d: torch.Tensor, *, sigma_nsq: float = 2.0,
                 egl: float = 100.0, exact: bool = True) -> torch.Tensor:
     """``(N, 4)`` float64 ``vif_scale0..3`` (``num/den`` per scale)."""
-    n = r.shape[0]
     level = _compiled(_vif_level, "vmaf:vif_level", r)
     down = _compiled(_vif_down, "vmaf:vif_down", r)
     cur = torch.cat([r, d], dim=0)
@@ -878,7 +943,9 @@ def _sad(a: torch.Tensor, b: torch.Tensor, exact: bool = True) -> torch.Tensor:
         h, w = a.shape[-2:]
         diff = _compiled(_absdiff_impl, "vmaf:absdiff", a)(a, b)
         acc = _seq_sum(diff[:, 0])
-        return (acc / float(w * h)).to(torch.float64)
+        # a tensor divisor: eager CUDA divides by a Python scalar as a
+        # multiply by its reciprocal, which is not the float division C does
+        return (acc / torch.full_like(acc, float(w * h))).to(torch.float64)
     return _compiled(_sad_impl, "vmaf:sad", a)(a, b)
 
 

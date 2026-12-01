@@ -311,6 +311,9 @@ def make_clips(quick=False):
         h, w = 1080, 1920
         nat = _natural(h, w, 3, rng)
         add("natural+blocking 1080p", nat, _blocky(nat, 10.0), bpc_list=(8,))
+        h, w = 2160, 3840
+        nat = _natural(h, w, 2, rng)
+        add("natural+noise 2160p", nat, nat + rng.normal(0, 4, nat.shape), bpc_list=(10,))
     return clips
 
 
@@ -345,7 +348,7 @@ def summary_table(rows):
     groups = {}
     for r in rows:
         kind, bpc = r["clip"].rsplit("/", 1)
-        kind = re.sub(r"\s*(\d+x\d+|1080p)$", "", kind)
+        kind = re.sub(r"\s*(\d+x\d+|1080p|2160p)$", "", kind)
         g = groups.setdefault((kind, bpc), {})
         for k, v in r.items():
             if k in cols or k == "vmaf" or k == "cli_vmaf":
@@ -370,6 +373,7 @@ def main(argv=None):
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--models", default="vmaf_float_v0.6.1,vmaf_float_v0.6.1neg,vmaf_float_4k_v0.6.1")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--filter", default=None, help="only clips whose name contains this")
     args = ap.parse_args(argv)
 
     from frame_analytics.vmaf import _MODEL_DIR
@@ -378,6 +382,8 @@ def main(argv=None):
     report = []
     worst = {}
     for name, ref, dist, bpc in make_clips(args.quick):
+        if args.filter and args.filter not in name:
+            continue
         for mname in args.models.split(","):
             mpath = _MODEL_DIR / (mname + ".json")
             lv = libvmaf_reference(ref, dist, bpc, mpath)
