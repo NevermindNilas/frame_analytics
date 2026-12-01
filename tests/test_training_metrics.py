@@ -309,7 +309,8 @@ def test_gms_loss_gradient_is_finite_at_the_optimum(dev):
 
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("hint", HINTS)
-@pytest.mark.parametrize("dt", [torch.uint8, torch.float32, torch.float64])
+@pytest.mark.parametrize("dt", [torch.uint8, torch.float16, torch.bfloat16,
+                                torch.float32, torch.float64])
 def test_pixel_losses_match_reference(dev, hint, dt):
     a, b = _pair()
     x, y = _t(a, dev, dt)[None, None], _t(b, dev, dt)[None, None]
@@ -325,6 +326,28 @@ def test_pixel_losses_match_reference(dev, hint, dt):
     ]
     for got, want, tol in checks:
         assert abs(float(got) - want) < tol * max(1.0, abs(want))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("dt", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(2, 3, 64, 64), (3, 1, 37, 53), (1, 1, 1, 9)])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_half_pixel_reductions_vector_and_tail(dev, dt, shape, offset):
+    """Half inputs take a 16-byte vector path on CUDA when aligned, the scalar
+    one otherwise (odd sizes, offset views); both must sum the same terms."""
+    g = torch.Generator().manual_seed(5)
+    n = int(np.prod(shape))
+    xa = torch.rand(n + offset, generator=g).to(dt).to(dev)[offset:].view(shape)
+    ya = torch.rand(n + offset, generator=g).to(dt).to(dev)[offset:].view(shape)
+    xd, yd = xa.double(), ya.double()
+    for red in ("mean", "none"):
+        for got, want in (
+            (fa.mse(xa, ya, reduction=red), ((xd - yd) ** 2)),
+            (fa.l1(xa, ya, reduction=red), (xd - yd).abs()),
+        ):
+            want = want.mean() if red == "mean" else want.flatten(1).mean(1)
+            torch.testing.assert_close(got.double().cpu(), want.cpu(),
+                                       rtol=1e-6, atol=0)
 
 
 @pytest.mark.parametrize("dev", DEVICES)

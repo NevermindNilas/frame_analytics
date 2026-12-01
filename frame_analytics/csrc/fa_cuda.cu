@@ -324,6 +324,44 @@ __global__ void pixel_kernel(const T* __restrict__ a, const T* __restrict__ b,
   if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
 }
 
+// half / bfloat16: 8-wide (16-byte) vectorised loads. The generic kernel
+// moved 2 bytes per load and tops out near 660 GB/s on a 3090 -- the loop,
+// not DRAM, was the limit -- where float32 input reaches ~910. Every term is
+// the generic kernel's term, folded into the same TwoSum accumulator; only
+// which thread folds which element changes.
+template <typename T, int OP>
+__global__ void pixel_kernel_v8(const uint4* __restrict__ a, const uint4* __restrict__ b,
+                                double* __restrict__ partial, long n_vec, long tail_start,
+                                const T* __restrict__ a_raw, const T* __restrict__ b_raw,
+                                long n_per_image, float param, int blocks_per_image,
+                                int img0) {
+  __shared__ double warp_sums[32];
+  const int img = img0 + static_cast<int>(blockIdx.y);   // chunked, as above
+  const long vec_base = static_cast<long>(img) * n_vec;
+  float thi = 0.0f, tlo = 0.0f;
+  const long stride = static_cast<long>(blockDim.x) * blocks_per_image;
+  for (long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_vec; i += stride) {
+    const uint4 va = a[vec_base + i];
+    const uint4 vb = b[vec_base + i];
+    const T* ea = reinterpret_cast<const T*>(&va);
+    const T* eb = reinterpret_cast<const T*>(&vb);
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float d = Ld<T>::get(ea, k) - Ld<T>::get(eb, k);
+      two_sum_acc(thi, tlo, pix_term<OP, float>(d, param));
+    }
+  }
+  const long img_base = static_cast<long>(img) * n_per_image;
+  for (long i = tail_start + static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n_per_image; i += stride) {
+    const float d = Ld<T>::get(a_raw, img_base + i) - Ld<T>::get(b_raw, img_base + i);
+    two_sum_acc(thi, tlo, pix_term<OP, float>(d, param));
+  }
+  const double s = block_reduce_sum(
+      static_cast<double>(thi) + static_cast<double>(tlo), warp_sums);
+  if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
+}
+
 // uint8 specialisation: 4-wide vectorised loads. MSE and L1 additionally
 // accumulate in 64-bit integers, so their sums are bit-exact.
 template <int OP>
@@ -1615,6 +1653,36 @@ FA_API int fa_cuda_pixel_reduce(const void* a, const void* b, int dtype,
       done = true;
     }
   }
+
+  // half / bfloat16, 8 to a 16-byte load: same alignment rules as above
+#define FA_PIX_V8(OP)                                                          \
+  for (int64_t i0 = 0; i0 < n_images; i0 += kMaxGridY) {                       \
+    dim3 grid(bpi, static_cast<unsigned>(std::min(kMaxGridY, n_images - i0))); \
+    pixel_kernel_v8<SC16, OP><<<grid, threads, 0, st>>>(                       \
+        reinterpret_cast<const uint4*>(a), reinterpret_cast<const uint4*>(b),  \
+        partial, n_vec, tail, static_cast<const SC16*>(a),                     \
+        static_cast<const SC16*>(b), n_per_image, p, bpi,                      \
+        static_cast<int>(i0));                                                 \
+  }
+  if (!done && (dtype == FA_F16 || dtype == FA_BF16) &&
+      (n_per_image % 8 == 0 || n_images == 1)) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    if (pa % 16 == 0 && pb % 16 == 0) {
+      const long n_vec = static_cast<long>(n_per_image / 8);
+      const long tail = n_vec * 8;
+      if (dtype == FA_F16) {
+        using SC16 = half_t;
+        FA_PIX_DISPATCH(FA_PIX_V8);
+      } else {
+        using SC16 = bf16_t;
+        FA_PIX_DISPATCH(FA_PIX_V8);
+      }
+      FA_LAUNCH_CHECK();
+      done = true;
+    }
+  }
+#undef FA_PIX_V8
 
 // Hoisted out of the dispatch macro below: a preprocessor directive may not
 // appear inside a macro's argument list.
