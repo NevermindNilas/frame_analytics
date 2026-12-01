@@ -250,8 +250,8 @@ def _variant(fn, n_taps: int, t: torch.Tensor, grad: bool):
 
     Dynamo keys its cache and its recompile limit (8) on the code object;
     one shared function would see four tap counts x train/eval x dtypes x
-    devices and fall back to eager. Each copy keeps at most the static and
-    the dynamic-shape entry.
+    devices and fall back to eager. Each copy sees one shape per input
+    resolution.
     """
     key = (fn.__name__, n_taps, grad, t.dtype, t.device.type)
     c = _variants.get(key)
@@ -262,7 +262,12 @@ def _variant(fn, n_taps: int, t: torch.Tensor, grad: bool):
             code = code.replace(co_qualname=name)
         clone = types.FunctionType(code, fn.__globals__, name, fn.__defaults__,
                                    fn.__closure__)
-        c = _maybe_compile(clone, "vifp:" + name)
+        # dynamic=False: one static graph per input resolution. A dynamic
+        # graph (what a second resolution would otherwise turn this into)
+        # measured 1.8x slower on the 4x1080p backward. Past Dynamo's
+        # recompile limit (8 resolutions per copy) the region runs eagerly,
+        # i.e. the original convolution path.
+        c = _maybe_compile(clone, "vifp:" + name, dynamic=False)
         _variants[key] = c
     return c
 
