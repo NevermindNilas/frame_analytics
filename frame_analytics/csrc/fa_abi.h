@@ -38,7 +38,7 @@ extern "C" {
 // Bumped whenever a signature in this header changes meaning.  The loader
 // checks it after dlopen/LoadLibrary, so a stale prebuilt binary sitting next
 // to newer Python sources is rejected loudly instead of corrupting results.
-#define FA_ABI_VERSION 2
+#define FA_ABI_VERSION 3
 
 // dtype codes -- mirrors frame_analytics.backend._DTYPE_CODE
 #define FA_U8    0
@@ -189,23 +189,24 @@ FA_API int fa_cuda_ssim_cs(const void* x, const void* y, int dtype,
 // aux: (dy ? 4 : 3) * N*C * (H-K+1) * (W-K+1) floats of scratch.
 // Exactly one of dL_dmap (a full map) and grad_scalar (a 1-element *device*
 // tensor) must be non-null; the scalar form is what keeps a training step free
-// of device->host syncs.
-FA_API int fa_cuda_ssim_backward(const float* x, const float* y,
+// of device->host syncs. dtype (ABI 3): FA_F16, FA_BF16 or FA_F32; x, y, dx
+// and dy are all of that dtype.
+FA_API int fa_cuda_ssim_backward(const void* x, const void* y, int dtype,
                                  const float* dL_dmap,
                                  const float* grad_scalar,
                                  const float* win, int K,
                                  int N, int C, int H, int W,
                                  double shift, double C1, double C2,
-                                 float* aux, float* dx, float* dy,
+                                 float* aux, void* dx, void* dy,
                                  int device, void* stream);
 
-// gs / gcs: N*C floats each, on the device.
-FA_API int fa_cuda_ssim_cs_backward(const float* x, const float* y,
+// gs / gcs: N*C floats each, on the device. dtype as fa_cuda_ssim_backward.
+FA_API int fa_cuda_ssim_cs_backward(const void* x, const void* y, int dtype,
                                     const float* gs, const float* gcs,
                                     const float* win, int K,
                                     int N, int C, int H, int W,
                                     double shift, double C1, double C2,
-                                    float* aux, float* dx, float* dy,
+                                    float* aux, void* dx, void* dy,
                                     int device, void* stream);
 
 // MS-SSIM, whole pyramid (ABI 2). `pyr` holds the pooled levels and must be
@@ -228,13 +229,14 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
 
 FA_API int fa_cuda_gmsd_workspace(int H, int W, int downsample, int* out_bpp);
 
-// d(per-image mean of the GMS map)/d(x, y), float32 input (ABI 2). g: N
-// float64 upstream gradients on the device. dx / dy may each be null (not
-// both); every element of a non-null one is written.
-FA_API int fa_cuda_gms_backward(const float* x, const float* y,
+// d(per-image mean of the GMS map)/d(x, y); FA_F16 / FA_BF16 / FA_F32 input,
+// gradients in the same dtype (ABI 3). g: N float64 upstream gradients on the
+// device. dx / dy may each be null (not both); every element of a non-null one
+// is written.
+FA_API int fa_cuda_gms_backward(const void* x, const void* y, int dtype,
                                 const double* g, int N, int C, int H, int W,
                                 double Tc, double eps, int downsample,
-                                float* dx, float* dy, int device, void* stream);
+                                void* dx, void* dy, int device, void* stream);
 
 // psum / psumsq: [N*C, bpp] float64 each.  out_mean / out_std: N each.
 FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,

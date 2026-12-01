@@ -41,7 +41,7 @@ _PKG = Path(__file__).resolve().parent
 _CSRC = _PKG / "csrc"
 _LIBDIR = _PKG / "lib"
 
-FA_ABI_VERSION = 2
+FA_ABI_VERSION = 3
 
 # Mirrors the codes in fa_abi.h.
 FA_OK = 0
@@ -501,18 +501,18 @@ def _bind_cuda(lib: ctypes.CDLL) -> ctypes.CDLL:
             ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _P, _P, _I, _P, _P,
               _I, _P], _I),
         "fa_cuda_ssim_backward":
-            ([_P, _P, _P, _P, _P, _I, _I, _I, _I, _I, _D, _D, _D, _P, _P, _P,
-              _I, _P], _I),
+            ([_P, _P, _I, _P, _P, _P, _I, _I, _I, _I, _I, _D, _D, _D, _P, _P,
+              _P, _I, _P], _I),
         "fa_cuda_ssim_cs_backward":
-            ([_P, _P, _P, _P, _P, _I, _I, _I, _I, _I, _D, _D, _D, _P, _P, _P,
-              _I, _P], _I),
+            ([_P, _P, _I, _P, _P, _P, _I, _I, _I, _I, _I, _D, _D, _D, _P, _P,
+              _P, _I, _P], _I),
         "fa_cuda_ms_ssim_workspace": ([_I, _I, _I, _I, _I, _P, _P], _I),
         "fa_cuda_ms_ssim":
             ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _I, _P, _P, _P, _P,
               _I, _P, _P, _P, _P, _I, _P], _I),
         "fa_cuda_gmsd_workspace": ([_I, _I, _I, _P], _I),
         "fa_cuda_gms_backward":
-            ([_P, _P, _P, _I, _I, _I, _I, _D, _D, _I, _P, _P, _I, _P], _I),
+            ([_P, _P, _I, _P, _I, _I, _I, _I, _D, _D, _I, _P, _P, _I, _P], _I),
         "fa_cuda_gmsd":
             ([_P, _P, _I, _I, _I, _I, _I, _D, _D, _I, _P, _P, _I, _P, _P, _I,
               _P], _I),

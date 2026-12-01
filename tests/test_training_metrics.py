@@ -154,6 +154,55 @@ def test_ms_ssim_native_backward_matches_autograd(shape, wrt):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dt", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fn", ["ssim", "ms_ssim", "gms", "gms_full"])
+@pytest.mark.parametrize("wrt", [("x",), ("x", "y")])
+def test_half_precision_native_backward(dt, fn, wrt):
+    """Half / bfloat16 frames take the fused backward directly (no float32
+    copy) and must give what the portable float32 chain gives: the same
+    float32 arithmetic, rounded once into the input dtype."""
+    from frame_analytics import backend as B
+
+    torch.manual_seed(0)
+    x0 = torch.rand(2, 3, 192, 200, device="cuda")
+    y0 = (x0 + 0.05 * torch.randn_like(x0)).clamp(0, 1)
+    x0, y0 = x0.to(dt), y0.to(dt)
+    call = {"ssim": lambda a, b, h: 1 - fa.ssim(a, b, data_range=1.0, backend_hint=h),
+            "ms_ssim": lambda a, b, h: 1 - fa.ms_ssim(a, b, data_range=1.0, backend_hint=h),
+            "gms": lambda a, b, h: 1 - fa.gms(a, b, data_range=1.0, backend_hint=h),
+            "gms_full": lambda a, b, h: 1 - fa.gms(a, b, data_range=1.0, backend_hint=h,
+                                                   downsample=False)}[fn]
+
+    def grads(hint):
+        x = x0.clone().requires_grad_("x" in wrt)
+        y = y0.clone().requires_grad_("y" in wrt)
+        loss = call(x, y, hint)
+        loss.backward()
+        return loss.detach(), x.grad, y.grad
+
+    if B.status()["cuda"]:
+        probe = x0.clone().requires_grad_(True)
+        avail = (B.gms_autograd_available(probe, y0, 1e-12) if fn.startswith("gms")
+                 else B.ssim_autograd_available(probe, y0, 11))
+        assert avail, "half-precision input should take the fused backward"
+    lt, *gt = grads("torch")
+    ln, *gn = grads("auto")
+    assert abs(float(lt) - float(ln)) < 1e-6
+    for r, n in zip(gt, gn):
+        assert (r is None) == (n is None)
+        if r is None:
+            continue
+        assert n.dtype == dt
+        # a mean over ~10^5 pixels puts these gradients near 1e-5, inside
+        # half's subnormal range, so the yardstick is an absolute quantum
+        # there (2^-24) and a relative one (a few ulp) for bfloat16
+        err = (r.double() - n.double()).abs().max().item()
+        scale = r.double().abs().max().item()
+        tol = 8e-3 * scale if dt == torch.bfloat16 else max(1e-3 * scale, 4 * 2.0 ** -24)
+        assert err <= tol, f"max |diff| {err:.3e} > {tol:.3e} (scale {scale:.3e})"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_ms_ssim_backward_matches_finite_differences():
     """Independent check against the float64 forward, not against autograd."""
     rng = np.random.default_rng(2)

@@ -231,6 +231,12 @@ _warned: set = set()
 # gridDim.y / gridDim.z cap: the tile kernels put one plane per z-block.
 _MAX_GRID_YZ = 65535
 
+# Inputs the fused SSIM / MS-SSIM / GMS backwards read directly. All compute in
+# float32 -- the portable path's working dtype for these -- so a half or
+# bfloat16 pair takes the same arithmetic without a float32 copy of either
+# frame, and gets its gradient back in its own dtype.
+_FUSED_GRAD_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 try:  # private, but the only way to see a functorch wrapper without unwrapping it
     from torch._C._functorch import is_functorch_wrapped_tensor as _ft_wrapped
 except Exception:  # pragma: no cover - depends on the torch build
@@ -542,8 +548,8 @@ def ssim_autograd_available(x: torch.Tensor, y: torch.Tensor, win_size: int) -> 
         ext is not None
         and ext.has_cuda
         and x.is_cuda
-        and x.dtype == torch.float32
-        and y.dtype == torch.float32
+        and x.dtype in _FUSED_GRAD_DTYPES
+        and y.dtype is x.dtype
         and x.shape == y.shape
         and x.dim() == 4
         and win_size in (3, 5, 7, 9, 11)
@@ -603,7 +609,7 @@ def ssim_backward(x, y, dL_dmap, grad_scalar, win, shift, C1, C2,
     dy = torch.empty_like(y) if need_dy else None
 
     _check(ext.cuda.fa_cuda_ssim_backward(
-        _ptr(x), _ptr(y), _ptr(dmap), _ptr(gscalar), _ptr(winf), k,
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], _ptr(dmap), _ptr(gscalar), _ptr(winf), k,
         n, c, h, w, float(shift), float(C1), float(C2),
         _ptr(aux), _ptr(dx), _ptr(dy), _dev(x), _stream(x)), ext)
     return dx, dy
@@ -690,8 +696,8 @@ def ssim_cs_autograd_available(x: torch.Tensor, y: torch.Tensor,
         ext is not None
         and ext.has_cuda
         and x.is_cuda
-        and x.dtype == torch.float32
-        and y.dtype == torch.float32
+        and x.dtype in _FUSED_GRAD_DTYPES
+        and y.dtype is x.dtype
         and x.shape == y.shape
         and x.dim() == 4
         and win_size in (3, 5, 7, 9, 11)
@@ -742,7 +748,7 @@ def ssim_cs_backward(x, y, gs, gcs, win, shift, C1, C2, need_dx, need_dy):
     dy = torch.empty_like(y) if need_dy else None
 
     _check(ext.cuda.fa_cuda_ssim_cs_backward(
-        _ptr(x), _ptr(y), _ptr(gsf), _ptr(gcsf), _ptr(winf), k,
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], _ptr(gsf), _ptr(gcsf), _ptr(winf), k,
         n, c, h, w, float(shift), float(C1), float(C2),
         _ptr(aux), _ptr(dx), _ptr(dy), _dev(x), _stream(x)), ext)
     return dx, dy
@@ -880,7 +886,7 @@ def gms_autograd_available(x: torch.Tensor, y: torch.Tensor, eps: float,
         ext is not None
         and ext.has_cuda
         and x.is_cuda and y.is_cuda and x.device == y.device
-        and x.dtype == torch.float32 and y.dtype == torch.float32
+        and x.dtype in _FUSED_GRAD_DTYPES and y.dtype is x.dtype
         and x.shape == y.shape and x.dim() == 4
         and eps > 0
         and 0 < x.shape[0] * x.shape[1] <= _MAX_GRID_YZ
@@ -916,7 +922,7 @@ def gms_backward(x, y, g, T: float, eps: float, downsample: bool,
     dx = torch.empty_like(x) if need_dx else None
     dy = torch.empty_like(y) if need_dy else None
     _check(ext.cuda.fa_cuda_gms_backward(
-        _ptr(x), _ptr(y), _ptr(gd), n, c, h, w, float(T), float(eps),
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], _ptr(gd), n, c, h, w, float(T), float(eps),
         int(downsample), _ptr(dx), _ptr(dy), _dev(x), _stream(x)), ext)
     return dx, dy
 

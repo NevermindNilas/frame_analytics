@@ -765,12 +765,12 @@ __global__ __launch_bounds__(SCOL, 6) void ssim_fused_kernel(
 // the 0.7.0 kernel's.
 // --------------------------------------------------------------------------
 
-template <int KW, bool NEED_DY>
+template <typename T, int KW, bool NEED_DY>
 __global__ __launch_bounds__(SCOL, 4) void ssim_bwd_scatter_kernel(
-    const float* __restrict__ xp, const float* __restrict__ yp,
+    const T* __restrict__ xp, const T* __restrict__ yp,
     const float* __restrict__ mb, const float* __restrict__ mc,
     const float* __restrict__ mtx, const float* __restrict__ mty,
-    float* __restrict__ dx, float* __restrict__ dy,
+    T* __restrict__ dx, T* __restrict__ dy,
     const float* __restrict__ win,
     int H, int W, int Hout, int Wout, float shift, int tile_h) {
 
@@ -854,12 +854,14 @@ __global__ __launch_bounds__(SCOL, 4) void ssim_bwd_scatter_kernel(
       if (!col_ok) continue;
 
       const long o = img_col + static_cast<long>(r - HALO_K) * W;
-      const float xv = xp[o] - shift;
-      const float yv = yp[o] - shift;
+      const float xv = Ld<T>::get(xp, o) - shift;
+      const float yv = Ld<T>::get(yp, o) - shift;
       const float P1 = acc[0];
       const float P2 = acc[1];
-      if (dx) dx[o] = 2.0f * xv * P1 + yv * P2 + acc[2];
-      if (NEED_DY && dy) dy[o] = 2.0f * yv * P1 + xv * P2 + acc[3];
+      // formed in float32 and rounded once into the input dtype: what the
+      // portable chain's float32 cast and its backward hand back
+      if (dx) St<T>::put(dx, o, 2.0f * xv * P1 + yv * P2 + acc[2]);
+      if (NEED_DY && dy) St<T>::put(dy, o, 2.0f * yv * P1 + xv * P2 + acc[3]);
     }
   }
 }
@@ -955,11 +957,12 @@ static inline int finalize(const double* partial, int nrows, int ncols,
 // maps convolved back through the Gaussian and combined with x and y. Shared
 // verbatim between the single-scale and the multi-scale entry points -- only
 // how the maps were *produced* differs.
-static int ssim_bwd_scatter(const float* x, const float* y, const float* ab,
+template <typename T>
+static int ssim_bwd_scatter(const T* x, const T* y, const float* ab,
                             const float* ac, const float* atx, const float* aty,
                             const float* win, int H, int W, int Hout, int Wout,
-                            int K, int planes, double shift, float* dx,
-                            float* dy, cudaStream_t stream) {
+                            int K, int planes, double shift, T* dx,
+                            T* dy, cudaStream_t stream) {
   // the scatter's output grid is the full HxW frame, not the valid map
   const int th = ssim_tile_h(H, W, K);
   const int gx = (W + SCOL - 1) / SCOL;
@@ -967,7 +970,7 @@ static int ssim_bwd_scatter(const float* x, const float* y, const float* ab,
   dim3 block(SCOL);
   dim3 grid(gx, gy, planes);
 #define FA_SCAT(KW, DY)                                                        \
-  ssim_bwd_scatter_kernel<KW, DY><<<grid, block, 0, stream>>>(                 \
+  ssim_bwd_scatter_kernel<T, KW, DY><<<grid, block, 0, stream>>>(                 \
       x, y, ab, ac, atx, aty, dx, dy, win, H, W, Hout, Wout, (float)shift, th)
 #define FA_SCAT_KW(DY)                                                         \
   switch (K) {                                                                 \
@@ -1173,12 +1176,12 @@ __global__ __launch_bounds__(GCOL) void gmsd_kernel(
 constexpr int GB_T = 32;   // downsampled-grid tile edge
 constexpr int GB_BY = 8;   // threads in y
 
-template <bool DOWN, bool NEED_DY>
+template <typename T, bool DOWN, bool NEED_DY>
 __global__ __launch_bounds__(GB_T * GB_BY) void gms_bwd_kernel(
-    const float* __restrict__ xp, const float* __restrict__ yp,
+    const T* __restrict__ xp, const T* __restrict__ yp,
     const double* __restrict__ g, double npix, int C,
     int H, int W, int Hd, int Wd, int Hout, int Wout, float Tc, float eps,
-    float* __restrict__ dx, float* __restrict__ dy) {
+    T* __restrict__ dx, T* __restrict__ dy) {
   constexpr int SS = GB_T + 4;   // staged edge: 2-pixel halo each side
   constexpr int SG = GB_T + 2;   // coefficient-map edge: 2 above/left
   __shared__ float s_x[SS][SS];
@@ -1204,12 +1207,14 @@ __global__ __launch_bounds__(GB_T * GB_BY) void gms_bwd_kernel(
     if (gy >= 0 && gy < Hd && gx >= 0 && gx < Wd) {
       if (DOWN) {
         const long o = plane_off + static_cast<long>(2 * gy) * W + 2 * gx;
-        xv = 0.25f * (xp[o] + xp[o + 1] + xp[o + W] + xp[o + W + 1]);
-        yv = 0.25f * (yp[o] + yp[o + 1] + yp[o + W] + yp[o + W + 1]);
+        xv = 0.25f * (Ld<T>::get(xp, o) + Ld<T>::get(xp, o + 1) +
+                      Ld<T>::get(xp, o + W) + Ld<T>::get(xp, o + W + 1));
+        yv = 0.25f * (Ld<T>::get(yp, o) + Ld<T>::get(yp, o + 1) +
+                      Ld<T>::get(yp, o + W) + Ld<T>::get(yp, o + W + 1));
       } else {
         const long o = plane_off + static_cast<long>(gy) * W + gx;
-        xv = xp[o];
-        yv = yp[o];
+        xv = Ld<T>::get(xp, o);
+        yv = Ld<T>::get(yp, o);
       }
     }
     s_x[r][c] = xv;
@@ -1288,14 +1293,14 @@ __global__ __launch_bounds__(GB_T * GB_BY) void gms_bwd_kernel(
         for (int fc = 2 * j; fc < c_end; ++fc) {
           const bool in = fr < 2 * i + 2 && fc < 2 * j + 2;
           const long o = plane_off + static_cast<long>(fr) * W + fc;
-          if (dx) dx[o] = in ? 0.25f * d1 : 0.0f;
-          if (NEED_DY && dy) dy[o] = in ? 0.25f * d2 : 0.0f;
+          if (dx) St<T>::put(dx, o, in ? 0.25f * d1 : 0.0f);
+          if (NEED_DY && dy) St<T>::put(dy, o, in ? 0.25f * d2 : 0.0f);
         }
       }
     } else {
       const long o = plane_off + static_cast<long>(i) * W + j;
-      if (dx) dx[o] = d1;
-      if (NEED_DY && dy) dy[o] = d2;
+      if (dx) St<T>::put(dx, o, d1);
+      if (NEED_DY && dy) St<T>::put(dy, o, d2);
     }
   }
 }
@@ -1868,13 +1873,25 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
 // once per training step.
 // --------------------------------------------------------------------------
 
-FA_API int fa_cuda_ssim_backward(const float* x, const float* y,
+// The differentiable kernels take the floating dtypes autograd can hand them
+// (half, bfloat16, float32): the moments are formed in float32 either way, so
+// a half input is read as-is instead of being cast to a float32 copy first,
+// and its gradient is written straight back in half.
+#define FA_DISPATCH_GRAD(CODE, ...)                                            \
+  switch (CODE) {                                                              \
+    case FA_F16:  { using scalar_t = half_t; __VA_ARGS__ } break;              \
+    case FA_BF16: { using scalar_t = bf16_t; __VA_ARGS__ } break;              \
+    case FA_F32:  { using scalar_t = float;  __VA_ARGS__ } break;              \
+    default: return FA_E_DTYPE;                                                \
+  }
+
+FA_API int fa_cuda_ssim_backward(const void* x, const void* y, int dtype,
                                  const float* dL_dmap,
                                  const float* grad_scalar,
                                  const float* win, int K,
                                  int N, int C, int H, int W,
                                  double shift, double C1, double C2,
-                                 float* aux, float* dx, float* dy,
+                                 float* aux, void* dx, void* dy,
                                  int device, void* stream) {
   if (!x || !y || !win || !aux) return FA_E_ARG;
   if (!dx && !dy) return FA_E_ARG;
@@ -1905,24 +1922,29 @@ FA_API int fa_cuda_ssim_backward(const float* x, const float* y,
     dim3 block(SCOL);
     dim3 grid(gx, gy, planes);
 #define FA_PREP(KW)                                                            \
-  ssim_fused_kernel<float, MODE_PREP, KW><<<grid, block, 0, st>>>(             \
-      x, y, nullptr, nullptr, dL_dmap, grad_scalar, grad_norm, ab, ac, atx,    \
+  ssim_fused_kernel<scalar_t, MODE_PREP, KW><<<grid, block, 0, st>>>(          \
+      static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),        \
+      nullptr, nullptr, dL_dmap, grad_scalar, grad_norm, ab, ac, atx,          \
       aty, H, W, Hout, Wout, (float)shift, (float)C1, (float)C2, win, 0,       \
       nullptr, nullptr, nullptr, th)
-    switch (K) {
-      case 11: FA_PREP(11); break;
-      case 9:  FA_PREP(9);  break;
-      case 7:  FA_PREP(7);  break;
-      case 5:  FA_PREP(5);  break;
-      case 3:  FA_PREP(3);  break;
-      default: return FA_E_WINDOW;
-    }
+    FA_DISPATCH_GRAD(dtype, {
+      switch (K) {
+        case 11: FA_PREP(11); break;
+        case 9:  FA_PREP(9);  break;
+        case 7:  FA_PREP(7);  break;
+        case 5:  FA_PREP(5);  break;
+        case 3:  FA_PREP(3);  break;
+        default: return FA_E_WINDOW;
+      }
+      FA_LAUNCH_CHECK();
+      return ssim_bwd_scatter(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          ab, ac, atx, aty, win, H, W, Hout, Wout, K, planes, shift,
+          static_cast<scalar_t*>(dx), static_cast<scalar_t*>(dy), st);
+    })
 #undef FA_PREP
-    FA_LAUNCH_CHECK();
   }
-
-  return ssim_bwd_scatter(x, y, ab, ac, atx, aty, win, H, W, Hout, Wout, K,
-                          planes, shift, dx, dy, st);
+  return FA_E_INTERNAL;   // unreachable: every dispatch arm returns
 }
 
 // --------------------------------------------------------------------------
@@ -1935,12 +1957,12 @@ FA_API int fa_cuda_ssim_backward(const float* x, const float* y,
 // device->host syncs.
 // --------------------------------------------------------------------------
 
-FA_API int fa_cuda_ssim_cs_backward(const float* x, const float* y,
+FA_API int fa_cuda_ssim_cs_backward(const void* x, const void* y, int dtype,
                                     const float* gs, const float* gcs,
                                     const float* win, int K,
                                     int N, int C, int H, int W,
                                     double shift, double C1, double C2,
-                                    float* aux, float* dx, float* dy,
+                                    float* aux, void* dx, void* dy,
                                     int device, void* stream) {
   if (!x || !y || !gs || !gcs || !win || !aux) return FA_E_ARG;
   if (!dx && !dy) return FA_E_ARG;
@@ -1967,32 +1989,38 @@ FA_API int fa_cuda_ssim_cs_backward(const float* x, const float* y,
     dim3 block(SCOL);
     dim3 grid(gx, gy, planes);
 #define FA_PREP_CS(KW)                                                         \
-  ssim_fused_kernel<float, MODE_PREP_CS, KW><<<grid, block, 0, st>>>(          \
-      x, y, nullptr, nullptr, nullptr, nullptr, grad_norm, ab, ac, atx, aty,   \
+  ssim_fused_kernel<scalar_t, MODE_PREP_CS, KW><<<grid, block, 0, st>>>(       \
+      static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),        \
+      nullptr, nullptr, nullptr, nullptr, grad_norm, ab, ac, atx, aty,         \
       H, W, Hout, Wout, (float)shift, (float)C1, (float)C2, win, 0, nullptr,   \
       gs, gcs, th)
-    switch (K) {
-      case 11: FA_PREP_CS(11); break;
-      case 9:  FA_PREP_CS(9);  break;
-      case 7:  FA_PREP_CS(7);  break;
-      case 5:  FA_PREP_CS(5);  break;
-      case 3:  FA_PREP_CS(3);  break;
-      default: return FA_E_WINDOW;
-    }
+    FA_DISPATCH_GRAD(dtype, {
+      switch (K) {
+        case 11: FA_PREP_CS(11); break;
+        case 9:  FA_PREP_CS(9);  break;
+        case 7:  FA_PREP_CS(7);  break;
+        case 5:  FA_PREP_CS(5);  break;
+        case 3:  FA_PREP_CS(3);  break;
+        default: return FA_E_WINDOW;
+      }
+      FA_LAUNCH_CHECK();
+      return ssim_bwd_scatter(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          ab, ac, atx, aty, win, H, W, Hout, Wout, K, planes, shift,
+          static_cast<scalar_t*>(dx), static_cast<scalar_t*>(dy), st);
+    })
 #undef FA_PREP_CS
-    FA_LAUNCH_CHECK();
   }
-
-  return ssim_bwd_scatter(x, y, ab, ac, atx, aty, win, H, W, Hout, Wout, K,
-                          planes, shift, dx, dy, st);
+  return FA_E_INTERNAL;   // unreachable: every dispatch arm returns
 }
 
-// d(per-image mean GMS)/d(x, y) for float32 input (ABI 2). g: N float64
-// upstream gradients on the device. dx / dy may each be null (not both).
-FA_API int fa_cuda_gms_backward(const float* x, const float* y,
+// d(per-image mean GMS)/d(x, y) (ABI 3: half / bfloat16 / float32 input, the
+// gradients written in the same dtype). g: N float64 upstream gradients on the
+// device. dx / dy may each be null (not both).
+FA_API int fa_cuda_gms_backward(const void* x, const void* y, int dtype,
                                 const double* g, int N, int C, int H, int W,
                                 double Tc, double eps, int downsample,
-                                float* dx, float* dy, int device, void* stream) {
+                                void* dx, void* dy, int device, void* stream) {
   if (!x || !y || !g) return FA_E_ARG;
   if (!dx && !dy) return FA_E_ARG;
   if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return FA_E_SHAPE;
@@ -2006,13 +2034,17 @@ FA_API int fa_cuda_gms_backward(const float* x, const float* y,
   dim3 block(GB_T, GB_BY);
   dim3 grid((Wd + GB_T - 1) / GB_T, (Hd + GB_T - 1) / GB_T, N * C);
 #define FA_GMSB(DOWN, DY)                                                      \
-  gms_bwd_kernel<DOWN, DY><<<grid, block, 0, st>>>(                            \
-      x, y, g, npix, C, H, W, Hd, Wd, Hout, Wout, (float)Tc, (float)eps, dx, dy)
-  if (downsample) {
-    if (dy) { FA_GMSB(true, true); } else { FA_GMSB(true, false); }
-  } else {
-    if (dy) { FA_GMSB(false, true); } else { FA_GMSB(false, false); }
-  }
+  gms_bwd_kernel<scalar_t, DOWN, DY><<<grid, block, 0, st>>>(                  \
+      static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), g,    \
+      npix, C, H, W, Hd, Wd, Hout, Wout, (float)Tc, (float)eps,                \
+      static_cast<scalar_t*>(dx), static_cast<scalar_t*>(dy))
+  FA_DISPATCH_GRAD(dtype, {
+    if (downsample) {
+      if (dy) { FA_GMSB(true, true); } else { FA_GMSB(true, false); }
+    } else {
+      if (dy) { FA_GMSB(false, true); } else { FA_GMSB(false, false); }
+    }
+  })
 #undef FA_GMSB
   FA_LAUNCH_CHECK();
   return FA_OK;
