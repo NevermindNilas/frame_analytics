@@ -49,7 +49,7 @@ rejected, as libvmaf rejects them.
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Optional
 
 import numpy as np
 import torch

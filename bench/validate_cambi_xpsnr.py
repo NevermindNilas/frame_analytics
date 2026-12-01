@@ -16,8 +16,6 @@ the stats file double with 4, compared at those precisions.
 from __future__ import annotations
 
 import argparse
-import math
-import os
 import sys
 import tempfile
 import time
@@ -121,6 +119,8 @@ def run_cambi(args, work):
     fails = 0
     rows = []
     for name, kind, distk, h, w, bd, opts, frames in cambi_cases(args.quick):
+        if args.only not in name:
+            continue
         chroma = "444" if (h % 2 or w % 2) else "420"
         ref = rc.make_clip(kind, h, w, bd, frames, chroma=chroma, seed=3)
         dist = ref
@@ -216,6 +216,8 @@ def run_xpsnr(args, work):
     fails = 0
     n = 0
     for name, kind, h, w, bd, frames, strength, quant, chroma, fps in xpsnr_cases(args.quick):
+        if args.only not in name:
+            continue
         ref = rc.make_clip(kind, h, w, bd, frames, chroma=chroma, seed=5)
         dist = rc.distort(ref, bd, strength, seed=9, quant=quant)
         pr = work / "x_ref.y4m"
@@ -273,6 +275,7 @@ def main():
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--backend", default="auto")
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--only", default="", help="run only cases whose name contains this")
     args = ap.parse_args()
     fails = 0
     with tempfile.TemporaryDirectory(prefix="fa_validate_") as td:
