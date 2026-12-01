@@ -391,6 +391,12 @@ def mse(
 
     x4, y4, L, mode = _prep(x, y, luma, crop_border, None)
     wdt = _work_dtype(x4, dtype)
+    if mode is not None and wdt == torch.float32:
+        # luma and the reduction in one pass, no luma plane in memory
+        fast = backend.try_luma_pixel(x4, y4, LUMA_COEFFS[mode], L, op=_OP_MSE,
+                                      param=0.0, per_image=per_image)
+        if fast is not None:
+            return fast.to(out_dtype)
     x4, y4 = _apply_luma(x4, y4, mode, L, wdt)
 
     fast = backend.try_mse(x4, y4, per_image=per_image, dtype=out_dtype)
@@ -448,8 +454,15 @@ def psnr(
             return fast
 
     x4, y4, L, mode = _prep(x, y, luma, crop_border, data_range)
-    x4, y4 = _apply_luma(x4, y4, mode, L, _work_dtype(x4, dtype))
     bias = _psnr_bias(L)
+    if not eps and mode is not None and _work_dtype(x4, dtype) == torch.float32:
+        # Y-PSNR in one pass: luma, squared error and dB, no luma plane
+        fast = backend.try_luma_pixel(x4, y4, LUMA_COEFFS[mode], L, op=_OP_MSE,
+                                      param=0.0, per_image=reduction == "none",
+                                      psnr_bias=bias)
+        if fast is not None:
+            return fast.to(out_dtype)
+    x4, y4 = _apply_luma(x4, y4, mode, L, _work_dtype(x4, dtype))
 
     if not eps:
         # native path folds the dB conversion into the reduction kernel
@@ -1408,13 +1421,19 @@ def _pixel_loss(name, x, y, param, reduction, dtype, out_dtype, luma,
         raise ValueError(f"reduction must be 'mean' or 'none', got {reduction!r}")
     x4, y4, L, mode = _prep(x, y, luma, crop_border, None)
     wdt = _work_dtype(x4, dtype)
-    x4, y4 = _apply_luma(x4, y4, mode, L, wdt)
     op, fn_mean, fn_per_image = _PIXEL_OPS[name]
     per_image = reduction == "none"
 
     backend = _sys.modules.get("frame_analytics.backend")
     if backend is None:
         from . import backend
+
+    if backend_hint != "torch" and mode is not None and wdt == torch.float32:
+        fast = backend.try_luma_pixel(x4, y4, LUMA_COEFFS[mode], L, op=op,
+                                      param=param, per_image=per_image)
+        if fast is not None:
+            return fast.to(out_dtype)
+    x4, y4 = _apply_luma(x4, y4, mode, L, wdt)
 
     if backend_hint != "torch":
         fast = backend.try_pixel(x4, y4, op=op, param=param,

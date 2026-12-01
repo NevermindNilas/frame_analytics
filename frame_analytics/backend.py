@@ -342,6 +342,51 @@ def try_luma_pair(x: torch.Tensor, y: torch.Tensor, coeffs, L: float,
     return ox, oy
 
 
+def try_luma_pixel(x: torch.Tensor, y: torch.Tensor, coeffs, L: float, *,
+                   op: int, param: float, per_image: bool,
+                   psnr_bias: Optional[float] = None) -> Optional[torch.Tensor]:
+    """A pixel reduction (MSE / PSNR / L1 / ...) of the float32 luma of an
+    ``(N, 3, H, W)`` pair -- strided views welcome -- in one CUDA pass, with
+    no luma plane in memory. ``None`` if it does not apply; the caller then
+    takes :func:`try_luma_pair` plus the ordinary reduction, which sums the
+    same terms.
+    """
+    ext = load()
+    if ext is None or not ext.has_cuda or not _usable(x, y):
+        return None
+    if not (x.is_cuda and y.is_cuda and x.device == y.device):
+        return None
+    if x.dtype == torch.float64:
+        return None   # the working dtype is float64 there: the two-pass path
+    if (x.dim() != 4 or x.shape != y.shape or x.shape[1] != 3
+            or x.stride() != y.stride() or x.stride(-1) != 1):
+        return None
+    n, _, h, w = (int(s) for s in x.shape)
+    if n == 0 or h == 0 or w == 0:
+        return None
+    sn, sc, sh, _ = (int(s) for s in x.stride())
+    cr, cg, cb, off = coeffs
+    try:
+        dev = _dev(x)
+        bpi = _pixel_workspace(ext, n, h * w, dev)
+        partial = _f64(x.device, n, bpi)
+        bias = psnr_bias if psnr_bias is not None else _PSNR_NONE
+        want_psnr = bias != _PSNR_NONE
+        out = _f64(x.device, n) if per_image else _f64(x.device)
+        sinks: list = [None, None, None, None]
+        sinks[(2 if want_psnr else 0) + (0 if per_image else 1)] = out
+        _check(ext.cuda.fa_cuda_luma_pixel_reduce(
+            _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, h, w, sn, sc, sh,
+            float(cr), float(cg), float(cb), float(off * L) if off else 0.0,
+            int(op), float(param), float(bias), _ptr(partial), bpi,
+            _ptr(sinks[0]), _ptr(sinks[1]), _ptr(sinks[2]), _ptr(sinks[3]),
+            dev, _stream(x)), ext)
+    except Exception as exc:
+        _warn_once(exc)
+        return None
+    return out
+
+
 # Block counts are a property of the kernel, so Python has to ask for them --
 # but the answer only depends on the shape, and asking is a CUDA runtime call.
 # Caching it keeps the query out of a graph capture entirely, since the warm-up

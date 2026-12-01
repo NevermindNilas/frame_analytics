@@ -518,6 +518,9 @@ def _bind_cuda(lib: ctypes.CDLL) -> ctypes.CDLL:
         "fa_cuda_luma_pair":
             ([_P, _P, _I, _I, _I, _I, _L, _L, _L, _D, _D, _D, _D, _I, _P, _P,
               _I, _P], _I),
+        "fa_cuda_luma_pixel_reduce":
+            ([_P, _P, _I, _I, _I, _I, _L, _L, _L, _D, _D, _D, _D, _I, _D, _D,
+              _P, _I, _P, _P, _P, _P, _I, _P], _I),
         "fa_cuda_gmsd":
             ([_P, _P, _I, _I, _I, _I, _I, _D, _D, _I, _P, _P, _I, _P, _P, _I,
               _P], _I),

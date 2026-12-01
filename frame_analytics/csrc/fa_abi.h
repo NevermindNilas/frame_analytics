@@ -257,6 +257,21 @@ FA_API int fa_cuda_luma_pair(const void* x, const void* y, int dtype,
                              int out_dtype, void* out_x, void* out_y,
                              int device, void* stream);
 
+// fa_cuda_pixel_reduce over the float32 luma of the same strided view, without
+// materialising it (ABI 3): luma as fa_cuda_luma_pair, then op / param /
+// psnr_bias / sinks as fa_cuda_pixel_reduce, with n_per_image = Hc*Wc and
+// bpi from fa_cuda_pixel_workspace(N, Hc*Wc).
+FA_API int fa_cuda_luma_pixel_reduce(const void* x, const void* y, int dtype,
+                                     int N, int Hc, int Wc,
+                                     int64_t sN, int64_t sC, int64_t sH,
+                                     double cr, double cg, double cb, double off,
+                                     int op, double param, double psnr_bias,
+                                     double* partial, int bpi,
+                                     double* out_per_image, double* out_total,
+                                     double* out_psnr_per_image,
+                                     double* out_psnr_total,
+                                     int device, void* stream);
+
 // psum / psumsq: [N*C, bpp] float64 each.  out_mean / out_std: N each.
 FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,
                         int N, int C, int H, int W,

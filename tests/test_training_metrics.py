@@ -458,6 +458,36 @@ def test_native_luma_matches_rgb_to_luma(dev, dt, mode, crop):
 
 
 @pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("dt", [torch.uint8, torch.float16, torch.float32])
+@pytest.mark.parametrize("crop", [0, 3])
+def test_fused_luma_pixel_matches_two_pass(dev, dt, crop):
+    """Y-PSNR / Y-MSE / Y-L1 / ... computed in one pass (CUDA) must equal the
+    same reduction over the explicit luma planes, to the accumulator's
+    rounding."""
+    from frame_analytics import functional as F_
+
+    g = torch.Generator().manual_seed(4)
+    x = (torch.rand(2, 3, 45, 61, generator=g) * 255).to(dt).to(dev)
+    y = (torch.rand(2, 3, 45, 61, generator=g) * 255).to(dt).to(dev)
+    x4, y4, L, m = F_._prep(x, y, "matlab", crop, None)
+    lx = F_.rgb_to_luma(x4, m, data_range=L)
+    ly = F_.rgb_to_luma(y4, m, data_range=L)
+    kw = dict(luma="matlab", crop_border=crop)
+    for red in ("mean", "none"):
+        for got, want in (
+            (fa.psnr(x, y, reduction=red, **kw), fa.psnr(lx, ly, data_range=L, reduction=red)),
+            (fa.mse(x, y, reduction=red, **kw), fa.mse(lx, ly, reduction=red)),
+            (fa.l1(x, y, reduction=red, **kw), fa.l1(lx, ly, reduction=red)),
+            (fa.charbonnier(x, y, reduction=red, **kw), fa.charbonnier(lx, ly, reduction=red)),
+            (fa.huber(x, y, reduction=red, **kw), fa.huber(lx, ly, reduction=red)),
+        ):
+            assert got.dtype == want.dtype and got.shape == want.shape
+            # CPU: the native luma pass is within an ulp of rgb_to_luma
+            torch.testing.assert_close(got, want, atol=0,
+                                       rtol=1e-12 if dev == "cuda" else 1e-6)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
 def test_luma_true_is_bt601(dev):
     a, b = _rgb_pair()
     x, y = _t(a, dev)[None], _t(b, dev)[None]

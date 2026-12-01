@@ -1580,6 +1580,45 @@ __global__ void luma_pair_kernel(const T* __restrict__ xs, const T* __restrict__
   }
 }
 
+// Luma and the pixel reduction in one pass: Y-PSNR / Y-MSE / Y-L1 straight
+// off the cropped RGB view, with no luma plane in memory at all. Each luma
+// value is luma_pair_kernel's (same rounding sequence) and each term is
+// pixel_kernel's on it, so the result matches luma-then-reduce up to the
+// order the float-float accumulator folds the terms in. Blocks walk whole
+// rows (block b takes rows b, b + bpi, ...), so there is no per-pixel index
+// division.
+template <typename T, int OP>
+__global__ void luma_pixel_kernel(const T* __restrict__ xs, const T* __restrict__ ys,
+                                  double* __restrict__ partial, int Hc, int Wc,
+                                  long sN, long sC, long sH, float cr, float cg,
+                                  float cb, float off, int has_off, float param,
+                                  int blocks_per_image, int img0) {
+  __shared__ double warp_sums[32];
+  const int img = img0 + static_cast<int>(blockIdx.y);
+  using Op = LumaOp<float>;
+  float thi = 0.0f, tlo = 0.0f;
+  for (int row = blockIdx.x; row < Hc; row += blocks_per_image) {
+    const long rbase = static_cast<long>(img) * sN + static_cast<long>(row) * sH;
+    for (int col = threadIdx.x; col < Wc; col += blockDim.x) {
+      const long i = rbase + col;
+      float lx = Op::add(Op::add(Op::mul(cr, Ld<T>::get(xs, i)),
+                                 Op::mul(cg, Ld<T>::get(xs, i + sC))),
+                         Op::mul(cb, Ld<T>::get(xs, i + 2 * sC)));
+      float ly = Op::add(Op::add(Op::mul(cr, Ld<T>::get(ys, i)),
+                                 Op::mul(cg, Ld<T>::get(ys, i + sC))),
+                         Op::mul(cb, Ld<T>::get(ys, i + 2 * sC)));
+      if (has_off) {
+        lx = Op::add(lx, off);
+        ly = Op::add(ly, off);
+      }
+      two_sum_acc(thi, tlo, pix_term<OP, float>(lx - ly, param));
+    }
+  }
+  const double s = block_reduce_sum(
+      static_cast<double>(thi) + static_cast<double>(tlo), warp_sums);
+  if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
+}
+
 }  // namespace fa
 
 // --------------------------------------------------------------------------
@@ -2267,6 +2306,47 @@ FA_API int fa_cuda_luma_pair(const void* x, const void* y, int dtype,
   }
   FA_LAUNCH_CHECK();
   return FA_OK;
+}
+
+FA_API int fa_cuda_luma_pixel_reduce(const void* x, const void* y, int dtype,
+                                     int N, int Hc, int Wc,
+                                     int64_t sN, int64_t sC, int64_t sH,
+                                     double cr, double cg, double cb, double off,
+                                     int op, double param, double psnr_bias,
+                                     double* partial, int bpi,
+                                     double* out_per_image, double* out_total,
+                                     double* out_psnr_per_image,
+                                     double* out_psnr_total,
+                                     int device, void* stream) {
+  if (!x || !y || !partial) return FA_E_ARG;
+  if (op < 0 || op > 3) return FA_E_OP;
+  if (N <= 0 || Hc <= 0 || Wc <= 0 || bpi <= 0) return FA_E_SHAPE;
+  FA_DEVICE_SCOPE(device);
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  constexpr int64_t kMaxGridY = 65535;
+  const int has_off = off != 0.0;
+#define FA_LPIX(OP)                                                            \
+  for (int64_t i0 = 0; i0 < N; i0 += kMaxGridY) {                              \
+    dim3 grid(bpi, static_cast<unsigned>(std::min<int64_t>(kMaxGridY, N - i0)));\
+    luma_pixel_kernel<scalar_t, OP><<<grid, 256, 0, st>>>(                     \
+        static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),      \
+        partial, Hc, Wc, static_cast<long>(sN), static_cast<long>(sC),         \
+        static_cast<long>(sH), (float)cr, (float)cg, (float)cb, (float)off,    \
+        has_off, (float)param, bpi, static_cast<int>(i0));                     \
+  }
+  FA_DISPATCH(dtype, {
+    switch (op) {
+      case FA_OP_MSE:   FA_LPIX(FA_OP_MSE);   break;
+      case FA_OP_L1:    FA_LPIX(FA_OP_L1);    break;
+      case FA_OP_CHARB: FA_LPIX(FA_OP_CHARB); break;
+      default:          FA_LPIX(FA_OP_HUBER); break;
+    }
+  })
+#undef FA_LPIX
+  FA_LAUNCH_CHECK();
+  const double per = static_cast<double>(Hc) * Wc;
+  return finalize(partial, N, bpi, per, per * N, psnr_bias, out_per_image,
+                  out_total, out_psnr_per_image, out_psnr_total, st);
 }
 
 FA_API int fa_cuda_gmsd_workspace(int H, int W, int downsample, int* out_bpp) {
