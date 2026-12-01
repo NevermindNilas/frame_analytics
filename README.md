@@ -889,7 +889,18 @@ transcribed from libvmaf 3.2 rather than approximated: the same filters and
 mirror rules, the same float32 arithmetic in the same order, the same
 `log2f` approximation, the same ADM border regions, the same float32
 row-by-row accumulation, and the libsvm nu-SVR on top. It is not `adm_like`
-(which is ADM-*inspired*); this one is the real thing.
+(which is ADM-*inspired*); this one is the real thing. Every feature comes
+out **bit-identical** to libvmaf's, on CPU and on CUDA (below).
+
+The feature extraction runs in native kernels — the `fa_video_cpu` /
+`fa_video_cuda` libraries CAMBI and XPSNR use, built without fast-math or
+FMA contraction — one call per chunk of frames, multi-threaded (torch's
+thread count) on the CPU. Wheels ship them prebuilt; a source install
+compiles them once on first use (~4 s for the CPU library, ~8 s with the
+CUDA one) and caches them under `FA_BUILD_DIR`. There is no `torch.compile`
+and no per-frame-size compilation. Without a native library (`FA_NATIVE=0`,
+or no compiler and no prebuilt binary) a plain PyTorch path computes the
+same features, much more slowly (~4 fps at 1080p on the CPU).
 
 ```python
 import frame_analytics as fa
@@ -940,68 +951,82 @@ float extractors out), through its C API for full double precision, plus the
 `vmaf` CLI on the same y4m files. `bench/validate_vmaf.py`: gradients+noise,
 natural content (+noise, blur, JPEG-like 8×8 DCT blocking, sharpening),
 white noise, flat frames, identical pairs; 97×131 (odd), 144×176, 240×352,
-720×1280 and 1080p; 8 and 10 bit; all three models. Max |error| over every
-frame of every clip:
+720×1280, 1080p and 2160p; 8 and 10 bit; all three models. Max |error| over
+every frame of every clip (62 clips × 3 models), CPU and CUDA alike:
 
-| clip | bits | vif s0..s3 | adm2 | adm s0..s3 | motion2 | VMAF 4k | VMAF v0.6.1 | VMAF neg |
-|---|---|---|---|---|---|---|---|---|
-| gradient+noise | 8bit | 0 | 0 | 0 | 0 | 4.5e-12 | 4.1e-12 | 5.7e-12 |
-| gradient+noise | 10bit | 0 | 0 | 0 | 0 | 6.3e-12 | 3.5e-12 | 5.0e-06 |
-| natural+noise | 8bit | 0 | 1.9e-08 | 8.8e-08 | 0 | 1.6e-06 | 2.0e-06 | 8.4e-06 |
-| natural+noise | 10bit | 0 | 7.4e-08 | 1.5e-07 | 0 | 1.3e-05 | 1.6e-05 | 8.4e-06 |
-| natural+blur | 8bit | 0 | 3.8e-08 | 7.5e-08 | 0 | 6.0e-06 | 7.4e-06 | 7.8e-06 |
-| natural+blur | 10bit | 0 | 3.7e-08 | 8.0e-08 | 0 | 6.0e-06 | 7.3e-06 | 1.1e-05 |
-| natural+blocking | 8bit | 0 | 3.1e-08 | 1.1e-07 | 0 | 5.5e-06 | 6.7e-06 | 8.7e-06 |
-| natural+blocking | 10bit | 0 | 2.0e-08 | 1.7e-07 | 0 | 3.6e-06 | 4.4e-06 | 1.2e-05 |
-| white noise | 8bit | 0 | 3.8e-08 | 1.5e-07 | 0 | 6.1e-06 | 7.4e-06 | 6.7e-06 |
-| white noise | 10bit | 0 | 3.8e-08 | 1.5e-07 | 0 | 6.1e-06 | 7.4e-06 | 6.7e-06 |
-| natural, enhanced | 8bit | 0 | 0 | 0 | 0 | 0 | 6.0e-13 | 5.7e-12 |
-| natural, enhanced | 10bit | 0 | 0 | 0 | 0 | 9.4e-13 | 2.1e-12 | 4.4e-12 |
-| flat | 8bit | 0 | 1.6e-08 | 1.0e-07 | 0 | 2.8e-06 | 3.5e-06 | 2.5e-06 |
-| flat | 10bit | 0 | 0 | 0 | 0 | 6.3e-12 | 4.3e-12 | 3.4e-12 |
-| identical | 8bit | 0 | 0 | 0 | 0 | 0 | 4.0e-12 | 4.0e-12 |
-| **all clips** | | **0** | **7.4e-08** | **1.7e-07** | **0** | **1.3e-05** | **1.6e-05** | **1.2e-05** |
+| | vif s0..s3 | adm2 | adm s0..s3 | motion, motion2 | VMAF (3 models) | vs the CLI |
+|---|---|---|---|---|---|---|
+| 0.9 (`torch.compile` path) | 0 | 7.4e-08 | 1.7e-07 | 0 | 1.6e-05 | 1.6e-05 |
+| **now (native kernels)** | **0** | **0** | **0** | **0** | **7.1e-12** | 5.0e-07 |
 
-VIF and motion are **bit-identical** to libvmaf, on CPU and on CUDA: every
-per-pixel term is reproduced exactly, and the sums are taken in libvmaf's
-own float32 row-by-row order (`exact=True`, the default). The compiled
-kernels run with Inductor's strict numerics (no FMA contraction, IEEE
-division): left to its defaults, Triton contracts `E[x²] − μ²` into an FMA,
-which is a different number in a cancellation, and VMAF moved by up to 3e-3.
-ADM agrees to the last bit in most frames; the exceptions come from libvmaf
-dividing by `_mm_rcp_ss` plus one Newton step (`rcp_s` in `adm_tools.c`), a
-hardware *estimate* of 1/x whose table differs between CPU vendors (so
-libvmaf's own ADM is not portable bit for bit either), where this uses an
-exact division — confirmed by swapping in the real instruction, which makes
-those frames exact. One 1-ulp ADM case on an odd-size frame remains
-unexplained. `exact=False` sums in float64 instead: closer to the true value,
-further from libvmaf (up to ~2e-5 on `vif_scale0` of large flat frames).
+Every feature of every frame is the same float as libvmaf's. The VMAF score
+differs by ~1e-11 only because the SVM's double-precision sums are added in a
+different order; the CLI column is the CLI's 6-decimal printing.
+
+What it takes, besides libvmaf's own operation order and float32 row-by-row
+sums: no FMA anywhere (`-ffp-contract=off`, `-fmad=false`, and the CUDA code
+spells out every rounding with `__fmul_rn`-style intrinsics); double
+precision exactly where libvmaf's C promotes to double (VIF's log arguments,
+ADM's gain limit, and its `0.0333333351` / `0.0666666701` masking constants,
+which are double literals); ADM's pooling through the C library's `powf`,
+which in glibc is not correctly rounded; and ADM's `DIVS`, which on x86 is
+`n * rcp_s(d)` — the SSE reciprocal *estimate* plus one Newton step. The CPU
+kernels use that same instruction. The CUDA kernels use a copy of the host
+CPU's estimate table (it depends on the top 11 mantissa bits on Intel; the
+library checks the emulation against the instruction over a sweep of all
+floats at first use and divides if it does not hold). Since the estimate is
+vendor-specific, libvmaf's own ADM differs between Intel and AMD machines in
+the last bit; the kernels match libvmaf run on the same machine. (On non-x86
+hosts libvmaf divides, and so do the kernels.)
+
+GA102-class GPUs run FP64 at 1/64 rate, so the CUDA kernels evaluate those
+double expressions as float-float pairs and fall back to real doubles only
+when the result lies within 2^-40 of a float rounding midpoint — checked
+bit-exact against the double expressions on 4.3 billion inputs.
+
+The torch fallback reproduces everything except `rcp_s` (it multiplies by an
+exact `1/d`) and glibc's `powf` when the CPU library is missing: VIF and
+motion stay exact, `adm*` within ~2e-7, VMAF within ~2e-5. `exact=False` sums
+in float64 instead: closer to the true value, further from libvmaf (up to
+~2e-5 on `vif_scale0` of large flat frames).
 
 ### Speed
 
 1080p and 2160p, 8-bit, natural content with DCT blocking, input already
 decoded and resident; `bench/bench_vmaf.py`. RTX 3090; i7-13700K (8P+8E,
 24 threads). The libvmaf numbers are the same 3.2.1 float build as above
-(meson defaults, `--threads 24`); the integer model's numbers are the
-distribution build and are a different, cheaper computation.
+(meson defaults, `--threads 24`); the integer model is a different, cheaper
+computation, listed for scale.
 
 | | 1080p fps | 2160p fps |
 |---|---:|---:|
-| **frame_analytics CUDA**, 8 frames per call | **586** | **143** |
-| frame_analytics CUDA, 1 frame per call (`VMAF.update`) | 366 | |
-| frame_analytics CPU, 16 torch threads † | 31 | |
-| `vmaf` CLI, float model, 24 threads † | 57 | |
-| ffmpeg `libvmaf`, float model, 24 threads † | 49 | |
-| `vmaf` CLI, *integer* model (default), 24 threads † | 145 | |
+| **frame_analytics CUDA**, 8 frames per call | **1980** | **470** |
+| frame_analytics CUDA, 1 frame per call (`VMAF.update`) | 790 | |
+| **frame_analytics CPU**, 16 threads † | **233** | **55** |
+| frame_analytics CPU, 1 frame per call † | 217 | |
+| `vmaf` CLI, float model, 24 threads † | 66 | 12.3 |
+| ffmpeg `libvmaf`, float model, 24 threads † | 46 | |
+| `vmaf` CLI, *integer* model (default), 24 threads † | 147 | |
+| *0.9 (`torch.compile` path): CUDA, 8 frames per call* | *586* | *143* |
+| *0.9: CPU, 16 threads †* | *30* | |
 
-† measured while other jobs loaded the CPU (load average ~24); ours and the
-CLI alternated within one run, so the ratio holds better than the absolute
-numbers. On a quieter machine, before the libvmaf-order summation was added,
-the same pair measured 50 vs 72 fps. So on CPU this is roughly half to
-two-thirds of libvmaf's speed; on CUDA it is 8–10x the 24-thread CLI. Most
-CPU time goes to VIF's 17-tap scale-0 filters (5 planes); torch's default
-16 threads beat 24 on this hybrid CPU (24 measured ~4x slower: E-core
-stragglers). The first call at a new frame size compiles (`torch.compile`);
-frames under 256×256 skip compilation.
+† measured while another session's build loaded the CPU (load average 4–8);
+ours and the CLI alternated within one run, medians of 3, so the ratios hold
+better than the absolute numbers: **3.5× the 24-thread CLI at 1080p and 4.5×
+at 2160p on the CPU, 30–38× on CUDA** (3.4× / 3.3× the 0.9 CUDA path). torch's
+default 16 threads beat 24 on this hybrid CPU (193 fps at 24: E-core
+stragglers). On CUDA, 2160p runs in chunks of two frames (to bound memory), each
+pooled on the host: ADM's `powf` has to be the C library's.
+
+First-call latency, 8 frames of 1080p in a new process:
+
+| | fresh caches | warm caches | another frame size |
+|---|---:|---:|---:|
+| **now, CPU** | 4.1 s (library build, once) | 0.05 s | no extra cost |
+| **now, CUDA** | 8.3 s (both libraries, once) | 0.07 s | no extra cost |
+| 0.9, CPU (`torch.compile`) | 48.5 s | 13.2 s | recompiles |
+| 0.9, CUDA (`torch.compile`) | 41 s | 13.6 s | +39 s per size |
+
+With a prebuilt wheel the "fresh" column is the "warm" one.
 
 <!-- end VMAF section -->

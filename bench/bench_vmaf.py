@@ -5,7 +5,9 @@
 
 fps = frames scored per second, median of ``--repeats`` runs, input already
 decoded and resident (on the GPU for ``fa-cuda``). The CLI and ffmpeg numbers
-include their y4m reading, which is a small part of their time.
+include their y4m reading, which is a small part of their time. ``fa-*`` also
+prints the first call's latency: with a fresh ``FA_BUILD_DIR`` that includes
+the one-time build of the native library.
 
 The float model needs a libvmaf built with ``-Denable_float=true``: point
 ``FA_VMAF_CLI`` at its ``vmaf`` and ``LD_LIBRARY_PATH`` at its ``lib/`` (ffmpeg
@@ -56,7 +58,9 @@ def bench_fa(ref, dist, device, batch, repeats):
             torch.cuda.synchronize()
         return out
 
-    run()       # compile / warm up
+    t0 = time.perf_counter()
+    run()       # warm up; the first call of a process may build the native library
+    first = time.perf_counter() - t0
     times = []
     for _ in range(repeats):
         t = time.perf_counter()
@@ -64,7 +68,7 @@ def bench_fa(ref, dist, device, batch, repeats):
         times.append(time.perf_counter() - t)
     full = fa.vmaf(r, d, reduction="none")
     assert torch.allclose(out, full), (out - full).abs().max()
-    return ref.shape[0] / statistics.median(times), float(out.mean())
+    return ref.shape[0] / statistics.median(times), float(out.mean()), first
 
 
 def bench_cli(ref, dist, repeats, threads, exe, model):
@@ -126,10 +130,10 @@ def main():
         import torch
         if args.torch_threads:
             torch.set_num_threads(args.torch_threads)
-        fps, mean = bench_fa(ref, dist, args.what[3:], args.batch, args.repeats)
+        fps, mean, first = bench_fa(ref, dist, args.what[3:], args.batch, args.repeats)
         print(f"{args.what:8s} {h}x{w} x{args.frames} batch={args.batch} "
               f"threads={torch.get_num_threads()}: "
-              f"{fps:7.1f} fps  (mean VMAF {mean:.4f})")
+              f"{fps:7.1f} fps  (mean VMAF {mean:.4f}; first call {first:.2f} s)")
     elif args.what == "cli":
         exe = os.environ.get("FA_VMAF_CLI") or shutil.which("vmaf")
         fps = bench_cli(ref, dist, args.repeats, args.threads, exe, model)

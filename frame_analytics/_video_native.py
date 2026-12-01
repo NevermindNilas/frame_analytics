@@ -5,10 +5,11 @@ A library of its own, next to ``fa_cpu`` / ``fa_cuda``: same C-ABI conventions
 cached under ``FA_BUILD_DIR``, or the portable torch path), same switches
 (``FA_NATIVE=0`` disables it, ``FA_NATIVE=1`` makes failures loud). Kept apart
 so a build problem here can never take the core kernels down with it, and so
-it is compiled without ``-ffast-math`` -- CAMBI's c-values must round exactly
-as libvmaf's.
+it is compiled without ``-ffast-math`` and without FMA contraction
+(``-ffp-contract=off``, nvcc ``-fmad=false``) -- CAMBI's c-values and every
+VMAF feature must round exactly as libvmaf's.
 
-Loaded lazily, on the first CAMBI call that can use it.
+Loaded lazily, on the first CAMBI / XPSNR / VMAF call that can use it.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import torch
 
 from . import _cabi
 
-FAV_ABI_VERSION = 1
+FAV_ABI_VERSION = 2
 
 _cpu = None
 _cuda = None
@@ -46,10 +47,13 @@ def _loud() -> bool:
 
 
 def _precise(cmd):
-    """The shared compile line, minus fast-math."""
+    """The shared compile line, minus fast-math and FMA contraction (GCC
+    already keeps ``-std=c++17`` code uncontracted; Clang contracts within an
+    expression by default, MSVC is told by a pragma in the source)."""
     out = []
     for c in cmd:
         if c == "-ffast-math":
+            out.append("-ffp-contract=off")
             continue
         if c == "/fp:fast":
             c = "/fp:precise"
@@ -57,9 +61,24 @@ def _precise(cmd):
     return out
 
 
+def _cuda_command(src, out, archs=None):
+    """The shared nvcc line plus ``-fmad=false``: the VMAF kernels spell out
+    every rounding with intrinsics, this keeps the compiler from fusing
+    anything they missed."""
+    cmd = _cabi.cuda_compile_command(src, out, archs)
+    return [cmd[0], "-fmad=false"] + list(cmd[1:])
+
+
 def _host_avx2() -> bool:
+    """Can this host run the AVX2 (+FMA) build?  torch's own dispatch already
+    asked the CPU; asking the core library instead would build it (and the
+    core CUDA library) first, minutes on a fresh cache."""
     if not _cabi._is_x86():
         return False
+    try:
+        return torch.backends.cpu.get_cpu_capability() in ("AVX2", "AVX512")
+    except Exception:
+        pass
     try:
         from . import backend
         ext = backend.load()
@@ -71,6 +90,8 @@ def _host_avx2() -> bool:
 _P = ctypes.c_void_p
 _I = ctypes.c_int
 _D = ctypes.c_double
+_L = ctypes.c_int64
+_F = ctypes.c_float
 
 
 def _bind_cpu(lib):
@@ -81,6 +102,10 @@ def _bind_cpu(lib):
                            _P, _I, _I, _D, _P], _I),
         "fav_cpu_xpsnr_luma": ([_P, _P, _I, _I, _I, _I, _I, _I, _I, _I, _P, _P, _P], _I),
         "fav_cpu_xpsnr_sse": ([_P, _P, _I, _I, _I, _I, _I, _I, _P], _I),
+        "fav_cpu_rcp_table": ([_I, _P, _P], _I),
+        "fav_cpu_powf": ([_P, _I, _F, _P], _I),
+        "fav_cpu_vmaf": ([_P, _P, _I, _I, _I, _I, _L, _L, _F, _I, _P, _D, _D, _P, _P, _P, _P,
+                          _P], _I),
     }
     for name, (args, res) in sig.items():
         fn = getattr(lib, name)
@@ -101,6 +126,9 @@ def _bind_cuda(lib):
         "fav_cuda_cambi_mask": ([_P, _I, _I, _I, _I, _P, _P, _P], _I),
         "fav_cuda_cambi_scale": ([_P, _I, _I, _I, _I, _P, _I, _I, _I, _P, _P, _I, _I, _I, _I,
                                   _P], _I),
+        "fav_cuda_vmaf_workspace": ([_I, _I, _I, _I, _P], _I),
+        "fav_cuda_vmaf": ([_P, _P, _I, _I, _I, _I, _L, _L, _F, _I, _P, _D, _D, _P, _P, _P, _P,
+                           _P, _P, _I, _P, _P], _I),
     }
     for name, (args, res) in sig.items():
         fn = getattr(lib, name)
@@ -116,7 +144,8 @@ def _fail(key: str, exc: BaseException):
     if _loud():
         raise exc
     warnings.warn(f"frame_analytics {key} kernels unavailable ({_errors[key]}); "
-                  "CAMBI uses the (much slower) PyTorch path", RuntimeWarning, stacklevel=3)
+                  "CAMBI, XPSNR and VMAF use the (much slower) PyTorch path", RuntimeWarning,
+                  stacklevel=3)
 
 
 def load_cpu():
@@ -159,7 +188,7 @@ def load_cuda():
             _cabi.ensure_host_compiler()
             path = _cabi._build_cached(
                 "fa_video_cuda", [src, _cabi._CSRC / "fa_abi.h"],
-                lambda out, objdir: _cabi.cuda_compile_command(src, out))
+                lambda out, objdir: _cuda_command(src, out))
         _cuda = _bind_cuda(_cabi._dlopen(path))
     except Exception as exc:  # pragma: no cover - environment dependent
         _cuda = None
@@ -201,13 +230,18 @@ def _nn_index_array(in_n: int, out_n: int):
     return hit
 
 
-def _call_cpu(lib, src, dtype_code, bd, width, height, anti_dither, ws, mask_index, P,
-              speedup):
+def _sync_threads(lib):
+    """The pool follows torch's thread setting."""
     global _threads_set
     nt = int(torch.get_num_threads())
     if nt != _threads_set:
         lib.fav_cpu_set_num_threads(nt)
         _threads_set = nt
+
+
+def _call_cpu(lib, src, dtype_code, bd, width, height, anti_dither, ws, mask_index, P,
+              speedup):
+    _sync_threads(lib)
     n, h, w = src.shape
     iy = _nn_index_array(h, height) if (w, h) != (width, height) else None
     ix = _nn_index_array(w, width) if (w, h) != (width, height) else None
@@ -314,3 +348,74 @@ def cambi_scores(img: torch.Tensor, ws: int, mask_index: int, P, speedup: bool,
         warnings.warn(f"native CAMBI kernel declined this call ({exc}); using the torch path",
                       RuntimeWarning, stacklevel=3)
         return None
+
+
+# --------------------------------------------------------------------------- #
+# VMAF
+# --------------------------------------------------------------------------- #
+
+_RCP_TABLES: dict = {}
+
+
+def rcp_table():
+    """``(table uint32 numpy array, bits)``: the host CPU's ``rcpss`` as a
+    table for the CUDA kernels (``bits = -1``: not reproducible, divide)."""
+    hit = _RCP_TABLES.get("host")
+    if hit is None:
+        import numpy as np
+        lib = load_cpu()
+        table = np.zeros(1 << 16, dtype=np.uint32)
+        bits = ctypes.c_int(-1)
+        if lib is not None:
+            _check(lib.fav_cpu_rcp_table(16, table.ctypes.data, ctypes.byref(bits)),
+                   "fav_cpu_rcp_table")
+        k = bits.value
+        hit = (table[:1 << k].copy() if k > 0 else table[:1].copy(), k)
+        _RCP_TABLES["host"] = hit
+    return hit
+
+
+def powf(x, y: float):
+    """``powf`` of the C library elementwise on a float32 numpy array, or
+    ``None`` without the CPU library."""
+    import numpy as np
+    lib = load_cpu()
+    if lib is None:
+        return None
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    out = np.empty_like(x)
+    _check(lib.fav_cpu_powf(x.ctypes.data, x.size, float(y), out.ctypes.data), "fav_cpu_powf")
+    return out
+
+
+def vmaf_acc(r, d, dtype_code, n, h, w, div, flags, params, sigma_nsq, adm_egl, prev_blur):
+    """libvmaf's raw VMAF accumulators of one chunk (see ``fav_cpu_vmaf``) as
+    a dict of tensors on ``r``'s device; ``None`` when no kernel can take it."""
+    dev = r.device
+    if dev.type == "cuda":
+        lib = load_cuda()
+        if lib is None:
+            return None
+        from . import _video_cuda
+        with torch.cuda.device(dev):
+            return _video_cuda.vmaf_acc(lib, r, d, dtype_code, n, h, w, div, flags, params,
+                                        sigma_nsq, adm_egl, prev_blur)
+    if dev.type != "cpu":
+        return None
+    lib = load_cpu()
+    if lib is None:
+        return None
+    _sync_threads(lib)
+    f64 = dict(dtype=torch.float64)
+    vif = torch.zeros((n, 4, 2), **f64)
+    adm = torch.zeros((n, 4, 6), **f64)
+    sad = torch.zeros(n, **f64)
+    blur = torch.empty((1, 1, h, w), dtype=torch.float32) if flags & 4 else None
+    code = lib.fav_cpu_vmaf(
+        r.data_ptr(), None if d is None else d.data_ptr(), dtype_code, n, h, w, r.stride(0),
+        r.stride(-2), div, flags, params.ctypes.data, sigma_nsq, adm_egl,
+        None if prev_blur is None else prev_blur.data_ptr(),
+        None if blur is None else blur.data_ptr(), vif.data_ptr(), adm.data_ptr(),
+        sad.data_ptr())
+    _check(code, "fav_cpu_vmaf")
+    return {"vif": vif, "adm": adm, "sad": sad, "blur_last": blur}
