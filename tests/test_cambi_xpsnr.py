@@ -81,8 +81,8 @@ def test_cambi_full_reference_stored(dev):
     # libvmaf 3.2.0, full_ref=true: cambi / cambi_source / cambi_full_reference
     assert ["%.6f" % v for v in got["cambi"].tolist()] == ["0.009534", "0.013080"]
     assert ["%.6f" % v for v in got["cambi_full_reference"].tolist()] == ["0.000000", "0.000000"]
-    np.testing.assert_allclose(got["cambi_full_reference"].numpy(),
-                               (got["cambi"] - got["cambi_source"]).clamp_min(0).numpy())
+    np.testing.assert_allclose(got["cambi_full_reference"].cpu().numpy(),
+                               (got["cambi"] - got["cambi_source"]).clamp_min(0).cpu().numpy())
 
 
 def test_cambi_backends_bit_identical():

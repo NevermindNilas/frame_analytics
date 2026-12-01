@@ -668,22 +668,22 @@ int64_t sse_block(const T* a, const T* c, int stride, int bx, int by, int bw, in
 }
 
 template <typename T>
-void xpsnr_frame(const T* seq, const T* rec, int f, int h, int w, int b, int ds, int order,
-                 int temporal, int64_t* sa, int64_t* ta, int64_t* sse) {
+void xpsnr_block_row(const T* seq, const T* rec, int f, int j, int h, int w, int b, int ds,
+                     int order, int temporal, int64_t* sa, int64_t* ta, int64_t* sse) {
   const size_t hw = (size_t)h * w;
   Plane<T> o{seq + (size_t)(f + 2) * hw, h, w};
   Plane<T> p1{seq + (size_t)(f + 1) * hw, h, w};
   Plane<T> p2{seq + (size_t)f * hw, h, w};
   Plane<T> r{rec + (size_t)f * hw, h, w};
-  const int nbx = (w + b - 1) / b, nby = (h + b - 1) / b;
+  const int nbx = (w + b - 1) / b;
   const int b_val = ds ? 2 : 1;
-  for (int j = 0; j < nby; j++)
-    for (int i = 0; i < nbx; i++) {
-      const int bx = i * b, by = j * b;
-      const int k = j * nbx + i;
-      xpsnr_luma_block(o, p1, p2, r, bx, by, std::min(b, w - bx), std::min(b, h - by), b_val,
-                       order, temporal, &sa[k], &ta[k], &sse[k]);
-    }
+  const int by = j * b;
+  for (int i = 0; i < nbx; i++) {
+    const int bx = i * b;
+    const int k = j * nbx + i;
+    xpsnr_luma_block(o, p1, p2, r, bx, by, std::min(b, w - bx), std::min(b, h - by), b_val,
+                     order, temporal, &sa[k], &ta[k], &sse[k]);
+  }
 }
 
 }  // namespace
@@ -698,14 +698,17 @@ FA_API int fav_cpu_xpsnr_luma(const void* seq, const void* rec, int dtype, int n
                               int64_t* sse) {
   if (!seq || !rec || !sa || !ta || !sse) return FA_E_ARG;
   if (n <= 0 || h <= 0 || w <= 0 || b < 4) return FA_E_SHAPE;
-  const size_t nblk = (size_t)((w + b - 1) / b) * ((h + b - 1) / b);
-  pool().run(n, [&](int f) {
+  const int nby = (h + b - 1) / b;
+  const size_t nblk = (size_t)((w + b - 1) / b) * nby;
+  // one task per (frame, block row)
+  pool().run(n * nby, [&](int t) {
+    const int f = t / nby, j = t % nby;
     if (dtype == 0)
-      xpsnr_frame((const uint8_t*)seq, (const uint8_t*)rec, f, h, w, b, ds, order, temporal,
-                  sa + f * nblk, ta + f * nblk, sse + f * nblk);
+      xpsnr_block_row((const uint8_t*)seq, (const uint8_t*)rec, f, j, h, w, b, ds, order,
+                      temporal, sa + f * nblk, ta + f * nblk, sse + f * nblk);
     else
-      xpsnr_frame((const uint16_t*)seq, (const uint16_t*)rec, f, h, w, b, ds, order, temporal,
-                  sa + f * nblk, ta + f * nblk, sse + f * nblk);
+      xpsnr_block_row((const uint16_t*)seq, (const uint16_t*)rec, f, j, h, w, b, ds, order,
+                      temporal, sa + f * nblk, ta + f * nblk, sse + f * nblk);
   });
   return FA_OK;
 }
@@ -718,9 +721,9 @@ FA_API int fav_cpu_xpsnr_sse(const void* org, const void* rec, int dtype, int n,
   if (n <= 0 || h <= 0 || w <= 0 || bx <= 0 || by <= 0) return FA_E_SHAPE;
   const int nbx = (w + bx - 1) / bx, nby = (h + by - 1) / by;
   const size_t hw = (size_t)h * w;
-  pool().run(n, [&](int f) {
-    for (int j = 0; j < nby; j++)
-      for (int i = 0; i < nbx; i++) {
+  pool().run(n * nby, [&](int t) {
+    const int f = t / nby, j = t % nby;
+    for (int i = 0; i < nbx; i++) {
         const int x = i * bx, y = j * by;
         const int bw = std::min(bx, w - x), bh = std::min(by, h - y);
         int64_t s;
