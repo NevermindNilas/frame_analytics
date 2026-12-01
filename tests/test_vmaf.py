@@ -23,11 +23,12 @@ from frame_analytics.vmaf import VMAF_FEATURE_NAMES, load_vmaf_model  # noqa: E4
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
-# Absolute tolerances. libvmaf sums its per-pixel terms in float32 (we sum in
-# float64), which is the bulk of the measured difference.
-FEAT_TOL = 3e-6
-MOTION_TOL = 2e-5
-VMAF_TOL = 2e-4
+# Absolute tolerances. On CPU VIF and motion are bit-identical to libvmaf and
+# ADM differs only where libvmaf's hardware reciprocal estimate (rcp_s) does;
+# CUDA (Triton contracts multiply-adds into FMAs) is ~1e-7 off on features.
+FEAT_TOL = 5e-7
+MOTION_TOL = 1e-6
+VMAF_TOL = 5e-5
 
 
 def _clip(n, h, w, bpc):
@@ -277,3 +278,28 @@ def test_vapoursynth_feature_27(fmt_name, bpc):
     rgb = core.std.BlankClip(width=w, height=h, format=vs.RGB24, length=2)
     with pytest.raises(vs.Error, match="luma"):
         fa_vs.Metric(rgb, rgb, "vmaf")
+
+
+def test_internal_chunking_is_invisible(monkeypatch):
+    """Long clips are scored in chunks; the motion chain must cross them."""
+    vm = sys.modules["frame_analytics.vmaf"]
+    ref, dist = _clip(7, 48, 64, 8)
+    r, d = _tensors(ref, dist, 8, "cpu")
+    whole, fw = fa.vmaf(r, d, reduction="none", return_features=True)
+    monkeypatch.setattr(vm, "_CHUNK_PIXELS", 3 * 48 * 64)
+    chunked, fc = fa.vmaf(r, d, reduction="none", return_features=True)
+    assert torch.equal(whole, chunked)
+    for k in VMAF_FEATURE_NAMES:
+        assert torch.equal(fw[k], fc[k]), k
+
+
+def test_exact_false_is_close():
+    ref, dist = _clip(3, 48, 64, 8)
+    r, d = _tensors(ref, dist, 8, "cpu")
+    a, fa_ = fa.vmaf(r, d, reduction="none", return_features=True)
+    b, fb = fa.vmaf(r, d, reduction="none", return_features=True, exact=False)
+    torch.testing.assert_close(a, b, rtol=0, atol=1e-3)
+    for k in VMAF_FEATURE_NAMES:
+        torch.testing.assert_close(fa_[k], fb[k], rtol=0, atol=1e-5)
+    m = fa.vmaf_motion(r, exact=False)
+    torch.testing.assert_close(m, fa_["motion2"], rtol=0, atol=1e-5)

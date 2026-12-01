@@ -78,6 +78,7 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
+import torch._dynamo
 import torch.nn.functional as F
 
 from . import functional as _F
@@ -172,7 +173,9 @@ def _dwt_quant_step(lam: int, theta: int, nvd: float = 3.0,
     amp = float(_f32(amp))
     r = _f32(nvd * display_h * math.pi / 180.0)
     temp = _f32(math.log10(math.pow(2.0, lam + 1) * float(f0) * float(g) / float(r)))
-    q = _f32(2.0 * float(a) * math.pow(10.0, float(k) * float(temp) * float(temp)) / amp)
+    # k * temp * temp is float * float * float in C: no promotion to double
+    ktt = _f32(_f32(k * temp) * temp)
+    q = _f32(2.0 * float(a) * math.pow(10.0, float(ktt)) / amp)
     return float(q)
 
 
@@ -280,7 +283,186 @@ def _compiled(fn, key: str, like: torch.Tensor):
     """
     if like.shape[-2] * like.shape[-1] < _COMPILE_MIN_PIXELS:
         return fn
-    return _F._maybe_compile(fn, key, dynamic=False)
+    compiled = _F._maybe_compile(fn, key, dynamic=False)
+    if not compiled.active:
+        return compiled
+
+    def call(*args):
+        # The frame count varies (chunk remainders, streaming); the spatial
+        # sizes are what the kernels are tuned for. A dynamic batch dim keeps
+        # one graph per frame size instead of one per (size, frame count),
+        # which would also run into Dynamo's recompile limit.
+        for a in args:
+            if torch.is_tensor(a) and a.dim() == 4:
+                torch._dynamo.maybe_mark_dynamic(a, 0)
+        return compiled(*args)
+
+    return call
+
+
+# --------------------------------------------------------------------------- #
+# libvmaf's accumulation: float32, row by row, left to right
+# --------------------------------------------------------------------------- #
+#
+# libvmaf sums every per-pixel term in float32: an inner accumulator per row
+# (left to right), added to an outer one row by row. On large flat frames
+# that rounding moves a feature by up to ~2e-5 -- far more than everything
+# else put together, because the per-pixel terms themselves are reproduced
+# bit for bit. ``exact=True`` (the default) sums the same way.
+
+try:  # pragma: no cover - depends on the environment
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _seq_rows_kernel(x_ptr, out_ptr, R, W, BLOCK: tl.constexpr):
+        # one lane per row, columns in order: the loop-carried float32 add
+        # is never reassociated, so this is the C loop exactly
+        rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = rows < R
+        base = x_ptr + rows.to(tl.int64) * W
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        for j in range(0, W):
+            acc += tl.load(base + j, mask=mask, other=0.0)
+        tl.store(out_ptr + rows, acc, mask=mask)
+
+    _HAVE_TRITON = True
+except Exception:  # noqa: BLE001
+    _HAVE_TRITON = False
+
+
+# CPU: eight lines of C. A sequential float sum is one long dependency chain
+# per row, which no torch op expresses (CPU cumsum accumulates in double);
+# eight rows at a time keeps eight chains in flight. Built on first use with
+# the host C compiler -- deliberately without -ffast-math, which would
+# reassociate the very sum it exists to reproduce -- and cached next to the
+# other JIT builds. Rows are split across threads from Python: ctypes drops
+# the GIL for the call.
+_SEQ_C_SOURCE = r"""
+#include <stdint.h>
+void fa_vmaf_seq_rows(const float *x, float *out, int64_t rows, int64_t w)
+{
+    int64_t r = 0;
+    for (; r + 8 <= rows; r += 8) {
+        float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        const float *p = x + r * w;
+        for (int64_t j = 0; j < w; ++j)
+            for (int k = 0; k < 8; ++k)
+                a[k] += p[k * w + j];
+        for (int k = 0; k < 8; ++k)
+            out[r + k] = a[k];
+    }
+    for (; r < rows; ++r) {
+        float a = 0;
+        const float *p = x + r * w;
+        for (int64_t j = 0; j < w; ++j)
+            a += p[j];
+        out[r] = a;
+    }
+}
+"""
+_seq_lib = None
+_seq_lib_tried = False
+_seq_lib_lock = threading.Lock()
+
+
+def _seq_c_lib():
+    """The compiled helper, or ``None`` (no compiler, Windows, FA_NATIVE=0)."""
+    global _seq_lib, _seq_lib_tried
+    if _seq_lib_tried:
+        return _seq_lib
+    with _seq_lib_lock:
+        if _seq_lib_tried:
+            return _seq_lib
+        _seq_lib_tried = True
+        try:
+            import ctypes
+            import hashlib
+            import os
+            import shutil
+            import subprocess
+            import sys
+            if os.environ.get("FA_NATIVE") == "0" or sys.platform == "win32":
+                return None
+            cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
+            if cc is None:
+                return None
+            from ._cabi import build_root
+            tag = hashlib.sha256((_SEQ_C_SOURCE + cc).encode()).hexdigest()[:12]
+            out = build_root() / f"fa_vmaf_seq_{tag}.so"
+            if not out.is_file():
+                out.parent.mkdir(parents=True, exist_ok=True)
+                src = out.with_suffix(".c")
+                src.write_text(_SEQ_C_SOURCE)
+                tmp = out.with_name(out.name + f".{os.getpid()}.tmp")
+                subprocess.run([cc, "-O2", "-std=c11", "-fPIC", "-shared",
+                                "-ffp-contract=off", str(src), "-o", str(tmp)],
+                               check=True, capture_output=True)
+                os.replace(tmp, out)
+            lib = ctypes.CDLL(str(out))
+            fn = lib.fa_vmaf_seq_rows
+            fn.restype = None
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                           ctypes.c_int64]
+            _seq_lib = fn
+        except Exception:  # noqa: BLE001 - optional accelerator
+            _seq_lib = None
+        return _seq_lib
+
+
+_seq_pool = None
+
+
+def _seq_rows_c(fn, x: torch.Tensor) -> torch.Tensor:
+    global _seq_pool
+    x = x.contiguous()
+    r, w = x.shape
+    out = torch.empty(r, dtype=torch.float32)
+    threads = max(1, min(torch.get_num_threads(), r // 64))
+    if threads == 1 or r * w < (1 << 18):
+        fn(x.data_ptr(), out.data_ptr(), r, w)
+        return out
+    if _seq_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _seq_pool = ThreadPoolExecutor(max_workers=max(1, torch.get_num_threads()))
+    step = -(-r // threads)
+    step += -step % 8
+    xp, op = x.data_ptr(), out.data_ptr()
+    futs = [_seq_pool.submit(fn, xp + i * w * 4, op + i * 4, min(step, r - i), w)
+            for i in range(0, r, step)]
+    for f in futs:
+        f.result()
+    return out
+
+
+def _seq_rows(x: torch.Tensor) -> torch.Tensor:
+    """``(R, W)`` float32 -> ``(R,)``: each row summed left to right in float32."""
+    r, w = x.shape
+    if x.is_cuda and _HAVE_TRITON:
+        x = x.contiguous()
+        out = torch.empty(r, dtype=torch.float32, device=x.device)
+        block = 128
+        _seq_rows_kernel[(triton.cdiv(r, block),)](x, out, r, w, BLOCK=block)
+        return out
+    if x.device.type == "cpu":
+        fn = _seq_c_lib()
+        if fn is not None:
+            return _seq_rows_c(fn, x)
+    # portable: one vector add per column, across all rows at once
+    xt = x.t().contiguous()
+    acc = xt[0].clone()
+    for j in range(1, w):
+        acc.add_(xt[j])
+    return acc
+
+
+def _seq_sum(maps: torch.Tensor) -> torch.Tensor:
+    """``(..., H, W)`` float32 -> ``(...)`` float32, libvmaf's order: rows
+    left to right, then the row sums top to bottom."""
+    lead = maps.shape[:-2]
+    h, w = maps.shape[-2:]
+    rows = _seq_rows(maps.reshape(-1, w).to(torch.float32))
+    return _seq_rows(rows.view(-1, h)).view(lead)
 
 
 # --------------------------------------------------------------------------- #
@@ -413,19 +595,24 @@ def _blur_dec2(x: torch.Tensor, coeffs: Sequence[float]) -> torch.Tensor:
     return _taps(vp, -1, coeffs, w // 2, stride=2)
 
 
-def _vif_level(cur: torch.Tensor, scale: int, n: int, sigma_nsq: float,
-               egl: float):
+def _vif_level(cur: torch.Tensor, scale: int, sigma_nsq: float, egl: float,
+               maps: bool = False):
     """One VIF scale on the stacked ``[ref; dist]`` image.
 
     Returns ``(num, den)`` per frame, float64 sums of libvmaf's float32
     per-pixel terms.
     """
     f = _VIF_FILTERS[scale]
+    n = cur.shape[0] // 2      # from the shape: the batch may be dynamic
     x, y = cur[:n], cur[n:]
-    pack = torch.cat([cur, x * x, y * y, x * y], dim=0)
-    filt = _blur(pack, f)
-    mu1, mu2, xx, yy, xy = filt.split(n, dim=0)
+    # five separate planes rather than one packed tensor: Inductor then
+    # folds the products into the vertical pass and the horizontal pass
+    # into the statistic, instead of materialising the pack (-20% on CPU)
+    vert = [_filt1d(q, -2, f) for q in (x, y, x * x, y * y, x * y)]
+    mu1, mu2, xx, yy, xy = [_filt1d(q, -1, f) for q in vert]
     num, den = _vif_stat(mu1, mu2, xx, yy, xy, sigma_nsq, egl)
+    if maps:                   # for _seq_sum: (2, N, H, W)
+        return torch.stack([num[:, 0], den[:, 0]])
     return (num.sum(dim=(1, 2, 3), dtype=torch.float64),
             den.sum(dim=(1, 2, 3), dtype=torch.float64))
 
@@ -435,7 +622,7 @@ def _vif_down(cur: torch.Tensor, scale: int) -> torch.Tensor:
 
 
 def _vif_scores(r: torch.Tensor, d: torch.Tensor, *, sigma_nsq: float = 2.0,
-                egl: float = 100.0) -> torch.Tensor:
+                egl: float = 100.0, exact: bool = True) -> torch.Tensor:
     """``(N, 4)`` float64 ``vif_scale0..3`` (``num/den`` per scale)."""
     n = r.shape[0]
     level = _compiled(_vif_level, "vmaf:vif_level", r)
@@ -445,7 +632,10 @@ def _vif_scores(r: torch.Tensor, d: torch.Tensor, *, sigma_nsq: float = 2.0,
     for s in range(4):
         if s:
             cur = down(cur, s)
-        num, den = level(cur, s, n, float(sigma_nsq), float(egl))
+        if exact:
+            num, den = _seq_sum(level(cur, s, float(sigma_nsq), float(egl), True))
+        else:
+            num, den = level(cur, s, float(sigma_nsq), float(egl))
         nums.append(num)
         dens.append(den)
     # libvmaf keeps each scale's num and den as a float
@@ -466,7 +656,13 @@ def _pad_dwt(x: torch.Tensor, dim: int) -> torch.Tensor:
 
 
 def _dwt2(x: torch.Tensor):
-    """``adm_dwt2_s``: one Db2 level -> ``(a, v, h, d)``, ``ceil`` halving."""
+    """``adm_dwt2_s``: one Db2 level -> ``(a, v, h, d)``, ``ceil`` halving.
+
+    Vertical pass first (lo and hi), then horizontal: ``a = lo/lo``,
+    ``v = lo/hi``, ``h = hi/lo``, ``d = hi/hi`` (vertical/horizontal).
+    (Reading the interior through plain slices and mirroring only the ends,
+    as ``_filt1d`` does, measured slower here: 26 -> 35 ms at 8 x 1080p.)
+    """
     h, w = x.shape[-2:]
     ho, wo = (h + 1) // 2, (w + 1) // 2
     xp = _pad_dwt(x, -2)
@@ -511,11 +707,15 @@ def _decouple(oh, ov, od, th, tv, td, egl: float):
         g = float(egl)
 
         def lim(rst, t):
+            # MIN(rst * egl, t) with egl a double: the product and the
+            # comparison happen in double, the result is rounded to float
             pos = flag & (rst > 0.0)
             negm = flag & (rst < 0.0)
-            sc = rst * g
-            rst2 = torch.where(pos, torch.minimum(sc, t), rst)
-            return torch.where(negm, torch.maximum(sc, t), rst2)
+            sc = rst.to(torch.float64) * g
+            t64 = t.to(torch.float64)
+            lo = torch.where(sc < t64, sc, t64).to(torch.float32)
+            hi = torch.where(sc > t64, sc, t64).to(torch.float32)
+            return torch.where(pos, lo, torch.where(negm, hi, rst))
 
     return lim(rh, th), lim(rv, tv), lim(rd, td)
 
@@ -563,20 +763,20 @@ def _cm_thresh(csf_a: Sequence[torch.Tensor], pad: bool = True) -> torch.Tensor:
     return acc
 
 
-def _cube_sum(x: torch.Tensor, top: int, bottom: int, left: int, right: int):
+def _cube(x: torch.Tensor, top: int, bottom: int, left: int, right: int):
     reg = x[..., top:bottom, left:right]
-    c = reg * reg * reg
-    return c.sum(dim=(1, 2, 3), dtype=torch.float64)
+    return reg * reg * reg
 
 
-def _adm_level(cur: torch.Tensor, scale: int, n: int, egl: float,
-               noise_weight: float):
+def _adm_level(cur: torch.Tensor, scale: int, egl: float, maps: bool = False):
     """One ADM scale on the stacked ``[ref; dist]`` image.
 
-    Returns ``(band_a, num, den)``: the next scale's input and this scale's
-    float32 ``num_scale`` / ``den_scale`` per frame (``adm_cm_s`` /
-    ``adm_csf_den_scale_s``), the cube sums taken in float64.
+    Returns ``(band_a, acc)``: the next scale's input and the six cube
+    accumulators of ``adm_cm_s`` (num h/v/d) and ``adm_csf_den_scale_s``
+    (den h/v/d) -- ``(6, N)`` float64 sums, or with ``maps=True`` the
+    ``(6, N, h, w)`` float32 terms for :func:`_seq_sum`.
     """
+    n = cur.shape[0] // 2      # from the shape: the batch may be dynamic
     a, v, hh, dd = _dwt2(cur)
     h, w = a.shape[-2:]
     top, bottom = _region(h)
@@ -596,40 +796,48 @@ def _adm_level(cur: torch.Tensor, scale: int, n: int, egl: float,
     rf = _ADM_RFACTORS[scale]
     csf_a = [(th - rh) * rf[0], (tv - rv) * rf[1], (td - rd) * rf[2]]
     thr = _cm_thresh(csf_a, pad=not interior)
-    third = float(_f32(1.0 / 3.0))
-    noise = float(np.power(_f32((right - left) * (bottom - top) * noise_weight),
-                           _f32(third)))
-    num_s = None
-    den_s = None
+    nums, dens = [], []
     for rst, o, f in ((rh, oh, rf[0]), (rv, ov, rf[1]), (rd, od, rf[2])):
         if interior:              # thr covers exactly the scored region
             rst = rst[..., 1:-1, 1:-1]
             x = ((rst * f).abs() - thr).clamp_min(0.0)
-            acc_n = _cube_sum(x, 0, x.shape[-2], 0, x.shape[-1])
+            nums.append(_cube(x, 0, x.shape[-2], 0, x.shape[-1]))
         else:
             x = ((rst * f).abs() - thr).clamp_min(0.0)
-            acc_n = _cube_sum(x, top, bottom, left, right)
-        acc_d = _cube_sum((o * f).abs(), rt, rb, rl, rr)
-        # float accumulators -> powf(accum, 1/3) + noise, summed h + v + d
-        pn = torch.pow(acc_n.to(torch.float32), third) + noise
-        pd = torch.pow(acc_d.to(torch.float32), third) + noise
-        num_s = pn if num_s is None else num_s + pn
-        den_s = pd if den_s is None else den_s + pd
-    return a, num_s, den_s
+            nums.append(_cube(x, top, bottom, left, right))
+        dens.append(_cube((o * f).abs(), rt, rb, rl, rr))
+    terms = torch.stack([t[:, 0] for t in nums + dens])      # (6, N, h, w)
+    if maps:
+        return a, terms
+    return a, terms.sum(dim=(2, 3), dtype=torch.float64)
 
 
 def _adm_scores(r: torch.Tensor, d: torch.Tensor, *, egl: float = 100.0,
-                noise_weight: float = 0.03125):
+                noise_weight: float = 0.03125, exact: bool = True):
     """``(adm2 (N,), scales (N, 4))`` float64, per ``compute_adm``."""
-    n = r.shape[0]
     full_h, full_w = r.shape[-2:]
     level = _compiled(_adm_level, "vmaf:adm_level", r)
     cur = torch.cat([r, d], dim=0)
+    third = float(_f32(1.0 / 3.0))
     nums, dens = [], []
     for s in range(4):
-        cur, num_s, den_s = level(cur, s, n, float(egl), float(noise_weight))
-        nums.append(num_s)
-        dens.append(den_s)
+        if exact:
+            cur, terms = level(cur, s, float(egl), True)
+            acc = _seq_sum(terms)                       # (6, N) float32
+        else:
+            cur, acc = level(cur, s, float(egl))
+            acc = acc.to(torch.float32)
+        h, w = cur.shape[-2:]
+        top, bottom = _region(h)
+        left, right = _region(w)
+        noise = float(np.power(_f32((right - left) * (bottom - top) * noise_weight),
+                               _f32(third)))
+        # float accumulators -> powf(accum, 1/3) + noise, summed h + v + d
+        # powf(accum, 1/3): rounded once from float64 (float32 torch.pow is
+        # SLEEF, 1 ulp)
+        p = torch.pow(acc.to(torch.float64), third).to(torch.float32) + noise
+        nums.append(p[0] + p[1] + p[2])
+        dens.append(p[3] + p[4] + p[5])
     nums = torch.stack(nums, dim=1).to(torch.float64)
     dens = torch.stack(dens, dim=1).to(torch.float64)
     scales = nums / dens
@@ -660,21 +868,31 @@ def _sad_impl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (acc / float(w * h)).to(torch.float64)
 
 
-def _sad(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _absdiff_impl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return (a - b).abs()
+
+
+def _sad(a: torch.Tensor, b: torch.Tensor, exact: bool = True) -> torch.Tensor:
     """``vmaf_image_sad_c``: mean absolute difference, ``(N,)`` float64."""
+    if exact:
+        h, w = a.shape[-2:]
+        diff = _compiled(_absdiff_impl, "vmaf:absdiff", a)(a, b)
+        acc = _seq_sum(diff[:, 0])
+        return (acc / float(w * h)).to(torch.float64)
     return _compiled(_sad_impl, "vmaf:sad", a)(a, b)
 
 
-def _motion_from_blurred(blur: torch.Tensor, prev: Optional[torch.Tensor] = None):
+def _motion_from_blurred(blur: torch.Tensor, prev: Optional[torch.Tensor] = None,
+                         exact: bool = True):
     """Raw ``motion`` per frame: SAD to the previous blurred frame (0 for the
     first frame of a clip, or ``prev``'s successor when ``prev`` is given)."""
     n = blur.shape[0]
     m = torch.zeros(n, dtype=torch.float64, device=blur.device)
     if prev is not None:
         chain = torch.cat([prev, blur], dim=0)
-        return _sad(chain[1:], chain[:-1])
+        return _sad(chain[1:], chain[:-1], exact)
     if n > 1:
-        m[1:] = _sad(blur[1:], blur[:-1])
+        m[1:] = _sad(blur[1:], blur[:-1], exact)
     return m
 
 
@@ -911,32 +1129,44 @@ def _reduce(t: torch.Tensor, reduction: str) -> torch.Tensor:
 @torch.no_grad()
 def vmaf_vif(ref: torch.Tensor, dist: torch.Tensor, *, bit_depth: Optional[int] = None,
              yuv: bool = False, luma=None, data_range: Optional[float] = None,
-             enhn_gain_limit: float = 100.0, reduction: str = "none") -> torch.Tensor:
+             enhn_gain_limit: float = 100.0, reduction: str = "none",
+             exact: bool = True) -> torch.Tensor:
     """libvmaf ``float_vif``: ``(N, 4)`` float64 ``vif_scale0..3`` per frame.
 
     ``enhn_gain_limit`` is ``vif_enhn_gain_limit`` (100 default; 1.0 for the
     NEG models). Frames are independent here, so ``N`` may be any batch.
+
+    ``exact=True`` (default) sums the per-pixel terms the way libvmaf does,
+    in float32 row by row, which is what makes the result match libvmaf to
+    the last bit; ``exact=False`` sums in float64 (marginally faster, closer
+    to the true value, up to ~2e-5 away from libvmaf on large flat frames).
     """
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
     if not enhn_gain_limit >= 1.0:
         raise ValueError("enhn_gain_limit must be >= 1")
-    return _reduce(_vif_scores(r, d, egl=float(enhn_gain_limit)), reduction)
+    return _reduce(_vif_scores(r, d, egl=float(enhn_gain_limit), exact=exact),
+                   reduction)
 
 
 @torch.no_grad()
 def vmaf_adm(ref: torch.Tensor, dist: torch.Tensor, *, bit_depth: Optional[int] = None,
              yuv: bool = False, luma=None, data_range: Optional[float] = None,
              enhn_gain_limit: float = 100.0, return_scales: bool = False,
-             reduction: str = "none"):
+             reduction: str = "none", exact: bool = True):
     """libvmaf ``float_adm``: ``adm2`` per frame, ``(N,)`` float64.
 
     ``return_scales=True`` also returns ``(N, 4)`` ``adm_scale0..3``.
     ``enhn_gain_limit`` is ``adm_enhn_gain_limit`` (100 default, 1.0 = NEG).
+
+    ``exact=True`` (default) sums the per-pixel terms the way libvmaf does,
+    in float32 row by row, which is what makes the result match libvmaf to
+    the last bit; ``exact=False`` sums in float64 (marginally faster, closer
+    to the true value, up to ~2e-5 away from libvmaf on large flat frames).
     """
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
     if not enhn_gain_limit >= 1.0:
         raise ValueError("enhn_gain_limit must be >= 1")
-    adm2, scales = _adm_scores(r, d, egl=float(enhn_gain_limit))
+    adm2, scales = _adm_scores(r, d, egl=float(enhn_gain_limit), exact=exact)
     if return_scales:
         return _reduce(adm2, reduction), _reduce(scales, reduction)
     return _reduce(adm2, reduction)
@@ -945,16 +1175,22 @@ def vmaf_adm(ref: torch.Tensor, dist: torch.Tensor, *, bit_depth: Optional[int] 
 @torch.no_grad()
 def vmaf_motion(ref: torch.Tensor, *, bit_depth: Optional[int] = None,
                 yuv: bool = False, luma=None, data_range: Optional[float] = None,
-                motion2: bool = True, reduction: str = "none") -> torch.Tensor:
+                motion2: bool = True, reduction: str = "none",
+                exact: bool = True) -> torch.Tensor:
     """libvmaf ``float_motion`` over a clip ``(N, C, H, W)``, N = time.
 
     ``motion2=True`` (default): ``motion2``, the feature VMAF uses,
     ``min(motion[i], motion[i+1])`` with the last frame keeping
     ``motion[N-1]``. ``motion2=False``: raw ``motion``, the mean absolute
     difference of the blurred frame to its predecessor (0 for frame 0).
+
+    ``exact=True`` (default) sums the per-pixel terms the way libvmaf does,
+    in float32 row by row, which is what makes the result match libvmaf to
+    the last bit; ``exact=False`` sums in float64 (marginally faster, closer
+    to the true value, up to ~2e-5 away from libvmaf on large flat frames).
     """
     r = _to_luma(ref, bit_depth=bit_depth, yuv=yuv, luma=luma, data_range=data_range)
-    m = _motion_from_blurred(_motion_blur(r))
+    m = _motion_from_blurred(_motion_blur(r), exact=exact)
     return _reduce(_motion2(m) if motion2 else m, reduction)
 
 
@@ -962,30 +1198,70 @@ def vmaf_motion(ref: torch.Tensor, *, bit_depth: Optional[int] = None,
 def vmaf_features(ref: torch.Tensor, dist: torch.Tensor, *,
                   bit_depth: Optional[int] = None, yuv: bool = False, luma=None,
                   data_range: Optional[float] = None, adm_enhn_gain_limit: float = 100.0,
-                  vif_enhn_gain_limit: float = 100.0) -> Dict[str, torch.Tensor]:
+                  vif_enhn_gain_limit: float = 100.0,
+                  exact: bool = True) -> Dict[str, torch.Tensor]:
     """Every float VMAF feature of a clip, ``{name: (N,) float64}``.
 
     Names as libvmaf's output aliases them: ``adm2``, ``adm_scale0..3``,
     ``motion``, ``motion2``, ``vif_scale0..3``. ``N`` is time.
+
+    ``exact=True`` (default) sums the per-pixel terms the way libvmaf does,
+    in float32 row by row, which is what makes the result match libvmaf to
+    the last bit; ``exact=False`` sums in float64 (marginally faster, closer
+    to the true value, up to ~2e-5 away from libvmaf on large flat frames).
     """
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
-    return _features(r, d, adm_egl=adm_enhn_gain_limit, vif_egl=vif_enhn_gain_limit)
+    out = _features(r, d, adm_egl=adm_enhn_gain_limit, vif_egl=vif_enhn_gain_limit,
+                    exact=exact)
+    out.pop("_blur_last", None)
+    return out
+
+
+#: Frames per internal chunk = this many pixels / frame size (8 frames of
+#: 1080p). Bounds peak memory on long clips: the VIF stage alone holds ~10
+#: float32 planes per frame.
+_CHUNK_PIXELS = 8 * 1920 * 1080
 
 
 def _features(r, d, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
-              want_motion=True):
+              want_motion=True, exact=True):
+    """Every feature of the clip ``r``/``d`` (units already converted), in
+    chunks of :data:`_CHUNK_PIXELS`; the motion chain runs across chunks."""
+    n, _, h, w = r.shape
+    step = max(1, _CHUNK_PIXELS // (h * w))
+    if n <= step:
+        return _features_chunk(r, d, adm_egl=adm_egl, vif_egl=vif_egl,
+                               prev_blur=prev_blur, want_motion=want_motion,
+                               exact=exact)
+    parts = []
+    for i in range(0, n, step):
+        f = _features_chunk(r[i:i + step], d[i:i + step], adm_egl=adm_egl,
+                            vif_egl=vif_egl, prev_blur=prev_blur,
+                            want_motion=want_motion, exact=exact)
+        if want_motion:
+            prev_blur = f.pop("_blur_last")
+        parts.append(f)
+    out = {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
+    if want_motion:
+        out["motion2"] = _motion2(out["motion"])
+        out["_blur_last"] = prev_blur
+    return out
+
+
+def _features_chunk(r, d, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
+                    want_motion=True, exact=True):
     out: Dict[str, torch.Tensor] = {}
-    adm2, ascales = _adm_scores(r, d, egl=float(adm_egl))
+    adm2, ascales = _adm_scores(r, d, egl=float(adm_egl), exact=exact)
     out["adm2"] = adm2
     for s in range(4):
         out[f"adm_scale{s}"] = ascales[:, s]
     if want_motion:
         blur = _motion_blur(r)
-        m = _motion_from_blurred(blur, prev_blur)
+        m = _motion_from_blurred(blur, prev_blur, exact)
         out["motion"] = m
         out["motion2"] = _motion2(m)
         out["_blur_last"] = blur[-1:]
-    v = _vif_scores(r, d, egl=float(vif_egl))
+    v = _vif_scores(r, d, egl=float(vif_egl), exact=exact)
     for s in range(4):
         out[f"vif_scale{s}"] = v[:, s]
     return out
@@ -997,7 +1273,7 @@ def vmaf(ref: torch.Tensor, dist: torch.Tensor, *,
          bit_depth: Optional[int] = None, yuv: bool = False, luma=None,
          data_range: Optional[float] = None, reduction: str = "mean",
          enable_transform: bool = False, disable_clip: bool = False,
-         return_features: bool = False):
+         return_features: bool = False, exact: bool = True):
     """libvmaf float VMAF of a clip. ``N`` (the leading dim) is **time**.
 
     Returns the clip mean (``reduction="mean"``, libvmaf's pooled ``mean``)
@@ -1008,10 +1284,15 @@ def vmaf(ref: torch.Tensor, dist: torch.Tensor, *,
     ``"vmaf_float_v0.6.1neg"``, a path to a libvmaf JSON model, or a loaded
     :class:`VmafModel`. ``enable_transform`` / ``disable_clip`` are the
     ``vmaf -m ...:enable_transform=true:disable_clip=true`` switches.
+
+    ``exact=True`` (default) sums the per-pixel terms the way libvmaf does,
+    in float32 row by row, which is what makes the result match libvmaf to
+    the last bit; ``exact=False`` sums in float64 (marginally faster, closer
+    to the true value, up to ~2e-5 away from libvmaf on large flat frames).
     """
     m = load_vmaf_model(model)
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
-    feats = _features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl)
+    feats = _features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, exact=exact)
     feats.pop("_blur_last", None)
     score = _reduce(m.predict(feats, enable_transform=enable_transform,
                               disable_clip=disable_clip), reduction)
@@ -1024,7 +1305,7 @@ def vmaf(ref: torch.Tensor, dist: torch.Tensor, *,
 def _score_with_neighbours(ref, dist, prev_ref=None, next_ref=None, *,
                            model="vmaf_float_v0.6.1", bit_depth=None, yuv=False,
                            luma=None, data_range=None, enable_transform=False,
-                           disable_clip=False) -> Dict[str, torch.Tensor]:
+                           disable_clip=False, exact=True) -> Dict[str, torch.Tensor]:
     """One frame (``ref``/``dist`` ``(1, C, H, W)``) scored with its
     reference neighbours, for frame-at-a-time hosts (VapourSynth).
 
@@ -1035,7 +1316,8 @@ def _score_with_neighbours(ref, dist, prev_ref=None, next_ref=None, *,
     m = load_vmaf_model(model)
     kw = dict(bit_depth=bit_depth, yuv=yuv, luma=luma, data_range=data_range)
     r, d = _prep_pair(ref, dist, **kw)
-    out = _features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, want_motion=False)
+    out = _features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, want_motion=False,
+                    exact=exact)
     seq = [r]
     if prev_ref is not None:
         seq.insert(0, _to_luma(prev_ref, **kw))
@@ -1044,9 +1326,10 @@ def _score_with_neighbours(ref, dist, prev_ref=None, next_ref=None, *,
     blur = _motion_blur(torch.cat(seq, dim=0))
     i = 1 if prev_ref is not None else 0
     zero = torch.zeros(r.shape[0], dtype=torch.float64, device=r.device)
-    motion = _sad(blur[i:i + 1], blur[i - 1:i]) if prev_ref is not None else zero
+    motion = (_sad(blur[i:i + 1], blur[i - 1:i], exact) if prev_ref is not None
+              else zero)
     if next_ref is not None:
-        motion2 = torch.minimum(motion, _sad(blur[i + 1:i + 2], blur[i:i + 1]))
+        motion2 = torch.minimum(motion, _sad(blur[i + 1:i + 2], blur[i:i + 1], exact))
     else:
         motion2 = motion
     out["motion"] = motion

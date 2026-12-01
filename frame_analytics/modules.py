@@ -994,9 +994,10 @@ class VMAF(nn.Module):
     def __init__(self, model="vmaf_float_v0.6.1", bit_depth: Optional[int] = None,
                  yuv: bool = False, luma=None, data_range: Optional[float] = None,
                  enable_transform: bool = False, disable_clip: bool = False,
-                 reduction: str = "mean"):
+                 reduction: str = "mean", exact: bool = True):
         super().__init__()
         self.model = _vmaf_mod.load_vmaf_model(model)
+        self.exact = exact
         self.bit_depth = bit_depth
         self.yuv = yuv
         self.luma = luma
@@ -1013,7 +1014,8 @@ class VMAF(nn.Module):
     def forward(self, ref, dist):
         return _vmaf_mod.vmaf(ref, dist, model=self.model, reduction=self.reduction,
                               enable_transform=self.enable_transform,
-                              disable_clip=self.disable_clip, **self._kw())
+                              disable_clip=self.disable_clip, exact=self.exact,
+                              **self._kw())
 
     def reset(self) -> None:
         self._prev_blur = None
@@ -1034,7 +1036,7 @@ class VMAF(nn.Module):
             raise ValueError("frame size / device changed mid-clip; call reset()")
         f = _vmaf_mod._features(r, d, adm_egl=self.model.adm_egl,
                                 vif_egl=self.model.vif_egl,
-                                prev_blur=self._prev_blur)
+                                prev_blur=self._prev_blur, exact=self.exact)
         self._prev_blur = f.pop("_blur_last")
         f.pop("motion2")
         if self._pending is not None:

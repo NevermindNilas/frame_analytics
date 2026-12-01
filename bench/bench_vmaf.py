@@ -112,6 +112,8 @@ def main():
     ap.add_argument("--size", default="1080x1920")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--threads", type=int, default=24)
+    ap.add_argument("--torch-threads", type=int, default=0,
+                    help="fa-cpu: torch.set_num_threads (0 = torch's default)")
     ap.add_argument("--integer", action="store_true",
                     help="CLI/ffmpeg: libvmaf's default integer model instead of float")
     args = ap.parse_args()
@@ -121,8 +123,12 @@ def main():
     model = None if args.integer else str(_MODEL_DIR / "vmaf_float_v0.6.1.json")
     tag = "integer vmaf_v0.6.1" if args.integer else "float vmaf_float_v0.6.1"
     if args.what in ("fa-cpu", "fa-cuda"):
+        import torch
+        if args.torch_threads:
+            torch.set_num_threads(args.torch_threads)
         fps, mean = bench_fa(ref, dist, args.what[3:], args.batch, args.repeats)
-        print(f"{args.what:8s} {h}x{w} x{args.frames} batch={args.batch}: "
+        print(f"{args.what:8s} {h}x{w} x{args.frames} batch={args.batch} "
+              f"threads={torch.get_num_threads()}: "
               f"{fps:7.1f} fps  (mean VMAF {mean:.4f})")
     elif args.what == "cli":
         exe = os.environ.get("FA_VMAF_CLI") or shutil.which("vmaf")

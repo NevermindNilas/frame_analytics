@@ -526,6 +526,7 @@ Every score lands in a frame property, so `vspipe`, `vspreview`, an
 | 13–14 | `adm_like`, `psnr_hvs_m` | `adm_like`, `psnr_hvs_m` |
 | 15–24 | `ms_gmsd`, `vifp`, `iw_ssim`, `dss`, `nlpd`, `fsim`, `srsim`, `vsi`, `mdsi`, `haarpsi` | same name per feature |
 | 25–26 | `flip`, `scielab` | `flip`, `scielab` — RGB clips |
+| 27 | `vmaf` | `vmaf`, `adm2`, `motion2`, `vif_scale0`…`3` — GRAY/YUV; see [VMAF](#vmaf) |
 
 Ids 0–4 are libvmaf's own numbering; everything from 5 up is an extension
 (ids 5–12 predate this release, 13–26 are new here), and every feature can be

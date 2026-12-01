@@ -337,6 +337,32 @@ def ours(ref, dist, bpc, device, model):
     return out
 
 
+def summary_table(rows):
+    """Markdown table: clip type x bit depth -> max error per column."""
+    import re
+    cols = ["vif_scale0", "vif_scale1", "vif_scale2", "vif_scale3", "adm2",
+            "adm_scale0", "adm_scale1", "adm_scale2", "adm_scale3", "motion2"]
+    groups = {}
+    for r in rows:
+        kind, bpc = r["clip"].rsplit("/", 1)
+        kind = re.sub(r"\s*(\d+x\d+|1080p)$", "", kind)
+        g = groups.setdefault((kind, bpc), {})
+        for k, v in r.items():
+            if k in cols or k == "vmaf" or k == "cli_vmaf":
+                key = f"{k}[{r['model']}]" if k == "vmaf" else k
+                g[key] = max(g.get(key, 0.0), v)
+    vm = sorted({k for g in groups.values() for k in g if k.startswith("vmaf[")})
+    head = ["clip", "bits", "vif s0..s3", "adm2", "adm s0..s3", "motion2"] + vm
+    out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for (kind, bpc), g in groups.items():
+        vif = max(g.get(f"vif_scale{s}", 0.0) for s in range(4))
+        adm = max(g.get(f"adm_scale{s}", 0.0) for s in range(4))
+        cells = [kind, bpc, f"{vif:.1e}", f"{g.get('adm2', 0):.1e}", f"{adm:.1e}",
+                 f"{g.get('motion2', 0):.1e}"] + [f"{g.get(k, float('nan')):.1e}" for k in vm]
+        out.append("| " + " | ".join(cells) + " |")
+    return "\n".join(out)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cpu")
@@ -374,6 +400,8 @@ def main(argv=None):
             print(f"{name:34s} {mname:22s} " + " ".join(
                 f"{k}={row[k]:.1e}" for k in cols + (["cli_vmaf"] if "cli_vmaf" in row else []))
                 + f"  (vmaf~{row['vmaf_ref_mean']:.2f})", flush=True)
+    print("\nmax |error| per clip type and bit depth (over all sizes):")
+    print(summary_table(report))
     print("\nmax |error| over all clips:")
     for k, v in worst.items():
         print(f"  {k:28s} {v:.3e}")
