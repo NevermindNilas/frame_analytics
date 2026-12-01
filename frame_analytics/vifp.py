@@ -17,6 +17,7 @@ Higher is better; 1.0 is identical. Supports gradients in either input.
 
 from __future__ import annotations
 
+import types
 from typing import Optional
 
 import torch
@@ -63,6 +64,18 @@ def _gaussian_1d(n: int, *, device, dtype: torch.dtype) -> torch.Tensor:
     return w
 
 
+_taps_cache: dict = {}
+
+
+def _gaussian_taps(n: int):
+    """:func:`_gaussian_1d` taps as Python floats (float64 values)."""
+    t = _taps_cache.get(n)
+    if t is None:
+        t = tuple(float(v) for v in _gaussian_1d(n, device="cpu", dtype=torch.float64))
+        _taps_cache[n] = t
+    return t
+
+
 def _filter_nchw(x: torch.Tensor, win: torch.Tensor) -> torch.Tensor:
     """Valid separable filter over ``(N, C, H, W)``.
 
@@ -93,12 +106,20 @@ def _filter_down2(x: torch.Tensor, win: torch.Tensor) -> torch.Tensor:
     return out.reshape(n, c, out.shape[-2], out.shape[-1])
 
 
-def _epi_chunk(chunk: torch.Tensor, sn: float, e_abs: float, e_rel: float):
-    """Per-row ``(num, den)`` sums ``(N, C, H)`` for all channels at once.
+def _epi_terms(mux, muy, exx, eyy, exy, sn: float, e_abs: float,
+               e_rel: float, low: bool):
+    """Per-row ``(num, den)`` float64 sums ``(N, C, H)`` from the five
+    filtered moment maps (any float dtype; widened to float64 here).
 
-    ``chunk`` is ``(N, 5, C, H, W)`` holding ``E[x], E[y], E[x^2], E[y^2],
-    E[x*y]`` per channel. Float64 throughout. LIVE threshold sequence against
-    the per-position floor ``e_abs + e_rel * E[x^2]``.
+    LIVE threshold sequence against the per-position floor
+    ``e_abs + e_rel * E[x^2]``, in float64 (the variances are exact
+    differences of the float32 moments, so every mask matches the float64
+    formulation bit for bit). ``low`` (float32 work dtype) then evaluates
+    the gain / residual-variance algebra and the two ``log2(1 + a)`` terms
+    in float32 (``log1p(a) / ln 2``): on GPUs with 1/64-rate FP64 the
+    float64 divides and logs were most of the epilogue, and float32 here is
+    accurate to the rounding of the float32 moments it starts from
+    (measured: same error band against a float64 run). Sums stay float64.
 
     The reduction stops at rows; the caller finishes it. A whole-image
     reduction leaves Inductor one reduction per image, and once the
@@ -106,23 +127,26 @@ def _epi_chunk(chunk: torch.Tensor, sn: float, e_abs: float, e_rel: float):
     that size runs every scale (measured 1.3 -> 4.7 ms at 1080p). Row sums
     parallelise over rows whatever the size hint.
     """
-    d = chunk.to(torch.float64)
-    mux = d[:, 0]
-    muy = d[:, 1]
-    exx = d[:, 2]
+    mux = mux.to(torch.float64)
+    muy = muy.to(torch.float64)
+    exx = exx.to(torch.float64)
     sxx = exx - mux * mux
-    syy = d[:, 3] - muy * muy
-    sxy = d[:, 4] - mux * muy
+    syy = eyy.to(torch.float64) - muy * muy
+    sxy = exy.to(torch.float64) - mux * muy
 
     e_map = e_abs + e_rel * exx
-    zero = torch.zeros((), dtype=torch.float64, device=d.device)
     mask_x = sxx < e_map
+    mask_y = syy < e_map
+    if low:
+        # The masks above are the float64 ones; the rest is float32.
+        sxx, syy, sxy, e_map = (sxx.to(torch.float32), syy.to(torch.float32),
+                                sxy.to(torch.float32), e_map.to(torch.float32))
+    zero = torch.zeros((), dtype=sxx.dtype, device=mux.device)
     g = sxy / (sxx + e_map)
     sv = syy - g * sxy
     g = torch.where(mask_x, zero, g)
     sv = torch.where(mask_x, syy, sv)
     sxx = torch.where(mask_x, zero, sxx)
-    mask_y = syy < e_map
     g = torch.where(mask_y, zero, g)
     sv = torch.where(mask_y, zero, sv)
     neg = g < 0
@@ -130,10 +154,117 @@ def _epi_chunk(chunk: torch.Tensor, sn: float, e_abs: float, e_rel: float):
     sv = torch.where(neg, syy, sv)
     sv = sv.clamp_min(e_map)
 
-    num_t = torch.log2(1.0 + g * g * sxx / (sv + sn))
-    den_t = torch.log2(1.0 + sxx / sn)
+    a_num = g * g * sxx / (sv + sn)
+    a_den = sxx / sn
+    if low:
+        inv_ln2 = 1.4426950408889634
+        num_t = torch.log1p(a_num) * inv_ln2
+        den_t = torch.log1p(a_den) * inv_ln2
+    else:
+        num_t = torch.log2(1.0 + a_num)
+        den_t = torch.log2(1.0 + a_den)
     return (num_t.sum(dim=-1, dtype=torch.float64),
             den_t.sum(dim=-1, dtype=torch.float64))
+
+
+def _epi_chunk(chunk: torch.Tensor, sn: float, e_abs: float, e_rel: float,
+               low: bool = False):
+    """:func:`_epi_terms` over ``(N, 5, C, H, W)`` stacked moments."""
+    return _epi_terms(chunk[:, 0], chunk[:, 1], chunk[:, 2], chunk[:, 3],
+                      chunk[:, 4], sn, e_abs, e_rel, low)
+
+
+def _stencil(t: torch.Tensor, taps, dim: int, n_out: int, step: int = 1):
+    """``sum_i taps[i] * t.narrow(dim, i, ...)[::step]``, valid support.
+
+    Only for compiled regions: Inductor turns the shifted slices into one
+    stencil loop (and fuses it with its producer and consumers); run eagerly
+    it would be one kernel per tap.
+    """
+    acc = None
+    span = (n_out - 1) * step + 1
+    for i, w in enumerate(taps):
+        sl = t.narrow(dim, i, span)
+        if step > 1:
+            sl = sl[:, :, ::step] if dim == 2 else sl[..., ::step]
+        term = sl * w
+        acc = term if acc is None else acc + term
+    return acc
+
+
+def _moments(rx: torch.Tensor, ry: torch.Tensor, win: torch.Tensor, taps):
+    """The five filtered local moments of one scale, ``(N, 5, C, H', W')``:
+    ``E[x], E[y], E[x^2], E[y^2], E[xy]`` over the valid window.
+
+    Compiled, they are separable stencils straight from ``rx``/``ry`` (the
+    products are formed on the fly): no packed ``(N, 5C, H, W)`` input
+    planes and no convolution kernels. Eager (compile off or failed), the
+    original batch-folded convolution path. The epilogue stays a separate
+    compiled region: fused into one kernel with the vertical stencil, the
+    float64 epilogue's register pressure made it ~20x slower.
+    """
+    if torch.compiler.is_compiling():
+        k = len(taps)
+        ho, wo = rx.shape[-2] - k + 1, rx.shape[-1] - k + 1
+        planes = (rx, ry, rx * rx, ry * ry, rx * ry)
+        return torch.stack([_stencil(_stencil(p, taps, 3, wo), taps, 2, ho)
+                            for p in planes], dim=1)
+    nn, cc, hh, ww = rx.shape
+    if torch.is_grad_enabled() and (rx.requires_grad or ry.requires_grad):
+        pb = torch.cat([rx, ry, rx * rx, ry * ry, rx * ry], dim=1)
+    else:
+        pb = torch.empty(nn, 5 * cc, hh, ww, dtype=rx.dtype, device=rx.device)
+        b0, b1, b2, b3, b4 = pb.split(cc, dim=1)
+        b0.copy_(rx)
+        b1.copy_(ry)
+        torch.mul(rx, rx, out=b2)
+        torch.mul(ry, ry, out=b3)
+        torch.mul(rx, ry, out=b4)
+        del b0, b1, b2, b3, b4
+    # (N, 5*C, H, W) -> (N, 5, C, H, W): a view, so backward is one
+    # plain gradient for the filtered planes (per-channel slices would each
+    # scatter into a full-size zero buffer).
+    return _filter_nchw(pb, win).unflatten(1, (5, cc))
+
+
+def _down_pair(rx: torch.Tensor, ry: torch.Tensor, win: torch.Tensor, taps):
+    """``(_filter_down2(rx, win), _filter_down2(ry, win))``; compiled, as
+    stride-2 stencils (only the kept outputs are computed)."""
+    if torch.compiler.is_compiling():
+        k = len(taps)
+        ho = (rx.shape[-2] - k) // 2 + 1
+        wo = (rx.shape[-1] - k) // 2 + 1
+        out = []
+        for t in (rx, ry):
+            h = _stencil(t, taps, 3, wo, 2)
+            out.append(_stencil(h, taps, 2, ho, 2))
+        return out[0], out[1]
+    return _filter_down2(rx, win), _filter_down2(ry, win)
+
+
+_variants: dict = {}
+
+
+def _variant(fn, n_taps: int, t: torch.Tensor, grad: bool):
+    """A compiled copy of ``fn`` for this (taps, grad mode, dtype, device).
+
+    Dynamo keys its cache and its recompile limit (8) on the code object;
+    one shared function would see four tap counts x train/eval x dtypes x
+    devices and fall back to eager. Each copy keeps at most the static and
+    the dynamic-shape entry.
+    """
+    key = (fn.__name__, n_taps, grad, t.dtype, t.device.type)
+    c = _variants.get(key)
+    if c is None:
+        name = f"{fn.__name__}_k{n_taps}_{'g' if grad else 'i'}_{str(t.dtype)[6:]}_{t.device.type}"
+        code = fn.__code__.replace(co_name=name)
+        if hasattr(code, "co_qualname"):
+            code = code.replace(co_qualname=name)
+        clone = types.FunctionType(code, fn.__globals__, name, fn.__defaults__,
+                                   fn.__closure__)
+        c = _maybe_compile(clone, "vifp:" + name)
+        _variants[key] = c
+    return c
 
 
 def _min_side(num_scales: int) -> int:
@@ -198,6 +329,9 @@ def vifp(
 
     wins = [_gaussian_1d((1 << (num_scales - s)) + 1, device=dev, dtype=wdt)
             for s in range(num_scales)]
+    taps = [_gaussian_taps((1 << (num_scales - s)) + 1) for s in range(num_scales)]
+    low = wdt is torch.float32
+    grad = torch.is_grad_enabled() and (rx.requires_grad or ry.requires_grad)
 
     epi = _maybe_compile(_epi_chunk, "vifp:epi")
 
@@ -208,34 +342,20 @@ def vifp(
 
     for s in range(num_scales):
         if s:
-            rx = _filter_down2(rx, wins[s])
-            ry = _filter_down2(ry, wins[s])
+            rx, ry = _variant(_down_pair, len(taps[s]), rx, grad)(
+                rx, ry, wins[s], taps[s])
             if min(rx.shape[-2], rx.shape[-1]) < 3:
                 raise ValueError(
                     f"pyramid collapsed at scale {s}: shape {tuple(rx.shape[-2:])}"
                 )
         nn, cc, hh, ww = rx.shape
-        if torch.is_grad_enabled() and (rx.requires_grad or ry.requires_grad):
-            pb = torch.cat([rx, ry, rx * rx, ry * ry, rx * ry], dim=1)
-        else:
-            pb = torch.empty(nn, 5 * cc, hh, ww, dtype=wdt, device=dev)
-            b0, b1, b2, b3, b4 = pb.split(cc, dim=1)
-            b0.copy_(rx)
-            b1.copy_(ry)
-            torch.mul(rx, rx, out=b2)
-            torch.mul(ry, ry, out=b3)
-            torch.mul(rx, ry, out=b4)
-            del b0, b1, b2, b3, b4
-        filt = _filter_nchw(pb, wins[s])
-        del pb
-        terms += cc * filt.shape[-2] * filt.shape[-1]
-        # (N, 5*C, H, W) -> (N, 5, C, H, W): a view, so backward is one
-        # plain gradient for ``filt`` (per-channel slices would each
-        # scatter into a full-size zero buffer).
-        nsc, dsc = epi(filt.unflatten(1, (5, cc)), sn, e, rel)
+        k = len(taps[s])
+        terms += cc * (hh - k + 1) * (ww - k + 1)
+        filt = _variant(_moments, k, rx, grad)(rx, ry, wins[s], taps[s])
+        nsc, dsc = epi(filt, sn, e, rel, low)
+        del filt
         num = num + nsc.sum(dim=(1, 2))
         den = den + dsc.sum(dim=(1, 2))
-        del filt
 
     tiny = 1e-12 * max(terms, 1)
     mx = x4.to(torch.float64).mean(dim=(1, 2, 3))
