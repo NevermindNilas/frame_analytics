@@ -168,7 +168,7 @@ pyramid survives.
 | pytorch-msssim | 480 | 3763 | 15098 |
 | piq | 456 | 3579 | 14350 |
 | | | | |
-| **MS-SSIM** | **118** | **942** | **3782** |
+| **MS-SSIM** | **116** | **927** | **3718** |
 | pytorch-msssim | 480 | 3763 | 15098 |
 | piq | 456 | 3579 | 14350 |
 | | | | |
@@ -442,12 +442,14 @@ ImageNet weights into your optimiser or your checkpoint. The weights are also
 shared process-wide per (trunk, device, dtype), so constructing several costs
 nothing after the first.
 
-MS-SSIM loss step, 1080p ×8, float32 RGB: **12.7 ms / 942 MiB** against
-pytorch-msssim's 81.3 ms / 3763 MiB — **6.4× faster on 4.0× less memory**. The
+MS-SSIM loss step, 1080p ×8, float32 RGB: **7.0 ms / 927 MiB** against
+pytorch-msssim's 77.2 ms / 3763 MiB — **11× faster on 4.1× less memory**. The
 fused backward recomputes the local moments instead of storing them, so nothing
-full-resolution survives the forward pass at any of the five scales. Both
-figures include the 190 MiB gradient neither implementation can avoid; see
-[Memory](#memory).
+full-resolution survives the forward pass at any of the five scales, and the
+whole pyramid is one autograd node: each scale's pooling adjoint is folded into
+the next-finer scale's backward kernel instead of running as its own pass.
+Both figures include the 190 MiB gradient neither implementation can avoid;
+see [Memory](#memory).
 
 Gradients are verified two independent ways — against autograd over the portable
 path, and against central differences on the float64 reference forward — both to
@@ -464,8 +466,12 @@ Caveats:
   the value **and its gradient** are exactly zero. Standard formulation, every
   implementation clamps — but MS-SSIM alone cannot pull a diverged model back.
   The L1 term above removes the dead zone.
-- The native backward is CUDA + float32 only; CPU, float64, uint8 and
-  `downsample=True` fall back to autograd over the portable path.
+- The native backward is CUDA, for float32, float16 and bfloat16 input — half
+  frames are read as they are and get their gradient back in their own dtype,
+  so a mixed-precision step pays no float32 copy (SSIM on float16 1080p ×8:
+  4.0 ms / 657 MiB, against 51.5 ms / 4518 MiB through autograd). CPU,
+  float64, uint8 and `downsample=True` fall back to autograd over the portable
+  path.
 - The fused backward is a kernel, not a graph, so `create_graph=True` (gradient
   penalties, HVPs, `torch.func.hessian`) raises rather than silently returning
   zeros. For a second derivative use `backend_hint="torch"` with
@@ -486,6 +492,13 @@ fa.ssim(a, b, data_range=255.0, luma="matlab", crop_border=scale)   # Y-SSIM
 `"matlab"` is the studio-range Y′ of MATLAB's `rgb2ycbcr`, i.e. what BasicSR's
 `test_y_channel=True` computes. `"bt601"` and `"bt709"` are the full-range
 definitions. The crop is a view, so it costs nothing.
+
+Neither does the luma, much. On CUDA, Y-PSNR / Y-MSE / Y-L1 compute it inside
+the reduction, straight off the cropped RGB view, and never hold a luma plane:
+0.56 ms for 4K ×8 uint8, where converting first cost 12.2 ms and 1.7 GiB. The
+other metrics (and the CPU) get both luma planes from one native pass rather
+than five torch kernels per frame — Y-SSIM at 4K ×8 is 2.6 ms, from 12.4. The
+values are `rgb_to_luma`'s, bit for bit on CUDA.
 
 ## VapourSynth
 
