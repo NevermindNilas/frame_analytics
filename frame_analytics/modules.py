@@ -958,3 +958,67 @@ class StreamingMetrics:
     @property
     def graph_captured(self) -> bool:
         return self._graph is not None
+
+
+# =========================================================================== #
+# video-coding metrics: CAMBI (libvmaf) and XPSNR (ffmpeg)
+# =========================================================================== #
+
+from .cambi import cambi as _cambi, cambi_full_reference as _cambi_full_reference  # noqa: E402
+from .xpsnr import XPSNRState as _XPSNRState, xpsnr as _xpsnr  # noqa: E402
+
+__all__ += ["CAMBI", "XPSNR"]
+
+
+class CAMBI(nn.Module):
+    """CAMBI banding index (libvmaf). Lower is better; 0 is band-free.
+
+    ``forward(x)`` is the no-reference score of ``x``;
+    ``forward(ref, dist)`` the full-reference one, ``max(0, cambi(dist) -
+    cambi(ref))``. Inputs are luma planes, ``(N, 1, H, W)``. Every keyword of
+    :func:`frame_analytics.cambi` is accepted. No ``.loss()``: the score is
+    piecewise constant in the input.
+    """
+
+    def __init__(self, bit_depth: Optional[int] = None, reduction: str = "mean",
+                 **options):
+        super().__init__()
+        self.bit_depth = bit_depth
+        self.reduction = reduction
+        self.options = options
+
+    def forward(self, x, y=None):
+        if y is None:
+            return _cambi(x, bit_depth=self.bit_depth, reduction=self.reduction,
+                          **self.options)
+        return _cambi_full_reference(x, y, bit_depth=self.bit_depth,
+                                     reduction=self.reduction, **self.options)
+
+
+class XPSNR(nn.Module):
+    """XPSNR (ffmpeg ``xpsnr``), streaming. Higher is better, in dB.
+
+    Each ``forward(ref, dist)`` scores the next frames of a clip (``N`` is
+    time) and returns ffmpeg's per-frame values, ``{"xpsnr_y": (N,), ...}``;
+    the temporal activity carries over between calls, so feeding a clip in
+    chunks gives the numbers one pass gives. ``pooled()`` is ffmpeg's
+    end-of-run summary; ``reset()`` starts a new clip.
+    """
+
+    def __init__(self, bit_depth: Optional[int] = None, fps: Optional[float] = None,
+                 temporal: bool = True):
+        super().__init__()
+        self.bit_depth = bit_depth
+        self.fps = fps
+        self.temporal = temporal
+        self.state = _XPSNRState()
+
+    def forward(self, ref, dist):
+        return _xpsnr(ref, dist, bit_depth=self.bit_depth, fps=self.fps,
+                      temporal=self.temporal, state=self.state)
+
+    def pooled(self):
+        return self.state.pooled()
+
+    def reset(self):
+        self.state.reset()

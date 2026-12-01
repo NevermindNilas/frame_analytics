@@ -157,5 +157,37 @@ if BUILD_EXT:
 
     cmdclass["bdist_wheel"] = bdist_wheel
 
+# --------------------------------------------------------------------------- #
+# video-coding metrics (CAMBI, XPSNR): their own fa_video_* libraries, built
+# after the core ones with the same compilers but without -ffast-math (the
+# loader, frame_analytics/_video_native.py, compiles them the same way)
+# --------------------------------------------------------------------------- #
+_build_core_libraries = _build_libraries
+
+
+def _build_libraries() -> None:  # noqa: F811 -- extends the definition above
+    _build_core_libraries()
+    cabi = _load_cabi()
+    targets = [("fa_video_cpu", False)]
+    mac_archs = os.environ.get("FA_MACOS_ARCHS", "").split()
+    if cabi._is_x86() or "x86_64" in mac_archs:
+        targets.append(("fa_video_cpu_avx2", True))
+    for stem, avx2 in targets:
+        out = LIBDIR / cabi.library_filename(stem)
+        cmd = [c for c in cabi.cpu_compile_command(CSRC / "fa_video_cpu.cpp", out, avx2, LIBDIR)
+               if c != "-ffast-math"]
+        cmd = ["/fp:precise" if c == "/fp:fast" else c for c in cmd]
+        print(f"building {out.name}", flush=True)
+        cabi._run_build(cmd, LIBDIR)
+    if sys.platform != "darwin" and not _truthy("FA_SKIP_CUDA"):
+        out = LIBDIR / cabi.library_filename("fa_video_cuda")
+        cmd = cabi.cuda_compile_command(CSRC / "fa_video_cuda.cu", out, cabi.cuda_arch_flags())
+        print(f"building {out.name}", flush=True)
+        cabi._run_build(cmd, LIBDIR)
+    for junk in list(LIBDIR.glob("*.obj")) + list(LIBDIR.glob("*.exp")) + \
+            list(LIBDIR.glob("*.lib")):
+        junk.unlink()
+
+
 # everything else (name, version, deps, package data) lives in pyproject.toml
 setup(cmdclass=cmdclass, distclass=distclass)
