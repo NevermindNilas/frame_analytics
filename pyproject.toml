@@ -68,6 +68,7 @@ frame_analytics = [
     "csrc/*.cu", "csrc/*.cpp", "csrc/*.h",
     "lib/*.dll", "lib/*.so", "lib/*.dylib",
     "weights/*.pt", "weights/*.md", "weights/LICENSE.*",
+    "weights/vmaf/*.json",  # libvmaf float VMAF models (LICENSE.vmaf)
 ]
 
 [tool.pytest.ini_options]

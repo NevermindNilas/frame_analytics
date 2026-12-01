@@ -958,3 +958,111 @@ class StreamingMetrics:
     @property
     def graph_captured(self) -> bool:
         return self._graph is not None
+
+
+# --- VMAF (libvmaf float VMAF, streaming) -------------------------------- #
+import importlib as _importlib  # noqa: E402
+
+# the module, not the function `frame_analytics.vmaf` that shadows it
+_vmaf_mod = _importlib.import_module(__package__ + ".vmaf")
+
+__all__ += ["VMAF"]
+
+
+class VMAF(nn.Module):
+    """libvmaf float VMAF, as a module and as a stream.
+
+    ``forward(ref, dist)`` scores a whole clip (leading dim = time) and is
+    :func:`frame_analytics.vmaf` with the constructor's arguments.
+
+    ``update(ref, dist)`` scores a clip chunk by chunk and carries the
+    previous blurred reference frame across calls, so the result is the same
+    as scoring the concatenated clip in one go. ``motion2`` of a frame needs
+    the *next* frame, so each call returns the scores of the frames that
+    became final (all but the last frame seen so far); ``flush()`` returns
+    the last one at the end of the clip. ``compute()`` is every final score
+    so far, ``(N,)`` float64; ``reset()`` starts a new clip.
+
+    >>> m = fa.VMAF(bit_depth=10).cuda()
+    >>> for r, d in chunks:            # (n, 1, H, W) Y planes, any n >= 1
+    ...     m.update(r, d)
+    >>> m.flush(); m.compute().mean()  # == fa.vmaf(all_ref, all_dist)
+
+    Higher is better (0..100). Not differentiable; there is no ``.loss()``.
+    """
+
+    def __init__(self, model="vmaf_float_v0.6.1", bit_depth: Optional[int] = None,
+                 yuv: bool = False, luma=None, data_range: Optional[float] = None,
+                 enable_transform: bool = False, disable_clip: bool = False,
+                 reduction: str = "mean"):
+        super().__init__()
+        self.model = _vmaf_mod.load_vmaf_model(model)
+        self.bit_depth = bit_depth
+        self.yuv = yuv
+        self.luma = luma
+        self.data_range = data_range
+        self.enable_transform = enable_transform
+        self.disable_clip = disable_clip
+        self.reduction = reduction
+        self.reset()
+
+    def _kw(self):
+        return dict(bit_depth=self.bit_depth, yuv=self.yuv, luma=self.luma,
+                    data_range=self.data_range)
+
+    def forward(self, ref, dist):
+        return _vmaf_mod.vmaf(ref, dist, model=self.model, reduction=self.reduction,
+                              enable_transform=self.enable_transform,
+                              disable_clip=self.disable_clip, **self._kw())
+
+    def reset(self) -> None:
+        self._prev_blur = None
+        self._pending = None          # features of the last frame seen
+        self._scores = []
+        self._frames = 0
+
+    def _predict(self, feats):
+        return self.model.predict(feats, enable_transform=self.enable_transform,
+                                  disable_clip=self.disable_clip)
+
+    @torch.no_grad()
+    def update(self, ref, dist) -> torch.Tensor:
+        r, d = _vmaf_mod._prep_pair(ref, dist, **self._kw())
+        if self._prev_blur is not None and (
+                self._prev_blur.shape[-2:] != r.shape[-2:]
+                or self._prev_blur.device != r.device):
+            raise ValueError("frame size / device changed mid-clip; call reset()")
+        f = _vmaf_mod._features(r, d, adm_egl=self.model.adm_egl,
+                                vif_egl=self.model.vif_egl,
+                                prev_blur=self._prev_blur)
+        self._prev_blur = f.pop("_blur_last")
+        f.pop("motion2")
+        if self._pending is not None:
+            f = {k: torch.cat([self._pending[k], v]) for k, v in f.items()}
+        m = f["motion"]
+        done = {k: v[:-1] for k, v in f.items()}
+        self._pending = {k: v[-1:] for k, v in f.items()}
+        self._frames += r.shape[0]
+        if m.shape[0] < 2:
+            return m.new_zeros(0)
+        done["motion2"] = torch.minimum(m[:-1], m[1:])
+        s = self._predict(done)
+        self._scores.append(s)
+        return s
+
+    @torch.no_grad()
+    def flush(self) -> torch.Tensor:
+        if self._pending is None:
+            return torch.zeros(0, dtype=torch.float64)
+        last = dict(self._pending)
+        last["motion2"] = last["motion"]
+        s = self._predict(last)
+        self._scores.append(s)
+        self._pending = None
+        return s
+
+    def compute(self) -> torch.Tensor:
+        if not self._scores:
+            return torch.zeros(0, dtype=torch.float64)
+        return torch.cat(self._scores)
+# --- end VMAF ------------------------------------------------------------ #

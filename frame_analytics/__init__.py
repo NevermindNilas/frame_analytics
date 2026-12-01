@@ -178,3 +178,20 @@ def backend_status() -> dict:
     from . import backend
 
     return backend.status()
+
+
+# --- VMAF (libvmaf float VMAF + features) -------------------------------- #
+from .vmaf import (  # noqa: E402,F401
+    available_vmaf_models,
+    load_vmaf_model,
+    vmaf,
+    vmaf_adm,
+    vmaf_features,
+    vmaf_motion,
+    vmaf_vif,
+)
+from .modules import VMAF  # noqa: E402,F401
+
+__all__ += ["vmaf", "vmaf_features", "vmaf_vif", "vmaf_adm", "vmaf_motion",
+            "load_vmaf_model", "available_vmaf_models", "VMAF"]
+# --- end VMAF ------------------------------------------------------------ #

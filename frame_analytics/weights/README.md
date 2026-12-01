@@ -33,3 +33,12 @@ fourth decimal, which is the decimal papers print.
 The VGG16 trunk (56 MiB). It is the variant used as a *training* loss; the one
 reported as a *metric* — and the one the LPIPS authors recommend — is AlexNet.
 Point `FA_LPIPS_WEIGHTS` at a blob of the same layout to supply your own.
+
+## VMAF models
+
+`vmaf/vmaf_float_v0.6.1.json`, `vmaf/vmaf_float_4k_v0.6.1.json` and
+`vmaf/vmaf_float_v0.6.1neg.json` are the libvmaf float VMAF models, copied
+unmodified from libvmaf's `model/` directory (Netflix/vmaf 3.2.1; also what
+distributions install to `/usr/share/model`). They are read by
+`fa.vmaf()`. License: BSD+Patent (BSD-2-Clause-Patent), Netflix, Inc. --
+`LICENSE.vmaf`, which ships with them in the wheel and the sdist.
