@@ -526,6 +526,8 @@ Every score lands in a frame property, so `vspipe`, `vspreview`, an
 | 13–14 | `adm_like`, `psnr_hvs_m` | `adm_like`, `psnr_hvs_m` |
 | 15–24 | `ms_gmsd`, `vifp`, `iw_ssim`, `dss`, `nlpd`, `fsim`, `srsim`, `vsi`, `mdsi`, `haarpsi` | same name per feature |
 | 25–26 | `flip`, `scielab` | `flip`, `scielab` — RGB clips |
+| 28 | `cambi` | `cambi` (+ `cambi_source`, `cambi_full_reference` with `full_ref`) — GRAY/YUV |
+| 29 | `xpsnr` | `xpsnr_y`, `xpsnr_u`, `xpsnr_v` — GRAY/YUV integer; reads the two previous reference frames |
 
 Ids 0–4 are libvmaf's own numbering; everything from 5 up is an extension
 (ids 5–12 predate this release, 13–26 are new here), and every feature can be
@@ -604,6 +606,105 @@ takes a torch device for what a word cannot express and wins over
 `backend_hint`, and an `options` dict that forwards per-metric keywords —
 `options={"ssim": {"win_size": 7}}`, or `{"psnr": {"eps": 1e-10}}` if a finite
 number for an identical pair suits you better than `inf`.
+
+## CAMBI and XPSNR — video-coding metrics
+
+Two metrics from encoder tuning, each a transcription of the implementation
+people actually report numbers from, and reproducing it:
+
+```python
+fa.cambi(y, bit_depth=10, reduction="none")              # libvmaf 3.2.0 `cambi`
+fa.cambi_full_reference(ref_y, dist_y, bit_depth=10)     # `cambi` with full_ref=true
+fa.xpsnr([Y, U, V], [Y2, U2, V2], bit_depth=10, fps=50)  # ffmpeg `xpsnr` filter
+```
+
+**CAMBI** (Netflix's banding index, `libvmaf/src/feature/cambi.c`) takes the
+luma plane, `(N, 1, H, W)`, `N` frames. Every libvmaf option is a keyword —
+`enc_width`/`enc_height` (score an upscaled encode at the resolution it was
+coded at: libvmaf's nearest-neighbour decimation, float32 position
+accumulator included), `enc_bitdepth` (below 10 turns on the anti-dithering
+filter), `window_size`, `topk`, `tvi_threshold`, `vis_lum_threshold`,
+`max_log_contrast`, `eotf` (`"bt1886"`/`"pq"`), `max_val`, `high_res_speedup`;
+`cambi_full_reference(..., src_width=, src_height=, return_components=True)`
+gives libvmaf's three outputs, `cambi`, `cambi_source`, `cambi_full_reference`.
+uint8 is 8-bit; other integer dtypes need `bit_depth`; float input is `[0, 1]`
+quantised to `bit_depth`.
+
+**XPSNR** (Helmrich et al., `libavfilter/vf_xpsnr.c`) takes `(N, C, H, W)` or
+a list of per-plane `(N, 1, h, w)` tensors (subsampled chroma), where `N` is
+**time**: each frame's temporal activity comes from the original's previous one
+(below 32 fps) or two (32 fps and up, as ffmpeg decides from the integer frame
+rate). The first argument is the original — ffmpeg's *first* input — whose
+activity weights the error. It returns per-frame `xpsnr_y/u/v`;
+`return_pooled=True` adds ffmpeg's end-of-run averages and its `minimum`
+across planes. `fa.XPSNR(bit_depth=, fps=)` is the streaming form: chunks of a
+clip give exactly the one-pass numbers, and `.pooled()` is the end-of-run line.
+`temporal=False` is the spatial-only form for single images.
+
+### Accuracy
+
+Checked by `bench/validate_cambi_xpsnr.py`, which writes synthetic y4m clips,
+runs `vmaf --feature cambi` (libvmaf 3.2.0) and `ffmpeg -lavfi xpsnr`
+(FFmpeg n9.1), parses their per-frame output and compares it with what this
+library prints for the same frames — as strings, at the precision the tools
+print:
+
+| | cases | content | agreement |
+|---|---:|---|---|
+| CAMBI, CPU kernel | 133 | banded / smooth / dithered ramps, dark bands, radial bands, sky gradients, texture, noise, flat; 8/10/12/16-bit; 217×333 … 3840×2160; every option; encode-resolution decimation; full reference | **133/133 identical** to vmaf's 6 decimals (max \|Δ\| 4.9e-7 = print rounding) |
+| CAMBI, CUDA kernel | 133 | same | **133/133 identical** |
+| XPSNR, CPU and CUDA | 55 | texture, banded, noise; 8/10/12-bit; 4:2:0, 4:2:2, 4:4:4; 64×48 … 3840×2160 (both high-pass modes), odd sizes, 24–60 fps (both temporal orders), identical frames | **55/55 identical** to ffmpeg's per-frame metadata (`%f` of a float32), its stats file (`%.4f`) and its sequence averages |
+
+CAMBI's histogram and c-value stages are integer arithmetic plus one float32
+multiply, done the way libvmaf does them, so the per-scale c-value maps are
+bit-identical; the only freedom left is the order of the float64 top-k sum
+(libvmaf's follows its quick-select), worth ~1e-16. XPSNR's block statistics
+are integers and its weights the same double expressions in ffmpeg's order.
+
+Reproduced on purpose, because they are what the tools compute: XPSNR's
+frame 0 sees an all-zero previous frame (so it is weighted by its own
+magnitude); above 2048×1152 a border block whose active width is ≤ 12 gets no
+spatial activity (ffmpeg discards its scalar fallback's result); CAMBI never
+upscales to `enc_width`. Not reproduced: above 2048×1152 with an odd width or
+height, ffmpeg's 2×2 gathers read one sample past the plane, where it holds
+whatever the frame buffer's padding holds — 0 here.
+
+### Speed
+
+`python bench/bench_cambi_xpsnr.py` — 8 resident frames per call against the
+CLI tools on a y4m of the same content (dusk-sky gradient with 8-bit banding
+over a textured horizon), RTX 3090 / 24-thread CPU, frames per second:
+
+| fps, 8 frames per call | CAMBI 1080p | CAMBI 4K | XPSNR 1080p | XPSNR 4K |
+|---|---:|---:|---:|---:|
+| **frame_analytics, CUDA** | **1 540–2 700** | **420–765** | **1 140–1 155** | **300–313** |
+| frame_analytics, CPU, 24 threads ¹ | 195–363 | 46–81 | 228 | 64 |
+| frame_analytics, CPU, 1 thread ¹ | 72–98 | 21–25 | 270 | 76 |
+| libvmaf 3.2.0 `vmaf --threads 24` ¹ | 283–362 | 58–88 | — | — |
+| libvmaf `--threads 1` ¹ | 79–127 | 27–29 | — | — |
+| ffmpeg n9.1 `-lavfi xpsnr` (single-threaded filter) ¹ | — | — | 166–241 | 39–63 |
+
+¹ CPU figures were taken while another workload (an Android emulator plus
+Gradle/C++ builds) shared the machine, so absolute numbers move a lot between
+runs; each range spans separate runs, and within a run ours and the reference
+tool were timed interleaved. The ratios are the stable part: CAMBI on the CPU
+runs at 0.7–1.0× libvmaf's speed at 24 threads and 0.8–0.9× single-threaded
+(it is libvmaf's algorithm, so parity is the expectation), XPSNR at 1.3–1.6×
+ffmpeg single-threaded. XPSNR's per-call work at 1080p is small enough that 24
+oversubscribed threads lose to fewer (613 fps at 8 threads in the same session).
+The two CUDA runs differ because the card is shared too.
+
+Against the tools, the GPU path is ~5–9× libvmaf's 24-thread CAMBI and ~5–8×
+ffmpeg's XPSNR.
+
+The CUDA path is one preprocessing kernel, two for the mask and two per scale;
+the c-value kernel gives each thread one output column with a private
+histogram column in shared memory (no atomics, no barriers), and holds a
+96-level window of it, making extra passes for the rare blocks whose level
+range is wider. The CPU kernel is libvmaf's sliding-histogram algorithm on
+L2-sized column tiles, parallel over frames, tiles and row bands. Without
+either, a portable torch path computes the same numbers, far more slowly
+(box-filtered indicator planes per grey level).
 
 ## Install
 

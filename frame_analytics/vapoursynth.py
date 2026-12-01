@@ -39,6 +39,8 @@ id    feature        frame properties
 24    haarpsi        ``haarpsi``
 25    flip           ``flip``           *(RGB clips only)*
 26    scielab        ``scielab``        *(RGB clips only)*
+28    cambi          ``cambi`` (+ ``cambi_source``, ``cambi_full_reference``)
+29    xpsnr          ``xpsnr_y``, ``xpsnr_u``, ``xpsnr_v``
 ====  =============  ==============================================
 
 Ids 0–4 follow libvmaf's own numbering; everything from 5 up is an
@@ -805,3 +807,181 @@ def pooled_scores(clip: vs.VideoNode,
             if isinstance(value, float):
                 acc.setdefault(name, []).append(value)
     return {name: _pool(values) for name, values in acc.items()}
+
+
+# =========================================================================== #
+# video-coding metrics: CAMBI (id 28) and XPSNR (id 29)
+#
+# Self-contained extension of the table and the filter above. Both need more
+# than the per-frame (reference, distorted) pair the base runner hands a
+# feature -- XPSNR's temporal activity reads the reference's previous two
+# frames, full-reference CAMBI reports three properties -- so they get a runner
+# of their own, and Metric() routes through it when one of them is requested
+# (everything else still goes through the base runner, in the same pass).
+#
+#   28  cambi   ``cambi``; with options={"cambi": {"full_ref": True}} also
+#               ``cambi_source`` and ``cambi_full_reference`` (libvmaf names)
+#   29  xpsnr   ``xpsnr_y``, ``xpsnr_u``, ``xpsnr_v`` (ffmpeg's per-plane
+#               XPSNR; GRAY clips get ``xpsnr_y`` only)
+#
+# Both take GRAY/YUV clips (luma drives both metrics). XPSNR additionally needs
+# integer samples, and takes its frame rate from the clip (ffmpeg's rule:
+# integer fps >= 32 selects the second temporal difference) unless
+# options={"xpsnr": {"fps": ...}} says otherwise. Frame 0's history is zeros,
+# as in ffmpeg. CAMBI options are fa.cambi's keywords (enc_width, eotf, ...).
+# =========================================================================== #
+
+from .cambi import cambi as _cambi, cambi_full_reference as _cambi_full_reference  # noqa: E402
+from .xpsnr import XPSNRState as _XPSNRState, xpsnr as _xpsnr  # noqa: E402
+
+_VIDEO_FEATURES = (
+    _Feature(28, "cambi", "video", "cambi", None, data_range=False),
+    _Feature(29, "xpsnr", "video", "xpsnr", None, data_range=False),
+)
+_FEATURE_LIST = _FEATURE_LIST + _VIDEO_FEATURES
+_BY_NAME.update({f.name: f for f in _VIDEO_FEATURES})
+_BY_ID.update({f.id: f for f in _VIDEO_FEATURES})
+
+
+def _int_plane(frame, plane: int, device, is_float: bool) -> torch.Tensor:
+    """A plane as an integer tensor (the base loader widens >8-bit to float32)."""
+    t = _plane_to_tensor(frame, plane, device)
+    if not is_float and t.is_floating_point():
+        t = t.to(torch.int32)
+    return t
+
+
+class _VideoRunner:
+    """CAMBI / XPSNR for one Metric() call."""
+
+    def __init__(self, feats, reference, device, crop_border, options):
+        fmt = reference.format
+        self.feats = feats
+        self.device = device
+        self.crop = int(crop_border)
+        self.n_planes = fmt.num_planes
+        self.is_float = fmt.sample_type == vs.FLOAT
+        self.bits = None if self.is_float else fmt.bits_per_sample
+        opts = options or {}
+        self.cambi_opts = dict(opts.get("cambi", {}))
+        self.cambi_full = bool(self.cambi_opts.pop("full_ref", False))
+        self.xpsnr_opts = dict(opts.get("xpsnr", {}))
+        self.extra_clips: List[vs.VideoNode] = []
+        self.want = {f.name for f in feats}
+        if "xpsnr" in self.want:
+            if self.is_float:
+                raise vs.Error("Metric: xpsnr is defined on integer samples; got a float clip")
+            if "fps" not in self.xpsnr_opts:
+                num, den = reference.fps.numerator, reference.fps.denominator
+                self.xpsnr_opts["fps"] = (num // den) if den else 0
+            blank = core.std.BlankClip(reference, length=2, color=[0] * self.n_planes)
+            n = reference.num_frames
+            prev1 = blank[:1] + reference[:n - 1] if n > 1 else blank[:1]
+            prev2 = blank + reference[:n - 2] if n > 2 else blank[:n]
+            self.extra_clips = [prev1, prev2]
+
+    @property
+    def prop_names(self) -> List[str]:
+        names = []
+        for f in self.feats:
+            if f.name == "cambi":
+                names.append("cambi")
+                if self.cambi_full:
+                    names += ["cambi_source", "cambi_full_reference"]
+            elif f.name == "xpsnr":
+                names += ["xpsnr_" + c for c in "yuv"[:self.n_planes]]
+        return names
+
+    def _plane(self, frame, p):
+        t = _int_plane(frame, p, self.device, self.is_float)
+        if self.crop:
+            t = _F._crop_border(t, self.crop)
+        return t
+
+    def scores(self, frames) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        with torch.inference_mode():
+            for f in self.feats:
+                if f.name == "cambi":
+                    kw = dict(self.cambi_opts)
+                    kw.setdefault("bit_depth", self.bits)
+                    dist = self._plane(frames[1], 0)
+                    if self.cambi_full:
+                        res = _cambi_full_reference(self._plane(frames[0], 0), dist,
+                                                    reduction="none", return_components=True,
+                                                    **kw)
+                        for k, v in res.items():
+                            out[k] = float(v[0])
+                    else:
+                        out["cambi"] = float(_cambi(dist, reduction="none", **kw)[0])
+                elif f.name == "xpsnr":
+                    kw = dict(self.xpsnr_opts)
+                    kw.setdefault("bit_depth", self.bits)
+                    ref = [self._plane(frames[0], p) for p in range(self.n_planes)]
+                    dist = [self._plane(frames[1], p) for p in range(self.n_planes)]
+                    st = _XPSNRState()
+                    st.m1 = self._plane(frames[2], 0)[:, 0].to(torch.int32)
+                    st.m2 = self._plane(frames[3], 0)[:, 0].to(torch.int32)
+                    res = _xpsnr(ref, dist, state=st, **kw)
+                    for k, v in res.items():
+                        out[k] = float(v[0])
+        return out
+
+
+_metric_base = Metric
+
+
+def Metric(  # noqa: F811 -- extends the definition above
+    reference: vs.VideoNode,
+    distorted: vs.VideoNode,
+    feature: Union[int, str, Sequence[Union[int, str]], None] = None,
+    *,
+    accelerator: str = "auto",
+    device: Union[str, torch.device, None] = None,
+    dtype: Optional[torch.dtype] = None,
+    data_range: Optional[float] = None,
+    crop_border: int = 0,
+    backend_hint: str = "auto",
+    options: Optional[Dict[str, Dict[str, Any]]] = None,
+    log_path: Optional[str] = None,
+    log_format: int = 0,
+) -> vs.VideoNode:
+    feats = _resolve_features(feature)
+    video = [f for f in feats if f.kind == "video"]
+    if not video:
+        return _metric_base(reference, distorted, feature, accelerator=accelerator,
+                            device=device, dtype=dtype, data_range=data_range,
+                            crop_border=crop_border, backend_hint=backend_hint,
+                            options=options, log_path=log_path, log_format=log_format)
+    _check_clips(reference, distorted, feats)
+    if reference.format.color_family == vs.RGB:
+        raise vs.Error(f"Metric: {', '.join(f.name for f in video)} needs a GRAY or YUV clip "
+                       "(luma drives it), got RGB")
+    dev = resolve_device(accelerator, device)
+    base = [f for f in feats if f.kind != "video"]
+    runner = (_Runner(base, distorted.format, dev, dtype, data_range, crop_border,
+                      backend_hint, options) if base else None)
+    vrun = _VideoRunner(video, reference, dev, crop_border, options)
+    props = (runner.prop_names if runner else []) + vrun.prop_names
+    logger = _Logger(log_path, log_format, props, distorted) if log_path is not None else None
+
+    def _selector(n: int, f: Sequence[vs.VideoFrame]) -> vs.VideoFrame:
+        scores = runner.scores(f[0], f[1]) if runner is not None else {}
+        scores.update(vrun.scores(f))
+        out = f[1].copy()
+        for name, value in scores.items():
+            out.props[name] = value
+        if logger is not None:
+            logger.add(n, scores)
+        return out
+
+    return core.std.ModifyFrame(clip=distorted,
+                                clips=[reference, distorted] + vrun.extra_clips,
+                                selector=_selector)
+
+
+Metric.__doc__ = _metric_base.__doc__
+
+CAMBI = _wrapper("cambi")
+XPSNR = _wrapper("xpsnr")
+__all__ += ["CAMBI", "XPSNR"]

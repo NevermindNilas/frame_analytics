@@ -178,3 +178,21 @@ def backend_status() -> dict:
     from . import backend
 
     return backend.status()
+
+
+# --------------------------------------------------------------------------- #
+# video-coding metrics: CAMBI (libvmaf) and XPSNR (ffmpeg)
+# --------------------------------------------------------------------------- #
+from .cambi import CAMBI_SCALE_WEIGHTS, cambi, cambi_full_reference  # noqa: E402,F401
+from .xpsnr import XPSNRState, xpsnr  # noqa: E402,F401
+from .modules import CAMBI, XPSNR  # noqa: E402,F401
+
+__all__ += [
+    "cambi",
+    "cambi_full_reference",
+    "CAMBI_SCALE_WEIGHTS",
+    "xpsnr",
+    "XPSNRState",
+    "CAMBI",
+    "XPSNR",
+]
