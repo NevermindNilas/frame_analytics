@@ -17,6 +17,7 @@ per-level RMSE pooled with the L0.6 norm across levels. Lower is better,
 from __future__ import annotations
 
 import math
+import types
 import warnings
 from typing import Optional
 
@@ -127,6 +128,95 @@ def effective_depth(h: int, w: int, scales: int = 6) -> int:
     return max(s, 1)
 
 
+_dn_tensor_cache: dict = {}
+
+
+@torch.inference_mode(False)
+def _dn_params(level: int, device, dtype):
+    """Level ``level``'s 3x3 DN taps ``(9,)`` and sigma ``()`` as cached device
+    tensors: one compiled level function serves every level (Python-float
+    constants would make each level a recompile)."""
+    key = (int(level), str(device), str(dtype))
+    hit = _dn_tensor_cache.get(key)
+    if hit is None:
+        w = torch.tensor(_HEPBURN_DN_3X3[int(level)], dtype=torch.float64).reshape(9)
+        sg = torch.tensor(_HEPBURN_SIGMAS[int(level)], dtype=torch.float64)
+        hit = (w.to(device=device, dtype=dtype), sg.to(device=device, dtype=dtype))
+        _dn_tensor_cache[key] = hit
+    return hit
+
+
+def _sep5(t: torch.Tensor, ho: int, wo: int, step: int):
+    """Separable 5-tap low-pass of padded ``t`` (compiled regions only)."""
+    k1 = _LAPLACIAN_1D
+    sh, sw = (ho - 1) * step + 1, (wo - 1) * step + 1
+    acc = None
+    for j, w in enumerate(k1):
+        term = t[..., :, j:j + sw:step] * w
+        acc = term if acc is None else acc + term
+    out = None
+    for i, w in enumerate(k1):
+        term = acc[..., i:i + sh:step, :] * w
+        out = term if out is None else out + term
+    return out
+
+
+def _level(cur: torch.Tensor, n: int, lap: torch.Tensor, dn: torch.Tensor,
+           dn_taps: torch.Tensor, sigma: torch.Tensor, sigma_f: float, epi):
+    """One pyramid level: ``(low-pass, per-row float64 sums of the squared
+    normalised band difference)`` -- rows ``(n, C, H)``.
+
+    Compiled: the strided low-pass, bilinear upsample, band, DN filter and
+    epilogue are stencil / pointwise code in a few fused kernels (reflect
+    padding folded into the index math). Eager (compile off or failed): the
+    original depthwise convolutions; the DN taps and sigma come in as
+    tensors there only to keep one compiled graph for all levels.
+    """
+    h, w = cur.shape[-2], cur.shape[-1]
+    if torch.compiler.is_compiling():
+        lo = _sep5(_pad_symmetric(cur, _pad_calc(h, w, 5, 2)),
+                   (h + 1) // 2, (w + 1) // 2, 2)
+        up = F.interpolate(lo, size=(h, w), mode="bilinear", align_corners=True)
+        band = cur - _sep5(_pad_symmetric(up, _pad_calc(h, w, 5, 1)), h, w, 1)
+        a = _pad_symmetric(band.abs(), _pad_calc(h, w, 3, 1))
+        # Every P_j has zero corners and centre: four taps (row-major order).
+        amp = (a[..., 0:h, 1:1 + w] * dn_taps[1] + a[..., 1:1 + h, 0:w] * dn_taps[3]
+               + a[..., 1:1 + h, 2:2 + w] * dn_taps[5]
+               + a[..., 2:2 + h, 1:1 + w] * dn_taps[7])
+        den = amp + sigma
+        d = band[:n] / den[:n] - band[n:] / den[n:]
+        sq = d * d
+    else:
+        lo = _conv_dw(cur, lap, stride=2)
+        up = F.interpolate(lo, size=(h, w), mode="bilinear", align_corners=True)
+        band = cur - _conv_dw(up, lap, stride=1)
+        amp = _conv_dw(band.abs(), dn, stride=1)
+        den = amp + sigma_f
+        sq = epi(band[:n], band[n:], den[:n], den[n:])
+    return lo, sq.sum(dim=-1, dtype=torch.float64)
+
+
+_level_variants: dict = {}
+
+
+def _level_fn(t: torch.Tensor, grad: bool):
+    """A compiled copy of :func:`_level` per (grad mode, dtype, device):
+    Dynamo keys its cache and recompile limit on the code object.
+    ``dynamic=True``: the pyramid hands it a new size every level."""
+    key = (grad, t.dtype, t.device.type)
+    c = _level_variants.get(key)
+    if c is None:
+        name = f"_level_{'g' if grad else 'i'}_{str(t.dtype)[6:]}_{t.device.type}"
+        code = _level.__code__.replace(co_name=name)
+        if hasattr(code, "co_qualname"):
+            code = code.replace(co_qualname=name)
+        clone = types.FunctionType(code, _level.__globals__, name,
+                                   _level.__defaults__, _level.__closure__)
+        c = _maybe_compile(clone, "nlpd:" + name, dynamic=True)
+        _level_variants[key] = c
+    return c
+
+
 def _l06_pool(stacked):
     """L0.6 across levels: ``(sum_j e_j^0.6)^(1/0.6)`` over dim 0."""
     return stacked.pow(_NORM_ORD).sum(dim=0).pow(1.0 / _NORM_ORD)
@@ -183,18 +273,14 @@ def nlpd(
     lap = _lap_filter(cur.device, wdt, c)
     epi = _maybe_compile(_dn_sq_diff, "nlpd:dn_sq_diff")
 
+    grad = torch.is_grad_enabled() and cur.requires_grad
+    level = _level_fn(cur, grad)
     levels: list[torch.Tensor] = []
     for j in range(s):
-        lo = _conv_dw(cur, lap, stride=2)
-        up = F.interpolate(lo, size=cur.shape[-2:], mode="bilinear",
-                           align_corners=True)
-        band = cur - _conv_dw(up, lap, stride=1)
-        amp = _conv_dw(band.abs(), _dn_filter(j, cur.device, wdt, c), stride=1)
-        den = amp + float(_HEPBURN_SIGMAS[j])
-        zx, zy = band[:n], band[n:]
-        dx, dy = den[:n], den[n:]
-        sq = epi(zx, zy, dx, dy)
-        mse = sq.reshape(n, -1).mean(dim=1, dtype=torch.float64)
+        dn_taps, sigma = _dn_params(j, cur.device, wdt)
+        lo, rows = level(cur, n, lap, _dn_filter(j, cur.device, wdt, c), dn_taps,
+                         sigma, float(_HEPBURN_SIGMAS[j]), epi)
+        mse = rows.sum(dim=(1, 2)) / (c * cur.shape[-2] * cur.shape[-1])
         levels.append(mse.sqrt())
         cur = lo
 
