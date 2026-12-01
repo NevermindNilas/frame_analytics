@@ -333,33 +333,7 @@ def _gsm_info_map(x: torch.Tensor, y: torch.Tensor, x_parent=None,
                   blk_size: int = 3, sigma_nsq: float = 0.4) -> torch.Tensor:
     """Full GSM Eq.28 information-content map (x = reference convention)."""
     n, c = x.shape[0], x.shape[1]
-    dt = x.dtype
-    dev = x.device
-    eps = torch.finfo(dt).eps
-    k = torch.full((c, 1, blk_size, blk_size), 1.0 / (blk_size * blk_size),
-                   device=dev, dtype=dt)
-    pu, pd = blk_size // 2, blk_size - blk_size // 2
-    xp = F.pad(x, [pu, pd, pu, pd])
-    yp = F.pad(y, [pu, pd, pu, pd])
-    with _no_autocast(xp):
-        mu_x = F.conv2d(xp, k, groups=c)
-        mu_y = F.conv2d(yp, k, groups=c)
-        sxx = F.conv2d(F.pad(x * x, [pu, pd, pu, pd]), k, groups=c) - mu_x * mu_x
-        syy = F.conv2d(F.pad(y * y, [pu, pd, pu, pd]), k, groups=c) - mu_y * mu_y
-        sxy = F.conv2d(F.pad(x * y, [pu, pd, pu, pd]), k, groups=c) - mu_x * mu_y
-    sxx = sxx.clamp_min(0.0)
-    syy = syy.clamp_min(0.0)
-
-    no_x = sxx < eps
-    no_y = syy < eps
-    g = sxy / (sxx + eps)
-    vv = syy - g * sxy
-    g = torch.where(no_x | no_y, torch.zeros_like(g), g)
-    vv = torch.where(no_x, syy, vv)
-    vv = torch.where(no_y, torch.zeros_like(vv), vv)
-    vv = vv.clamp_min(0.0)
-
-    Ly, Lx = (blk_size - 1) // 2, (blk_size - 1) // 2
+    eps = torch.finfo(x.dtype).eps
     nblv, nblh = x.shape[-2] - blk_size + 1, x.shape[-1] - blk_size + 1
     nexp = nblv * nblh
     N = blk_size * blk_size
@@ -374,13 +348,9 @@ def _gsm_info_map(x: torch.Tensor, y: torch.Tensor, x_parent=None,
     # (N, K) storage keeps every copy and reduction below coalesced. Image
     # and channel are merged into one batch dim B from here on.
     B = n * c
-    xb = x.flatten(0, 1)
-    cols = [xb[:, Ly - ny:Ly - ny + nblv, Lx - nx:Lx - nx + nblh]
-            for ny in range(-Ly, Ly + 1) for nx in range(-Lx, Lx + 1)]
-    if up is not None:
-        cols.append(up[:, :, Ly:Ly + nblv, Lx:Lx + nblh].flatten(0, 1))
-    Yt = torch.stack(cols, dim=1)                      # (B, N, nblv, nblh)
-    del cols
+    grad = torch.is_grad_enabled() and (x.requires_grad or y.requires_grad
+                                        or (up is not None and up.requires_grad))
+    Yt, g, vv = _region(_gsm_prep, x, grad)(x, y, up, blk_size)
 
     Cu = _gram_planar(Yt.view(B, N, nexp)) / max(nexp, 1)
     eig_values, eig_vectors = torch.linalg.eigh(Cu)
@@ -391,12 +361,11 @@ def _gsm_info_map(x: torch.Tensor, y: torch.Tensor, x_parent=None,
     Cu = torch.matmul(torch.matmul(eig_vectors, L), eig_vectors.transpose(-2, -1))
     Cu_inv = torch.linalg.pinv(Cu)
     lam = torch.diagonal(L, offset=0, dim1=-2, dim2=-1).reshape(B, N, 1, 1)
-    g = _own(g[:, :, Ly:Ly + nblv, Lx:Lx + nblh].reshape(B, nblv, nblh))
-    vv = _own(vv[:, :, Ly:Ly + nblv, Lx:Lx + nblh].reshape(B, nblv, nblh))
     grad = torch.is_grad_enabled() and (Yt.requires_grad or vv.requires_grad
                                         or g.requires_grad)
-    iw = _gsm_epilogue_for(N, Yt, grad)(_own(Yt), _own(Cu_inv), vv, g, _own(lam),
-             float(sigma_nsq), float(eps))
+    iw = _gsm_epilogue_for(N, Yt, grad)(_own(Yt), _own(Cu_inv), _own(vv),
+                                        _own(g), _own(lam),
+                                        float(sigma_nsq), float(eps))
     return iw.view(n, c, nblv, nblh)
 
 
@@ -441,6 +410,207 @@ def _gsm_epilogue_for(N: int, Yt: torch.Tensor, grad: bool):
 def _own(t: torch.Tensor) -> torch.Tensor:
     """``t`` as a non-view tensor (Dynamo guards view inputs via ``_base``)."""
     return t if t._base is None else t.clone()
+
+
+# --------------------------------------------------------------------------- #
+# compiled stencil regions (GSM path)
+#
+# Each region below is one function with two bodies. Under torch.compile the
+# filters are written as sums of shifted slices, which Inductor turns into
+# stencil loops fused with their producers and consumers (no cuDNN / oneDNN
+# convolutions, no packed planes, a few kernels per scale instead of ~150).
+# Eager (compile off, or after a compile failure), the original
+# convolution formulation runs -- never the shifted-slice one, which would
+# be one kernel per tap.
+# --------------------------------------------------------------------------- #
+
+def _stencil(t: torch.Tensor, taps, dim: int, n_out: int, step: int = 1):
+    """``sum_i taps[i] * t.narrow(dim, i, .)[::step]`` (``dim`` 2 or 3)."""
+    acc = None
+    span = (n_out - 1) * step + 1
+    for i, w in enumerate(taps):
+        sl = t.narrow(dim, i, span)
+        if step > 1:
+            sl = sl[:, :, ::step] if dim == 2 else sl[..., ::step]
+        term = sl * w
+        acc = term if acc is None else acc + term
+    return acc
+
+
+def _lap_stencil(t: torch.Tensor, taps):
+    """:func:`_lap_step` as stencils (compiled regions only)."""
+    H, W = t.shape[-2], t.shape[-1]
+    v = _stencil(F.pad(t, [2, 2, 0, 0], mode="reflect"), taps, 3, (W + 1) // 2, 2)
+    lo = _stencil(F.pad(v, [0, 0, 2, 2], mode="reflect"), taps, 2, (H + 1) // 2, 2)
+    # zero-insertion upsample, as an interleave with zeros
+    r = torch.stack([lo, torch.zeros_like(lo)], dim=-1).flatten(-2)
+    up = torch.stack([r, torch.zeros_like(r)], dim=-2).flatten(-3, -2)
+    uh, uw = up.shape[-2], up.shape[-1]
+    up = _stencil(F.pad(up, [2, 2, 0, 0], mode="reflect"), taps, 3, uw)
+    up = _stencil(F.pad(up, [0, 0, 2, 2], mode="reflect"), taps, 2, uh)
+    return lo, t - up[..., :H, :W]
+
+
+def _lap_pair(x: torch.Tensor, y: torch.Tensor, k: torch.Tensor, taps):
+    """``(*_lap_step(x, k), *_lap_step(y, k))``."""
+    if torch.compiler.is_compiling():
+        return (*_lap_stencil(x, taps), *_lap_stencil(y, taps))
+    return (*_lap_step(x, k), *_lap_step(y, k))
+
+
+def _moments_packed(x: torch.Tensor, y: torch.Tensor, win: torch.Tensor, taps,
+                    shift: float):
+    """``_separable_conv(_pack_planes(x, y, dtype, shift), win)``."""
+    if torch.compiler.is_compiling():
+        k = len(taps)
+        ho, wo = x.shape[-2] - k + 1, x.shape[-1] - k + 1
+        xs = x - shift
+        ys = y - shift
+        return torch.cat([_stencil(_stencil(p, taps, 3, wo), taps, 2, ho)
+                          for p in (xs, ys, xs * xs, ys * ys, xs * ys)], dim=1)
+    return _separable_conv(_pack_planes(x, y, x.dtype, shift), win)
+
+
+def _scale_rows(filt: torch.Tensor, wmap, C: int, shift: float, C1: float,
+                C2: float, trim: int, use_ssim: bool):
+    """Per-row float64 ``(num, den, plain)`` sums ``(N, C, H')`` of one scale.
+
+    ``filt`` holds the packed filtered moments; the SSIM / CS maps are formed
+    here, weighted by the (trimmed) information map ``wmap`` -- or, with
+    ``wmap is None``, by ones (``den`` is then None: the caller uses the
+    pixel count). Row sums, not plane sums: few large planes would starve a
+    compiled whole-plane reduction (``_metric_utils.starved_reduction``).
+    """
+    ux = filt[:, 0 * C:1 * C]
+    uy = filt[:, 1 * C:2 * C]
+    mx = ux + shift
+    my = uy + shift
+    sxx = filt[:, 2 * C:3 * C] - ux * ux
+    syy = filt[:, 3 * C:4 * C] - uy * uy
+    sxy = filt[:, 4 * C:5 * C] - ux * uy
+    cs = (2.0 * sxy + C2) / (sxx + syy + C2)
+    if use_ssim:
+        lum = (2.0 * mx * my + C1) / (mx * mx + my * my + C1)
+        tgt = lum * cs
+    else:
+        tgt = cs
+    plain = tgt.sum(dim=3, dtype=torch.float64)
+    if wmap is None:
+        return plain, None, plain
+    sh, sw = tgt.shape[-2], tgt.shape[-1]
+    w_c = wmap[..., trim:trim + sh, trim:trim + sw].to(tgt.dtype)
+    return ((w_c * tgt).sum(dim=3, dtype=torch.float64),
+            w_c.sum(dim=3, dtype=torch.float64), plain)
+
+
+def _gsm_prep(x: torch.Tensor, y: torch.Tensor, up, blk_size: int):
+    """Box moments -> guarded ``(g, vv)`` and the planar neighbourhood stack
+    ``Yt`` of :func:`_gsm_info_map`, on the valid block grid (``B = n*c``
+    merged). ``up`` is the cropped, enlarged parent or None."""
+    n, c = x.shape[0], x.shape[1]
+    dt = x.dtype
+    eps = torch.finfo(dt).eps
+    Ly = Lx = (blk_size - 1) // 2
+    nblv, nblh = x.shape[-2] - blk_size + 1, x.shape[-1] - blk_size + 1
+    if torch.compiler.is_compiling():
+        # Only the valid block grid of the box moments is ever used, and
+        # there the eager formulation's zero padding is never read.
+        w = 1.0 / (blk_size * blk_size)
+
+        def box(t):
+            acc = None
+            for dy in range(blk_size):
+                for dx in range(blk_size):
+                    term = t[..., dy:dy + nblv, dx:dx + nblh] * w
+                    acc = term if acc is None else acc + term
+            return acc
+
+        mu_x = box(x)
+        mu_y = box(y)
+        sxx = box(x * x) - mu_x * mu_x
+        syy = box(y * y) - mu_y * mu_y
+        sxy = box(x * y) - mu_x * mu_y
+    else:
+        k = torch.full((c, 1, blk_size, blk_size), 1.0 / (blk_size * blk_size),
+                       device=x.device, dtype=dt)
+        pu, pd = blk_size // 2, blk_size - blk_size // 2
+        xp = F.pad(x, [pu, pd, pu, pd])
+        yp = F.pad(y, [pu, pd, pu, pd])
+        with _no_autocast(xp):
+            mu_x = F.conv2d(xp, k, groups=c)
+            mu_y = F.conv2d(yp, k, groups=c)
+            sxx = F.conv2d(F.pad(x * x, [pu, pd, pu, pd]), k, groups=c) - mu_x * mu_x
+            syy = F.conv2d(F.pad(y * y, [pu, pd, pu, pd]), k, groups=c) - mu_y * mu_y
+            sxy = F.conv2d(F.pad(x * y, [pu, pd, pu, pd]), k, groups=c) - mu_x * mu_y
+        sxx = sxx[:, :, Ly:Ly + nblv, Lx:Lx + nblh]
+        syy = syy[:, :, Ly:Ly + nblv, Lx:Lx + nblh]
+        sxy = sxy[:, :, Ly:Ly + nblv, Lx:Lx + nblh]
+    sxx = sxx.clamp_min(0.0)
+    syy = syy.clamp_min(0.0)
+
+    no_x = sxx < eps
+    no_y = syy < eps
+    g = sxy / (sxx + eps)
+    vv = syy - g * sxy
+    g = torch.where(no_x | no_y, torch.zeros_like(g), g)
+    vv = torch.where(no_x, syy, vv)
+    vv = torch.where(no_y, torch.zeros_like(vv), vv)
+    vv = vv.clamp_min(0.0)
+
+    xb = x.flatten(0, 1)
+    cols = [xb[:, Ly - ny:Ly - ny + nblv, Lx - nx:Lx - nx + nblh]
+            for ny in range(-Ly, Ly + 1) for nx in range(-Lx, Lx + 1)]
+    if up is not None:
+        cols.append(up[:, :, Ly:Ly + nblv, Lx:Lx + nblh].flatten(0, 1))
+    Yt = torch.stack(cols, dim=1)                      # (B, N, nblv, nblh)
+    B = n * c
+    return (Yt, g.reshape(B, nblv, nblh).contiguous(),
+            vv.reshape(B, nblv, nblh).contiguous())
+
+
+_host_taps_cache: dict = {}
+
+
+def _host_taps(kind: str, size: int, sigma: float):
+    """Filter taps as Python floats (float64 values; the compiled stencils
+    round them to the work dtype exactly as the cast weight tensors are),
+    built on the host so no device sync or copy happens per call."""
+    key = (kind, size, sigma)
+    t = _host_taps_cache.get(key)
+    if t is None:
+        if kind == "binom5":
+            import math
+            b = torch.tensor([1.0, 4.0, 6.0, 4.0, 1.0], dtype=torch.float64) / 16.0
+            v = b * math.sqrt(2.0)
+        else:
+            v = gaussian_window_1d(size, sigma, device="cpu", dtype=torch.float64)
+        t = tuple(float(a) for a in v)
+        _host_taps_cache[key] = t
+    return t
+
+
+_region_variants: dict = {}
+
+
+def _region(fn, t: torch.Tensor, grad: bool):
+    """A compiled copy of ``fn`` per (grad mode, dtype, device).
+
+    Dynamo keys its cache and recompile limit (8) on the code object, so each
+    combination gets its own copy (as :func:`_gsm_epilogue_for` does).
+    ``dynamic=True``: a pyramid hands every region several sizes per call.
+    """
+    key = (fn.__name__, grad, t.dtype, t.device.type)
+    c = _region_variants.get(key)
+    if c is None:
+        name = f"{fn.__name__}_{'g' if grad else 'i'}_{str(t.dtype)[6:]}_{t.device.type}"
+        code = fn.__code__.replace(co_name=name)
+        if hasattr(code, "co_qualname"):
+            code = code.replace(co_qualname=name)
+        clone = types.FunctionType(code, fn.__globals__, name, fn.__defaults__,
+                                   fn.__closure__)
+        c = _maybe_compile(clone, "iwssim:" + name, dynamic=True)
+        _region_variants[key] = c
+    return c
 
 
 def iw_ssim(
@@ -513,51 +683,42 @@ def iw_ssim(
     terms = []
     if weight_mode == "gsm":
         k5 = _binom5_kernel(x4.device, wdt)
+        k5t = _host_taps("binom5", 5, 0.0)
+        wint = _host_taps("gauss", win_size, float(sigma))
         rx, ry = x4.to(wdt), y4.to(wdt)
-        lo_x, dx_old = _lap_step(rx, k5)
-        lo_y, dy_old = _lap_step(ry, k5)
+        grad = torch.is_grad_enabled() and (rx.requires_grad or ry.requires_grad)
+        lap = _region(_lap_pair, rx, grad)
+        moments = _region(_moments_packed, rx, grad)
+        rows = _region(_scale_rows, rx, grad)
+        lo_x, dx_old, lo_y, dy_old = lap(rx, ry, k5, k5t)
         cx, cy = lo_x, lo_y
+        trim = (win_size - blk_size) // 2
         for i in range(num_scales):
             if i < num_scales - 2:
-                lo_x, dx = _lap_step(cx, k5)
-                lo_y, dy = _lap_step(cy, k5)
+                lo_x, dx, lo_y, dy = lap(cx, cy, k5, k5t)
                 cx, cy = lo_x, lo_y
             else:
                 dx, dy = cx, cy
-            filt = _separable_conv(pack(dx_old, dy_old, wdt, shift), win.to(wdt))
+            filt = moments(dx_old, dy_old, win.to(wdt), wint, shift)
             C = dx_old.shape[1]
-            ux = filt[:, 0 * C:1 * C]
-            uy = filt[:, 1 * C:2 * C]
-            mx = ux + shift
-            my = uy + shift
-            sxx = filt[:, 2 * C:3 * C] - ux * ux
-            syy = filt[:, 3 * C:4 * C] - uy * uy
-            sxy = filt[:, 4 * C:5 * C] - ux * uy
-            cs = (2.0 * sxy + C2) / (sxx + syy + C2)
-            lum = (2.0 * mx * my + C1) / (mx * mx + my * my + C1)
-            ssim = lum * cs
-            if parent and i < num_scales - 2:
-                wmap = _gsm_info_map(dx_old, dy_old, dx,
-                                     blk_size=blk_size, sigma_nsq=snsq)
-                _, _, w_c = _align_trim(ssim, cs, wmap.to(ssim.dtype),
-                                        win_size, blk_size)
-                hn, wn = w_c.shape[-2], w_c.shape[-1]
-                tgt = _center_crop(cs, hn, wn)
-            elif i == num_scales - 1:
-                tgt = ssim
-                w_c = torch.ones_like(ssim)
-                hn, wn = tgt.shape[-2], tgt.shape[-1]
+            sh, sw = filt.shape[-2], filt.shape[-1]
+            if i == num_scales - 1:
+                s_num, _, _ = rows(filt, None, C, shift, C1, C2, trim, True)
+                score = s_num.sum(dim=-1) / (sh * sw)
             else:
-                wmap = _gsm_info_map(dx_old, dy_old, None,
+                wmap = _gsm_info_map(dx_old, dy_old,
+                                     dx if (parent and i < num_scales - 2) else None,
                                      blk_size=blk_size, sigma_nsq=snsq)
-                _, _, w_c = _align_trim(ssim, cs, wmap.to(ssim.dtype),
-                                        win_size, blk_size)
-                hn, wn = w_c.shape[-2], w_c.shape[-1]
-                tgt = _center_crop(cs, hn, wn)
-            num = (w_c * tgt).sum(dim=(2, 3), dtype=torch.float64)
-            den = w_c.sum(dim=(2, 3), dtype=torch.float64)
-            plain = tgt.sum(dim=(2, 3), dtype=torch.float64) / (hn * wn)
-            score = torch.where(den > 0, num / den.clamp_min(1e-300), plain)
+                gap_h, gap_w = wmap.shape[-2] - sh, wmap.shape[-1] - sw
+                want = win_size - blk_size
+                if gap_h != want or gap_w != want:
+                    raise RuntimeError(
+                        f"map alignment gap {(gap_h, gap_w)} != win-blk {(want, want)} "
+                        f"(win={win_size} blk={blk_size})")
+                s_num, s_den, s_plain = rows(filt, wmap, C, shift, C1, C2, trim, False)
+                num, den = s_num.sum(dim=-1), s_den.sum(dim=-1)
+                plain = s_plain.sum(dim=-1) / (sh * sw)
+                score = torch.where(den > 0, num / den.clamp_min(1e-300), plain)
             terms.append(score)
             dx_old, dy_old = dx, dy
     else:

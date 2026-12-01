@@ -82,6 +82,10 @@ def _log_gabor(device, dtype) -> torch.Tensor:
         r[0, 0] = 1.0
         lg = torch.exp(-(torch.log(r / _OMEGA0) ** 2) / (2.0 * _SIGMA_F ** 2))
         lg[0, 0] = 0.0
+        # Real and even (lg[-u] == lg[u] exactly: radius of exactly negated
+        # grid values), so the filtered response of a real image is real and
+        # only the rfft2 half-spectrum columns are needed.
+        lg = lg[:, : S // 2 + 1].contiguous()
         _lg_cache[key] = lg
     return lg
 
@@ -127,7 +131,8 @@ def _freq_saliency(resp: torch.Tensor, centre: torch.Tensor,
     return sf * centre * sc
 
 
-def _sdsp_batch(t255: torch.Tensor) -> torch.Tensor:
+def _sdsp_batch(t255: torch.Tensor, f: int = 1) -> torch.Tensor:
+    """SDSP saliency at ``(H, W)``, box-decimated by ``f`` (1: none)."""
     M, _, H, W = t255.shape
     wdt = t255.dtype
     S = _SALIENCY_SIZE
@@ -143,19 +148,50 @@ def _sdsp_batch(t255: torch.Tensor) -> torch.Tensor:
     else:
         lab, sc = _fn._maybe_compile(_lab_and_chroma, "vsi:lab_chroma")(ds)
 
-    spec = torch.fft.fft2(lab.reshape(M * 3, S, S))
-    resp = torch.fft.ifft2(spec * _log_gabor(t255.device, wdt)).real
+    # The log-Gabor bank is real and even, so ``ifft2(fft2(lab) * lg).real``
+    # is exactly the inverse real FFT of the half spectrum: half the
+    # transform work and no complex full-size temporaries.
+    spec = torch.fft.rfft2(lab.reshape(M * 3, S, S))
+    resp = torch.fft.irfft2(spec * _log_gabor(t255.device, wdt), s=(S, S))
     resp = resp.reshape(M, 3, S, S)
     fs = _freq_saliency if grad else _fn._maybe_compile(
         _freq_saliency, "vsi:freq_saliency")
     sal = fs(resp, _centre_bias(t255.device, wdt), sc)
+    return _upsample_normalise(sal, H, W, f, grad)
 
+
+def _upsample_extrema(sal: torch.Tensor, H: int, W: int, f: int):
+    """Full-size bilinear saliency -> ``(box_decimate(vs, f), min, max)``.
+
+    The min/max normalisation is a per-image affine map, so it commutes with
+    the box decimation VSI applies afterwards: only the decimated map and the
+    two full-size extrema are needed. Compiled (inference), the full-size map
+    is never written out.
+    """
     vs = F.interpolate(sal, size=(H, W), mode="bilinear", align_corners=False)
-    eps = torch.finfo(wdt).eps
-    vs = (vs - vs.amin(dim=(1, 2, 3), keepdim=True)) / (
-        (vs.amax(dim=(1, 2, 3), keepdim=True) - vs.amin(dim=(1, 2, 3), keepdim=True)) + eps
-    )
-    return vs.clamp(0.0, 1.0)
+    mn = vs.amin(dim=(1, 2, 3), keepdim=True)
+    mx = vs.amax(dim=(1, 2, 3), keepdim=True)
+    return _box_decimate(vs, f), mn, mx
+
+
+def _upsample_normalise(sal: torch.Tensor, H: int, W: int, f: int,
+                        grad: bool) -> torch.Tensor:
+    """Min/max-normalised saliency at ``(H, W)``, box-decimated by ``f``."""
+    eps = torch.finfo(sal.dtype).eps
+    if f <= 1:
+        vs = F.interpolate(sal, size=(H, W), mode="bilinear", align_corners=False)
+        vs = (vs - vs.amin(dim=(1, 2, 3), keepdim=True)) / (
+            (vs.amax(dim=(1, 2, 3), keepdim=True) - vs.amin(dim=(1, 2, 3), keepdim=True))
+            + eps
+        )
+        return vs.clamp(0.0, 1.0)
+    # Eager under autograd (see the amin/amax note in _sdsp_batch).
+    # Compiled only on CUDA: Inductor's CPU upsample + reductions ran slower
+    # than ATen's (measured +12% on a 1080p VSI call).
+    ext = _upsample_extrema if (grad or not sal.is_cuda) else _fn._maybe_compile(
+        _upsample_extrema, "vsi:upsample_extrema")
+    dec, mn, mx = ext(sal, H, W, f)
+    return ((dec - mn) / ((mx - mn) + eps)).clamp(0.0, 1.0)
 
 
 def sdsp_saliency(
@@ -260,24 +296,30 @@ def vsi(
     scale = 255.0 / L
 
     both = torch.cat([x4.to(wdt) * scale, y4.to(wdt) * scale], dim=0)
-    vs = _sdsp_batch(both)
+    f = max(1, int(round(min(h, w) / 256.0)))
+    vs = _sdsp_batch(both, f)
     vs1, vs2 = vs.split(n)
-    x255, y255 = both.split(n)
 
     # Inference only, as in _sdsp_batch: the chroma term's x**0.02 has an
     # unbounded derivative near 0, so reordered rounding in M/N moves
     # individual input gradients far more than the scores (measured up to
     # 7.7e-2 of the max |grad|; both sides equally far from float64).
-    lmn = (_lmn if (both.requires_grad and torch.is_grad_enabled())
-           else _fn._maybe_compile(_lmn, "vsi:lmn"))
-    L1, M1, N1 = lmn(x255)
-    L2, M2, N2 = lmn(y255)
-
-    f = max(1, int(round(min(h, w) / 256.0)))
-    L1, L2 = _box_decimate(L1, f), _box_decimate(L2, f)
-    M1, M2 = _box_decimate(M1, f), _box_decimate(M2, f)
-    N1, N2 = _box_decimate(N1, f), _box_decimate(N2, f)
-    vs1, vs2 = _box_decimate(vs1, f), _box_decimate(vs2, f)
+    if both.requires_grad and torch.is_grad_enabled():
+        x255, y255 = both.split(n)
+        L1, M1, N1 = _lmn(x255)
+        L2, M2, N2 = _lmn(y255)
+        L1, L2 = _box_decimate(L1, f), _box_decimate(L2, f)
+        M1, M2 = _box_decimate(M1, f), _box_decimate(M2, f)
+        N1, N2 = _box_decimate(N1, f), _box_decimate(N2, f)
+    else:
+        # LMN is linear, so it commutes with the box decimation: decimate
+        # the RGB pair once, then convert only the small planes. (Not under
+        # autograd: the reordered M/N rounding moved input gradients 3x
+        # further from float64, by the mechanism above.)
+        x255, y255 = _box_decimate(both, f).split(n)
+        lmn = _fn._maybe_compile(_lmn, "vsi:lmn")
+        L1, M1, N1 = lmn(x255)
+        L2, M2, N2 = lmn(y255)
 
     g1, g2 = _gradient_pair(L1, L2)
 

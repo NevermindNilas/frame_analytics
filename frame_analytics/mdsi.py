@@ -13,6 +13,7 @@ MDSI is a *distortion*: 0 for identical inputs, larger for worse quality.
 from __future__ import annotations
 
 import math
+import types
 import warnings
 from typing import Optional
 
@@ -242,6 +243,101 @@ def _compute_gcs(x, y, data_range, c1, c2, c3, alpha, gradient, dtype,
     return tail(xl, yl, gs_hat, float(c3), float(alpha)), xl, yl, wdt
 
 
+_host_kernel_cache: dict = {}
+
+
+def _host_kernels(op: str, dtype: torch.dtype):
+    """:func:`_gradient_kernels` values as nested Python floats (the same
+    float32-built taps, widened), built once on the host."""
+    key = (op, dtype)
+    k = _host_kernel_cache.get(key)
+    if k is None:
+        t = _gradient_kernels(op, "cpu", dtype).to(torch.float64)   # (2, 1, 3, 3)
+        k = tuple(tuple(tuple(float(v) for v in row) for row in t[i, 0])
+                  for i in range(t.shape[0]))
+        _host_kernel_cache[key] = k
+    return k
+
+
+def _grad_mag_stencil(lum: torch.Tensor, taps) -> torch.Tensor:
+    """``sqrt(sum_k conv2d(lum, kernels, padding=1)[:, k]^2)`` as zero-padded
+    shifted-slice sums (compiled regions only; zero taps skipped)."""
+    H, W = lum.shape[-2], lum.shape[-1]
+    lp = F.pad(lum, (1, 1, 1, 1))
+    sq = None
+    for plane in taps:
+        acc = None
+        for a in range(3):
+            for b in range(3):
+                w = plane[a][b]
+                if w == 0.0:
+                    continue
+                term = lp[..., a:a + H, b:b + W] * w
+                acc = term if acc is None else acc + term
+        t = acc * acc
+        sq = t if sq is None else sq + t
+    return torch.sqrt(sq)
+
+
+def _sum_core(x4: torch.Tensor, y4: torch.Tensor, scale: float,
+              downsample: bool, taps, c1: float, c2: float, c3: float,
+              alpha: float, q: float, rho: float, o: float) -> torch.Tensor:
+    """Default MDSI (``combination="sum"``) from the cropped ``(N,3,H,W)``
+    work-dtype pair to per-image scores, as one compiled region: box
+    downsample, the LHM projection (pointwise, no 1x1 convolution), the
+    three gradient magnitudes as stencils, the similarity maps, the float64
+    chroma tail and the deviation pooling. Compiled regions only."""
+    if downsample:
+        k = max(1, round(min(x4.shape[-2:]) / 256))
+        if k > 1:
+            pad = [(k - 1) // 2, k // 2, (k - 1) // 2, k // 2]
+            x4 = F.avg_pool2d(F.pad(x4, pad), k)
+            y4 = F.avg_pool2d(F.pad(y4, pad), k)
+
+    def lhm(t):
+        r, g, b = t[:, 0:1], t[:, 1:2], t[:, 2:3]
+        return [(row[0] * scale) * r + (row[1] * scale) * g + (row[2] * scale) * b
+                for row in _LHM_ROWS]
+
+    xl0, xl1, xl2 = lhm(x4)
+    yl0, yl1, yl2 = lhm(y4)
+    xl = torch.cat([xl0, xl1, xl2], dim=1)
+    yl = torch.cat([yl0, yl1, yl2], dim=1)
+    gx = _grad_mag_stencil(xl0, taps)
+    gy = _grad_mag_stencil(yl0, taps)
+    gf = _grad_mag_stencil(0.5 * (xl0 + yl0), taps)
+    # The similarity algebra in float64, cast back (as the chroma tail
+    # does): compiled code contracts it into FMAs, so in float32 S(a, a)
+    # was no longer exactly 1 and mdsi(x, x) no longer exactly 0 (the
+    # q = 1/4 power pooling turns a 1e-8 deviation into ~4e-3).
+    gx64, gy64, gf64 = gx.double(), gy.double(), gf.double()
+    gs_hat = (_similarity(gx64, gy64, c1) + _similarity(gx64, gf64, c2)
+              - _similarity(gy64, gf64, c2)).to(gx.dtype)
+    g = _gcs_tail(xl, yl, gs_hat, c3, alpha)
+    return _pool_sum(g, q, rho, o)
+
+
+_core_variants: dict = {}
+
+
+def _core_variant(grad: bool, dtype: torch.dtype, device_type: str):
+    """A compiled copy of :func:`_sum_core` per (grad mode, dtype, device):
+    Dynamo keys its cache and recompile limit on the code object."""
+    key = (grad, dtype, device_type)
+    c = _core_variants.get(key)
+    if c is None:
+        fn = _sum_core
+        name = f"_sum_core_{'g' if grad else 'i'}_{str(dtype)[6:]}_{device_type}"
+        code = fn.__code__.replace(co_name=name)
+        if hasattr(code, "co_qualname"):
+            code = code.replace(co_qualname=name)
+        clone = types.FunctionType(code, fn.__globals__, name, fn.__defaults__,
+                                   fn.__closure__)
+        c = _fn._maybe_compile(clone, "mdsi:" + name)
+        _core_variants[key] = c
+    return c
+
+
 def gcs_map(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -261,6 +357,43 @@ def gcs_map(
     g, _, _, _ = _compute_gcs(x, y, data_range, c1, c2, c3, alpha, gradient,
                               dtype, luma, crop_border, downsample)
     return g
+
+
+def _fused_sum(x, y, data_range, c1, c2, c3, alpha, rho, q, o, gradient,
+               dtype, luma, crop_border, downsample):
+    """Per-image MDSI through the single compiled :func:`_sum_core`, or None
+    when compilation is off (the caller then runs the original pieces)."""
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"alpha must be in [0, 1], got {alpha!r}")
+    for name, c in (("c1", c1), ("c2", c2), ("c3", c3)):
+        if not c > 0:
+            raise ValueError(f"{name} must be > 0, got {c!r}")
+    taps = _host_kernels(gradient, torch.float32)  # validates ``gradient``
+    x4, y4, L, _ = _fn._prep(x, y, None, crop_border, data_range)
+    if not L > 0:
+        raise ValueError(f"data_range must be > 0, got {data_range!r}")
+    if x4.shape[1] not in (1, 3):
+        raise ValueError(
+            f"MDSI needs 1- or 3-channel input, got {x4.shape[1]} channels")
+    wdt = _fn._work_dtype(x4, dtype)
+    grad = torch.is_grad_enabled() and (x4.requires_grad or y4.requires_grad)
+    core = _core_variant(grad, wdt, x4.device.type)
+    if not core.active:
+        return None
+    if x4.shape[1] == 1 or luma not in (None, False):
+        return None  # rare paths: keep the original front end and warnings
+    if not x4.is_cuda:
+        # CPU: fused only for small, non-downsampled inputs (256 px: 0.46x
+        # fwd, 0.38x bwd). With the box downsample or larger maps, Inductor's
+        # CPU code measured 1.3-7x slower than the original pieces.
+        h, w = x4.shape[-2], x4.shape[-1]
+        k = max(1, round(min(h, w) / 256)) if downsample else 1
+        if k > 1 or h * w > (1 << 18):
+            return None
+    taps = _host_kernels(gradient, wdt)
+    return core(x4.to(wdt), y4.to(wdt), 255.0 / L, bool(downsample), taps,
+                float(c1), float(c2), float(c3), float(alpha), float(q),
+                float(rho), float(o)).to(torch.float64)
 
 
 def mdsi(
@@ -300,14 +433,22 @@ def mdsi(
     if rho <= 0:
         raise ValueError(f"rho must be > 0, got {rho!r}")
 
-    if combination == "sum":
+    if combination == "sum" and not return_map:
+        core = _fused_sum(x, y, data_range, c1, c2, c3, alpha, rho, q, o,
+                          gradient, dtype, luma, crop_border, downsample)
+        if core is not None:
+            per_image = core
+        else:
+            g, _, _, _ = _compute_gcs(x, y, data_range, c1, c2, c3, alpha,
+                                      gradient, dtype, luma, crop_border,
+                                      downsample)
+            pool = _fn._maybe_compile(_pool_sum, "mdsi:pool")
+            per_image = pool(g, float(q), float(rho), float(o)).to(torch.float64)
+    elif combination == "sum":
         g, _, _, _ = _compute_gcs(x, y, data_range, c1, c2, c3, alpha,
                                   gradient, dtype, luma, crop_border,
                                   downsample)
-        if return_map:
-            return g
-        pool = _fn._maybe_compile(_pool_sum, "mdsi:pool")
-        per_image = pool(g, float(q), float(rho), float(o)).to(torch.float64)
+        return g
     else:
         if return_map:
             raise ValueError("return_map is only defined for combination='sum'")

@@ -83,6 +83,50 @@ def _block_dct_subbands(x: torch.Tensor, y: torch.Tensor, n: int = 8
     return blk[: x.shape[0]], blk[x.shape[0]:]
 
 
+_KRON_CACHE: dict = {}
+
+
+@torch.inference_mode(False)
+def _dct_kron_kept(n: int, kept, device, dtype: torch.dtype) -> torch.Tensor:
+    """``(n*n, len(kept))``: column ``k`` maps a row-major flattened ``n x n``
+    block to its DCT-II coefficient ``kept[k] = (u, v)``, i.e.
+    ``(C X C^T)[u, v] = sum_ij C[u,i] C[v,j] X[i,j]``. Built in float64."""
+    key = (n, tuple(kept), str(device), dtype)
+    k = _KRON_CACHE.get(key)
+    if k is None:
+        c = _dct_matrix(n, "cpu", torch.float64)
+        full = (c[:, None, :, None] * c[None, :, None, :]).reshape(n * n, n * n)
+        rows = [u * n + v for u, v in kept]
+        k = full[rows].t().contiguous().to(device=device, dtype=dtype)
+        if len(_KRON_CACHE) < 64:
+            _KRON_CACHE[key] = k
+    return k
+
+
+def _block_dct_kept(x: torch.Tensor, y: torch.Tensor, n: int, kept):
+    """The kept DCT subbands of both images, ``(N*len(kept), 1, Hb, Wb)`` each.
+
+    One GEMM per call, ``(blocks, n*n) @ (n*n, kept)``, in place of two
+    batched ``8 x 8`` products per block followed by a full-subband gather:
+    cuBLAS ran the ``C @ X`` products (and their backward) as an
+    ``M = 8 * blocks, N = K = 8`` GEMM with mostly idle 128x128 tiles, and
+    only the kept subbands are ever used.
+    """
+    both = torch.cat([x, y], dim=0)
+    nb = both.shape[0]
+    h, w = both.shape[-2], both.shape[-1]
+    hb, wb = h // n, w // n
+    kk = _dct_kron_kept(n, kept, both.device, both.dtype)
+    na = kk.shape[1]
+    blk = both.reshape(nb, hb, n, wb, n).permute(0, 1, 3, 2, 4).reshape(nb * hb * wb, n * n)
+    with _no_autocast(blk):
+        sub = blk @ kk                                     # (blocks, na)
+    sub = sub.view(nb, hb, wb, na).permute(0, 3, 1, 2).contiguous()
+    sub = sub.view(nb * na, 1, hb, wb)
+    m = x.shape[0] * na
+    return sub[:m], sub[m:]
+
+
 @torch.inference_mode(False)
 def _gaussian_kernel(k: int, sigma: float, device, dtype) -> torch.Tensor:
     key = (k, sigma, str(device), dtype)
@@ -241,18 +285,16 @@ def dss(
         yl = yl.contiguous()
 
     d = dct_size
-    dx_all, dy_all = _block_dct_subbands(xl, yl, d)
-    np_ = dx_all.shape[0]
-    hs, ws = dx_all.shape[-2], dx_all.shape[-1]
+    np_ = xl.shape[0]
+    hs, ws = xl.shape[-2] // d, xl.shape[-1] // d
 
     kept, flat_idx, cvec, w64, dc_idx, c_dc = _subband_plan(
-        d, sigma_weight, dx_all.device, dx_all.dtype)
+        d, sigma_weight, xl.device, xl.dtype)
     na = len(kept)
-    xf = dx_all.reshape(np_, d * d, hs, ws)[:, flat_idx].reshape(np_ * na, 1, hs, ws)
-    yf = dy_all.reshape(np_, d * d, hs, ws)[:, flat_idx].reshape(np_ * na, 1, hs, ws)
+    xf, yf = _block_dct_kept(xl, yl, d, kept)
 
     k = _gaussian_kernel(kernel_size, sigma_similarity,
-                         dx_all.device, dx_all.dtype).view(1, 1, kernel_size, kernel_size)
+                         xl.device, xl.dtype).view(1, 1, kernel_size, kernel_size)
     pad = kernel_size // 2
     # plane_conv: single-plane batches; with autograd it avoids cuDNN's
     # heuristic TF32/slow dgrad kernels on CUDA and oneDNN's slow backward on

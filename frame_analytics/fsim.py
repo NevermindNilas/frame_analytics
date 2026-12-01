@@ -21,7 +21,9 @@ Higher is better, 1.0 is identical (non-flat).
 
 from __future__ import annotations
 
+import functools
 import math
+import types
 from typing import Optional
 
 import torch
@@ -125,6 +127,23 @@ def _planes(h: int, w: int, device, dtype):
     return p
 
 
+_bank_cache: dict = {}
+
+
+@torch.inference_mode(False)
+def _banks(h: int, w: int, device, dtype):
+    """Per-orientation filter banks ``radial * spreads[o]``, ``(NORIENT,
+    NSCALE, h, w)``: the same products the per-call code formed, built once
+    per size / device / dtype."""
+    key = (h, w, str(device), dtype)
+    b = _bank_cache.get(key)
+    if b is None:
+        radial, spreads = _planes(h, w, device, dtype)
+        b = torch.stack([radial * spreads[o] for o in range(_NORIENT)])
+        _bank_cache[key] = b
+    return b
+
+
 @torch.inference_mode(False)
 def _noise_scalars(h: int, w: int, device, dtype):
     key = (h, w, str(device), dtype)
@@ -146,12 +165,32 @@ def _noise_scalars(h: int, w: int, device, dtype):
     return n
 
 
+def _median_rows(samples: torch.Tensor) -> torch.Tensor:
+    """``samples.quantile(0.5, dim=1)`` (MATLAB's median: the mean of the
+    two middle values for an even count).
+
+    CUDA: quantile is a full sort plus a per-row NaN scan; the same sort and
+    ``lerp`` of the two middle order statistics without the scan measured
+    2.2x faster, with identical values and gradients (ties included). A NaN
+    anywhere in the map makes every FFT response NaN anyway. CPU keeps
+    quantile, whose selection kernel was 4.6x faster than a sort there.
+    """
+    if not samples.is_cuda:
+        return samples.quantile(0.5, dim=1)
+    n = samples.shape[1]
+    srt = samples.sort(dim=1).values
+    lo = srt[:, (n - 1) // 2]
+    if n % 2:
+        return lo
+    return torch.lerp(lo, srt[:, n // 2], 0.5)
+
+
 def _noise_threshold(a0: torch.Tensor, em: torch.Tensor, s2: torch.Tensor,
                      cc: torch.Tensor, orient: int) -> torch.Tensor:
     m = a0.shape[0]
     samples = (a0 * a0).reshape(m, -1)
     # MATLAB's median averages the middle two values for an even-sized map.
-    median_e2 = samples.quantile(0.5, dim=1)
+    median_e2 = _median_rows(samples)
     npow = (median_e2 / math.log(2.0)) / em[orient]
     e2 = npow * (2.0 * s2[orient] + 4.0 * cc[orient])
     tau = torch.sqrt(e2 / 2.0)
@@ -203,6 +242,60 @@ def _pc_orient_block(vr: torch.Tensor):
     return energy_o, sum_an, a0
 
 
+def _pc_orient_step(vr: torch.Tensor, em: torch.Tensor, s2: torch.Tensor,
+                    cc: torch.Tensor, e_acc, a_acc, block=_pc_orient_block):
+    """One orientation: responses -> noise-thresholded energy and amplitude
+    sums added onto the accumulators (``None`` for the first orientation;
+    accumulating from the first term equals accumulating onto zeros, as
+    ``0 + t`` is exact). Compiled as one region: the block, the threshold's
+    scalar chain and the accumulation were ~25 separate kernels."""
+    energy_o, sum_an, a0 = block(vr)
+    # em / s2 / cc: this orientation's 0-d noise scalars (tensors, so the
+    # four orientations share one compiled graph).
+    thresh = _noise_threshold(a0, em.view(1), s2.view(1), cc.view(1), 0)
+    term = (energy_o - thresh).clamp_min(0.0)
+    if e_acc is None:
+        return term, sum_an
+    return e_acc + term, a_acc + sum_an
+
+
+_noise_split_cache: dict = {}
+
+
+@torch.inference_mode(False)
+def _noise_scalars_split(h: int, w: int, device, dtype):
+    """:func:`_noise_scalars` as per-orientation, non-view 0-d tensors."""
+    key = (h, w, str(device), dtype)
+    hit = _noise_split_cache.get(key)
+    if hit is None:
+        em, s2, cc = _noise_scalars(h, w, device, dtype)
+        hit = tuple([t[o].clone() for o in range(_NORIENT)] for t in (em, s2, cc))
+        _noise_split_cache[key] = hit
+    return hit
+
+
+_step_variants: dict = {}
+
+
+def _step_variant(gray: torch.Tensor):
+    """A compiled copy of :func:`_pc_orient_step` per (grad mode, dtype,
+    device): Dynamo keys its cache and recompile limit on the code object."""
+    grad = torch.is_grad_enabled() and gray.requires_grad
+    key = (grad, gray.dtype, gray.device.type)
+    c = _step_variants.get(key)
+    if c is None:
+        fn = _pc_orient_step
+        name = f"_pc_orient_step_{'g' if grad else 'i'}_{str(gray.dtype)[6:]}_{gray.device.type}"
+        code = fn.__code__.replace(co_name=name)
+        if hasattr(code, "co_qualname"):
+            code = code.replace(co_qualname=name)
+        clone = types.FunctionType(code, fn.__globals__, name, fn.__defaults__,
+                                   fn.__closure__)
+        c = _fn._maybe_compile(clone, "fsim:" + name)
+        _step_variants[key] = c
+    return c
+
+
 def _phase_congruency_stacked(gray: torch.Tensor,
                               pc_mode: str = "auto",
                               compile_grad: bool = True) -> torch.Tensor:
@@ -210,37 +303,50 @@ def _phase_congruency_stacked(gray: torch.Tensor,
         raise ValueError(f"pc_mode must be 'auto', 'batched' or 'chunked', "
                          f"got {pc_mode!r}")
     m, _, h, w = gray.shape
-    batched = (pc_mode == "batched"
-               or (pc_mode == "auto" and m * h * w <= _PC_BATCHED_MAX_STACKED))
-    radial, spreads = _planes(h, w, gray.device, gray.dtype)
-    em, s2, cc = _noise_scalars(h, w, gray.device, gray.dtype)
+    # Batch as many images per pass as the memory budget allows (it was
+    # all-or-one-at-a-time: 8 one-image passes at 4x1080p, CPU-bound on
+    # launches). The per-image work is independent; peak memory stays at
+    # the budget that "auto" already allowed for one batched pass.
+    per_pass = max(1, _PC_BATCHED_MAX_STACKED // (h * w))
+    if pc_mode == "batched":
+        per_pass = m
+    elif pc_mode == "chunked":
+        per_pass = _PC_CHUNK
+    banks = _banks(h, w, gray.device, gray.dtype)
+    em_o, s2_o, cc_o = _noise_scalars_split(h, w, gray.device, gray.dtype)
     spec = torch.fft.fft2(gray.squeeze(1))
 
-    energy_all = torch.zeros((m, h, w), device=gray.device, dtype=gray.dtype)
-    an_all = torch.zeros((m, h, w), device=gray.device, dtype=gray.dtype)
-    if batched:
-        chunks = [(0, m)]
-    else:
-        chunks = [(i, min(i + _PC_CHUNK, m)) for i in range(0, m, _PC_CHUNK)]
+    chunks = [(i, min(i + per_pass, m)) for i in range(0, m, per_pass)]
     # AOT autograd has no double backward. The map path (return_map=True) has
     # always been eager end to end, so gradient penalties through it work;
-    # with autograd recording it keeps the eager block (compile_grad=False).
+    # with autograd recording it keeps the eager step (compile_grad=False).
     if (not compile_grad and torch.is_grad_enabled() and gray.requires_grad):
-        block = _pc_orient_block
+        step = _pc_orient_step
+    elif gray.is_cuda:
+        step = _step_variant(gray)
     else:
-        block = _fn._maybe_compile(_pc_orient_block, "fsim:pc_orient")
+        # CPU: only the pointwise block compiled, as before (quantile has no
+        # Inductor lowering; inside a compiled graph it falls back anyway).
+        step = functools.partial(
+            _pc_orient_step,
+            block=_fn._maybe_compile(_pc_orient_block, "fsim:pc_orient"))
+    e_parts, a_parts = [], []
     for (lo, hi) in chunks:
         sp = spec[lo:hi].unsqueeze(1)
+        e_acc = a_acc = None
         for o in range(_NORIENT):
             # complex * real bank: the same values as multiplying by the bank
             # cast to complex (b*0 terms are exact zeros), minus a cast kernel
             # and a complex temporary per orientation.
-            r = torch.fft.ifft2(sp * (radial * spreads[o]).unsqueeze(0))
-            energy_o, sum_an, a0 = block(torch.view_as_real(r))
-            thresh = _noise_threshold(a0, em, s2, cc, o)
-            energy_all[lo:hi] = (energy_all[lo:hi]
-                                 + (energy_o - thresh).clamp_min(0.0))
-            an_all[lo:hi] = an_all[lo:hi] + sum_an
+            r = torch.fft.ifft2(sp * banks[o].unsqueeze(0))
+            e_acc, a_acc = step(torch.view_as_real(r), em_o[o], s2_o[o], cc_o[o],
+                                e_acc, a_acc)
+        e_parts.append(e_acc)
+        a_parts.append(a_acc)
+    if len(chunks) == 1:
+        energy_all, an_all = e_parts[0], a_parts[0]
+    else:
+        energy_all, an_all = torch.cat(e_parts), torch.cat(a_parts)
     return (torch.where(an_all > 0, energy_all / an_all,
                         torch.zeros((), device=gray.device,
                                     dtype=gray.dtype)).unsqueeze(1))

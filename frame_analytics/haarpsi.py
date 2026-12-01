@@ -10,6 +10,7 @@ and float64 accumulation.
 
 from __future__ import annotations
 
+import types
 from typing import Optional
 
 import torch
@@ -86,6 +87,106 @@ def _haar_col_bank(scale: int, device, dtype) -> torch.Tensor:
         k = torch.stack([diff, ones]).view(2, 1, s, 1).to(device=device, dtype=dtype)
         _bank_cache[key] = k
     return k
+
+
+def _haar_stencil(y: torch.Tensor, scale: int):
+    """:func:`_conv_haar_scale` as shifted-slice sums (compiled regions only).
+
+    Same zero padding and crop: ``out[j] = sum_t k[t] * y[j + 1 + t - s/2]``
+    along each axis; the taps are 1 and +-2^-scale (exact products)."""
+    s = 1 << scale
+    half = s // 2
+    wgt = 2.0 ** (-scale)
+    H, W = y.shape[-2], y.shape[-1]
+    yp = F.pad(y, (half, half, 0, 0))
+    ro = rd = None
+    for t in range(s):
+        sl = yp[..., 1 + t:1 + t + W]
+        d = sl * (-wgt if t < half else wgt)
+        ro = sl if ro is None else ro + sl
+        rd = d if rd is None else rd + d
+    rop = F.pad(ro, (0, 0, half, half))
+    rdp = F.pad(rd, (0, 0, half, half))
+    h = v = None
+    for t in range(s):
+        hd = rop[..., 1 + t:1 + t + H, :] * (-wgt if t < half else wgt)
+        vs = rdp[..., 1 + t:1 + t + H, :]
+        h = hd if h is None else h + hd
+        v = vs if v is None else v + vs
+    return h, v
+
+
+def _box_same_stencil(t: torch.Tensor) -> torch.Tensor:
+    """:func:`_conv_box_same` as shifted-slice sums (compiled regions only)."""
+    H, W = t.shape[-2], t.shape[-1]
+    tp = F.pad(t, (0, 1, 0, 1))
+    acc = None
+    for a in range(2):
+        for b in range(2):
+            term = tp[..., a:a + H, b:b + W] * 0.25
+            acc = term if acc is None else acc + term
+    return acc
+
+
+def _haar_core(house: torch.Tensor, n: int, rgb: bool, C: float,
+               alpha: float, eager_epi: bool):
+    """Everything after the input front end: YIQ, the three Haar scales, the
+    chroma box filter and the pooled epilogue -> per-image scores.
+
+    Run as one compiled region (shifted-slice stencils for the filters,
+    fused with the epilogue and, in training, one generated backward instead
+    of ~150 slice / zero-fill / accumulate kernels). Eager (compile off or
+    failed): the original convolutions and the separately compiled epilogue.
+    """
+    compiling = torch.compiler.is_compiling()
+    if rgb:
+        Y, I, Q = _to_yiq(house)
+    else:
+        Y, I, Q = house, None, None
+    if compiling:
+        (h1, v1), (h2, v2), (h3, v3) = (_haar_stencil(Y, 1), _haar_stencil(Y, 2),
+                                        _haar_stencil(Y, 3))
+    else:
+        (h1, v1), (h2, v2), (h3, v3) = (_conv_haar_scale(Y, 1), _conv_haar_scale(Y, 2),
+                                        _conv_haar_scale(Y, 3))
+    h1x, v1x, h2x, v2x, h3x, v3x = h1[:n], v1[:n], h2[:n], v2[:n], h3[:n], v3[:n]
+    h1y, v1y, h2y, v2y, h3y, v3y = h1[n:], v1[n:], h2[n:], v2[n:], h3[n:], v3[n:]
+    if rgb:
+        iq = torch.cat([I, Q], dim=0)
+        chroma = _box_same_stencil(iq) if compiling else _conv_box_same(iq)
+        ix, iy, qx, qy = (chroma[0:n], chroma[n:2 * n],
+                          chroma[2 * n:3 * n], chroma[3 * n:4 * n])
+        epi = (_epilogue_rgb if compiling or not eager_epi
+               else _fn._maybe_compile(_epilogue_rgb, "haarpsi:epi:rgb"))
+        return epi(h1x, h1y, h2x, h2y, h3x, h3y, v1x, v1y, v2x, v2y, v3x, v3y,
+                   ix, iy, qx, qy, C, alpha)
+    epi = (_epilogue_gray if compiling or not eager_epi
+           else _fn._maybe_compile(_epilogue_gray, "haarpsi:epi:gray"))
+    return epi(h1x, h1y, h2x, h2y, h3x, h3y, v1x, v1y, v2x, v2y, v3x, v3y,
+               C, alpha)
+
+
+_core_variants: dict = {}
+
+
+def _core_variant(t: torch.Tensor, rgb: bool):
+    """A compiled copy of :func:`_haar_core` per (grad mode, colour, dtype,
+    device): Dynamo keys its cache and recompile limit on the code object."""
+    grad = torch.is_grad_enabled() and t.requires_grad
+    key = (grad, rgb, t.dtype, t.device.type)
+    c = _core_variants.get(key)
+    if c is None:
+        fn = _haar_core
+        name = (f"_haar_core_{'g' if grad else 'i'}_{'rgb' if rgb else 'y'}_"
+                f"{str(t.dtype)[6:]}_{t.device.type}")
+        code = fn.__code__.replace(co_name=name)
+        if hasattr(code, "co_qualname"):
+            code = code.replace(co_qualname=name)
+        clone = types.FunctionType(code, fn.__globals__, name, fn.__defaults__,
+                                   fn.__closure__)
+        c = _fn._maybe_compile(clone, "haarpsi:" + name)
+        _core_variants[key] = c
+    return c
 
 
 def _conv_haar_scale(y: torch.Tensor, scale: int):
@@ -207,31 +308,8 @@ def haarpsi(
         house = torch.cat([x4, y4], dim=0).to(wdt) * (255.0 / L)
         if subsample:
             house = _subsample(house)
-        n2 = house.shape[0]
-        n = n2 // 2
-        if rgb:
-            Y, I, Q = _to_yiq(house)
-        else:
-            Y, I, Q = house, None, None
-
-        (h1, v1) = _conv_haar_scale(Y, 1)
-        (h2, v2) = _conv_haar_scale(Y, 2)
-        (h3, v3) = _conv_haar_scale(Y, 3)
-        h1x, v1x, h2x, v2x, h3x, v3x = h1[:n], v1[:n], h2[:n], v2[:n], h3[:n], v3[:n]
-        h1y, v1y, h2y, v2y, h3y, v3y = h1[n:], v1[n:], h2[n:], v2[n:], h3[n:], v3[n:]
-
-        if rgb:
-            chroma = _conv_box_same(torch.cat([I, Q], dim=0))
-            ix, iy, qx, qy = (chroma[0:n], chroma[n:2 * n],
-                              chroma[2 * n:3 * n], chroma[3 * n:4 * n])
-            epi = _fn._maybe_compile(_epilogue_rgb, "haarpsi:epi:rgb")
-            per_image = epi(h1x, h1y, h2x, h2y, h3x, h3y,
-                            v1x, v1y, v2x, v2y, v3x, v3y,
-                            ix, iy, qx, qy, float(C), float(alpha))
-        else:
-            epi = _fn._maybe_compile(_epilogue_gray, "haarpsi:epi:gray")
-            per_image = epi(h1x, h1y, h2x, h2y, h3x, h3y,
-                            v1x, v1y, v2x, v2y, v3x, v3y,
-                            float(C), float(alpha))
+        n = house.shape[0] // 2
+        core = _core_variant(house, rgb)
+        per_image = core(house, n, rgb, float(C), float(alpha), True)
 
     return per_image if reduction == "none" else per_image.mean()
