@@ -473,6 +473,8 @@ def _bind_cpu(lib: ctypes.CDLL) -> ctypes.CDLL:
         "fa_cpu_ssim": ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _P, _P], _I),
         "fa_cpu_ssim_cs": ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _P, _P], _I),
         "fa_cpu_gmsd": ([_P, _P, _I, _I, _I, _I, _I, _D, _D, _I, _P, _P], _I),
+        "fa_cpu_luma_pair":
+            ([_P, _P, _I, _I, _I, _I, _L, _L, _L, _D, _D, _D, _D, _I, _P, _P], _I),
         "fa_cpu_ms_ssim":
             ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _I, _P, _P, _P], _I),
     }
@@ -513,6 +515,9 @@ def _bind_cuda(lib: ctypes.CDLL) -> ctypes.CDLL:
         "fa_cuda_gmsd_workspace": ([_I, _I, _I, _P], _I),
         "fa_cuda_gms_backward":
             ([_P, _P, _I, _P, _I, _I, _I, _I, _D, _D, _I, _P, _P, _I, _P], _I),
+        "fa_cuda_luma_pair":
+            ([_P, _P, _I, _I, _I, _I, _L, _L, _L, _D, _D, _D, _D, _I, _P, _P,
+              _I, _P], _I),
         "fa_cuda_gmsd":
             ([_P, _P, _I, _I, _I, _I, _I, _D, _D, _I, _P, _P, _I, _P, _P, _I,
               _P], _I),

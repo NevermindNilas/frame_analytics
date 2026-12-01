@@ -960,6 +960,71 @@ static void gmsd_tile(const T* xp, const T* yp, int H, int W, int Hout,
   (void)Wout;
 }
 
+// -------------------------------------------------------------------------
+// RGB -> luma with the border crop folded in (see fa_cuda.cu's
+// luma_pair_kernel): one pass over the strided, cropped RGB view of each
+// frame, writing the contiguous luma plane in the working dtype. Same
+// ((cr*r + cg*g) + cb*b) + off chain as functional.rgb_to_luma.
+// -------------------------------------------------------------------------
+
+template <typename T, typename O>
+static void luma_rows(const T* FA_RESTRICT src, O* FA_RESTRICT dst, int64_t sC,
+                      int Wc, O cr, O cg, O cb, O off, bool has_off) {
+  const T* FA_RESTRICT r = src;
+  const T* FA_RESTRICT g = src + sC;
+  const T* FA_RESTRICT b = src + 2 * sC;
+  if (has_off) {
+    for (int c = 0; c < Wc; ++c)
+      dst[c] = ((cr * static_cast<O>(static_cast<float>(r[c])) +
+                 cg * static_cast<O>(static_cast<float>(g[c]))) +
+                cb * static_cast<O>(static_cast<float>(b[c]))) + off;
+  } else {
+    for (int c = 0; c < Wc; ++c)
+      dst[c] = (cr * static_cast<O>(static_cast<float>(r[c])) +
+                cg * static_cast<O>(static_cast<float>(g[c]))) +
+               cb * static_cast<O>(static_cast<float>(b[c]));
+  }
+}
+
+// float64 input widens exactly rather than through float
+template <>
+inline void luma_rows<double, double>(const double* FA_RESTRICT src,
+                                      double* FA_RESTRICT dst, int64_t sC,
+                                      int Wc, double cr, double cg, double cb,
+                                      double off, bool has_off) {
+  const double* FA_RESTRICT r = src;
+  const double* FA_RESTRICT g = src + sC;
+  const double* FA_RESTRICT b = src + 2 * sC;
+  for (int c = 0; c < Wc; ++c) {
+    const double v = (cr * r[c] + cg * g[c]) + cb * b[c];
+    dst[c] = has_off ? v + off : v;
+  }
+}
+
+template <typename T, typename O>
+static void luma_pair(const T* x, const T* y, O* ox, O* oy, int N, int Hc,
+                      int Wc, int64_t sN, int64_t sC, int64_t sH, double cr,
+                      double cg, double cb, double off) {
+  const int64_t rows = static_cast<int64_t>(N) * Hc;
+  // ~64k pixels per task: enough to amortise the hand-off, small enough to
+  // spread a single 1080p frame over every core
+  const int64_t per = std::max<int64_t>(1, 65536 / std::max(Wc, 1));
+  const int64_t ntasks = (rows + per - 1) / per;
+  const O fr = static_cast<O>(cr), fg = static_cast<O>(cg),
+          fb = static_cast<O>(cb), fo = static_cast<O>(off);
+  const bool has_off = off != 0.0;
+  pool().run(ntasks, [&](int64_t t) {
+    const int64_t r0 = t * per, r1 = std::min(rows, r0 + per);
+    for (int64_t rr = r0; rr < r1; ++rr) {
+      const int64_t n = rr / Hc, row = rr - n * Hc;
+      const int64_t si = n * sN + row * sH;
+      const int64_t di = rr * Wc;
+      luma_rows<T, O>(x + si, ox + di, sC, Wc, fr, fg, fb, fo, has_off);
+      luma_rows<T, O>(y + si, oy + di, sC, Wc, fr, fg, fb, fo, has_off);
+    }
+  });
+}
+
 }  // namespace cpu
 }  // namespace fa
 
@@ -1004,6 +1069,33 @@ FA_API int fa_cpu_set_num_threads(int n) {
 }
 
 FA_API int fa_cpu_num_threads(void) { return pool().size(); }
+
+FA_API int fa_cpu_luma_pair(const void* x, const void* y, int dtype,
+                            int N, int Hc, int Wc,
+                            int64_t sN, int64_t sC, int64_t sH,
+                            double cr, double cg, double cb, double off,
+                            int out_dtype, void* out_x, void* out_y) {
+  if (!x || !y || !out_x || !out_y) return FA_E_ARG;
+  if (N <= 0 || Hc <= 0 || Wc <= 0) return FA_E_SHAPE;
+  if (out_dtype == FA_F32) {
+    FA_DISPATCH(dtype, {
+      luma_pair<scalar_t, float>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          static_cast<float*>(out_x), static_cast<float*>(out_y), N, Hc, Wc,
+          sN, sC, sH, cr, cg, cb, off);
+    })
+  } else if (out_dtype == FA_F64) {
+    FA_DISPATCH(dtype, {
+      luma_pair<scalar_t, double>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          static_cast<double*>(out_x), static_cast<double*>(out_y), N, Hc, Wc,
+          sN, sC, sH, cr, cg, cb, off);
+    })
+  } else {
+    return FA_E_DTYPE;
+  }
+  return FA_OK;
+}
 
 // psnr_bias == FA_PSNR_NONE means "skip the dB conversion", matching the CUDA
 // side's sentinel.

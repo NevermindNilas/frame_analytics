@@ -1447,6 +1447,59 @@ static int ms_levels(int H, int W, int K, int M, int planes, MsLevel* lv,
 
 constexpr int MS_MAX_SCALES = 16;
 
+// --------------------------------------------------------------------------
+// RGB -> luma, with the border crop folded in
+//
+// The super-resolution reporting convention (Y-PSNR / Y-SSIM on a cropped
+// frame) used to cost five full-frame torch kernels per input -- a widening
+// cast, three scaled channel slices summed pairwise, the offset -- plus a
+// contiguous copy of the cropped view, all before the metric itself ran. At
+// 4K x8 that was 25x the cost of the PSNR it fed. Here both frames go through
+// one launch that reads each RGB pixel once, straight out of the (strided,
+// cropped) view, and writes the contiguous luma plane the metric kernels take.
+//
+// The arithmetic is torch's, operation for operation and rounding for
+// rounding -- ((cr*r + cg*g) + cb*b) + off, each step rounded in the working
+// dtype, no FMA contraction -- so the plane is bit-identical to what
+// functional.rgb_to_luma produces.
+// --------------------------------------------------------------------------
+
+template <typename O> struct LumaOp;
+template <> struct LumaOp<float> {
+  template <typename T>
+  __device__ static inline float ld(const T* p, long i) { return Ld<T>::get(p, i); }
+  __device__ static inline float mul(float a, float b) { return __fmul_rn(a, b); }
+  __device__ static inline float add(float a, float b) { return __fadd_rn(a, b); }
+};
+template <> struct LumaOp<double> {
+  template <typename T>
+  __device__ static inline double ld(const T* p, long i) { return Ld<T>::getd(p, i); }
+  __device__ static inline double mul(double a, double b) { return __dmul_rn(a, b); }
+  __device__ static inline double add(double a, double b) { return __dadd_rn(a, b); }
+};
+
+template <typename T, typename O>
+__global__ void luma_pair_kernel(const T* __restrict__ xs, const T* __restrict__ ys,
+                                 O* __restrict__ xd, O* __restrict__ yd,
+                                 int Hc, int Wc, long sN, long sC, long sH,
+                                 O cr, O cg, O cb, O off, int has_off) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= Wc) return;
+  const int row = blockIdx.y;
+  const int n = blockIdx.z;
+  const long i = static_cast<long>(n) * sN + static_cast<long>(row) * sH + col;
+  const long o = (static_cast<long>(n) * Hc + row) * Wc + col;
+  using Op = LumaOp<O>;
+  #pragma unroll
+  for (int which = 0; which < 2; ++which) {
+    const T* s = which ? ys : xs;
+    O v = Op::add(Op::add(Op::mul(cr, Op::ld(s, i)), Op::mul(cg, Op::ld(s, i + sC))),
+                  Op::mul(cb, Op::ld(s, i + 2 * sC)));
+    if (has_off) v = Op::add(v, off);
+    (which ? yd : xd)[o] = v;
+  }
+}
+
 }  // namespace fa
 
 // --------------------------------------------------------------------------
@@ -2046,6 +2099,43 @@ FA_API int fa_cuda_gms_backward(const void* x, const void* y, int dtype,
     }
   })
 #undef FA_GMSB
+  FA_LAUNCH_CHECK();
+  return FA_OK;
+}
+
+FA_API int fa_cuda_luma_pair(const void* x, const void* y, int dtype,
+                             int N, int Hc, int Wc,
+                             int64_t sN, int64_t sC, int64_t sH,
+                             double cr, double cg, double cb, double off,
+                             int out_dtype, void* out_x, void* out_y,
+                             int device, void* stream) {
+  if (!x || !y || !out_x || !out_y) return FA_E_ARG;
+  if (N <= 0 || Hc <= 0 || Wc <= 0) return FA_E_SHAPE;
+  if (N > 65535 || Hc > 65535) return FA_E_SHAPE;   // gridDim.y / .z
+  FA_DEVICE_SCOPE(device);
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  constexpr int TB = 256;
+  dim3 grid((Wc + TB - 1) / TB, Hc, N);
+  const int has_off = off != 0.0;
+  if (out_dtype == FA_F32) {
+    FA_DISPATCH(dtype, {
+      luma_pair_kernel<scalar_t, float><<<grid, TB, 0, st>>>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          static_cast<float*>(out_x), static_cast<float*>(out_y), Hc, Wc,
+          static_cast<long>(sN), static_cast<long>(sC), static_cast<long>(sH),
+          (float)cr, (float)cg, (float)cb, (float)off, has_off);
+    })
+  } else if (out_dtype == FA_F64) {
+    FA_DISPATCH(dtype, {
+      luma_pair_kernel<scalar_t, double><<<grid, TB, 0, st>>>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
+          static_cast<double*>(out_x), static_cast<double*>(out_y), Hc, Wc,
+          static_cast<long>(sN), static_cast<long>(sC), static_cast<long>(sH),
+          cr, cg, cb, off, has_off);
+    })
+  } else {
+    return FA_E_DTYPE;
+  }
   FA_LAUNCH_CHECK();
   return FA_OK;
 }

@@ -124,6 +124,13 @@ FA_API int fa_cpu_gmsd(const void* x, const void* y, int dtype,
                        double Tc, double eps, int downsample,
                        double* out_mean, double* out_std);
 
+// As fa_cuda_luma_pair, on the host (ABI 3).
+FA_API int fa_cpu_luma_pair(const void* x, const void* y, int dtype,
+                            int N, int Hc, int Wc,
+                            int64_t sN, int64_t sC, int64_t sH,
+                            double cr, double cg, double cb, double off,
+                            int out_dtype, void* out_x, void* out_y);
+
 // ------------------------------------------------------------------------- //
 // CUDA
 //
@@ -237,6 +244,18 @@ FA_API int fa_cuda_gms_backward(const void* x, const void* y, int dtype,
                                 const double* g, int N, int C, int H, int W,
                                 double Tc, double eps, int downsample,
                                 void* dx, void* dy, int device, void* stream);
+
+// RGB -> luma of both frames in one pass (ABI 3). x / y point at channel 0 of
+// an [N, 3, Hc, Wc] view with element strides (sN, sC, sH, 1) -- typically a
+// border crop of a larger frame, so not contiguous. Writes contiguous
+// [N, Hc, Wc] planes of out_dtype (FA_F32 or FA_F64):
+// ((cr*R + cg*G) + cb*B) + off, every step rounded in out_dtype.
+FA_API int fa_cuda_luma_pair(const void* x, const void* y, int dtype,
+                             int N, int Hc, int Wc,
+                             int64_t sN, int64_t sC, int64_t sH,
+                             double cr, double cg, double cb, double off,
+                             int out_dtype, void* out_x, void* out_y,
+                             int device, void* stream);
 
 // psum / psumsq: [N*C, bpp] float64 each.  out_mean / out_std: N each.
 FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,

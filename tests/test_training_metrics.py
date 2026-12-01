@@ -407,6 +407,34 @@ def test_luma_and_crop_match_reference(dev, mode, crop):
 
 
 @pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("dt", [torch.uint8, torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize("mode", ["bt601", "matlab"])
+@pytest.mark.parametrize("crop", [0, 3])
+def test_native_luma_matches_rgb_to_luma(dev, dt, mode, crop):
+    """The fused luma+crop pass is rgb_to_luma on the cropped view: bit for bit
+    on CUDA (same rounding sequence), to an ulp on CPU (built -ffast-math,
+    which may contract a multiply-add)."""
+    from frame_analytics import backend as B
+    from frame_analytics import functional as F_
+
+    if not B.status()["available"]:
+        pytest.skip("no native backend")
+    g = torch.Generator().manual_seed(3)
+    x = (torch.rand(2, 3, 41, 57, generator=g) * 255).to(dt).to(dev)
+    y = (torch.rand(2, 3, 41, 57, generator=g) * 255).to(dt).to(dev)
+    x4, y4, L, m = F_._prep(x, y, mode, crop, None)
+    want = (F_.rgb_to_luma(x4, m, data_range=L), F_.rgb_to_luma(y4, m, data_range=L))
+    got = F_._apply_luma(x4, y4, m, L, F_._work_dtype(x4, None))
+    for w, o in zip(want, got):
+        assert o.dtype == w.dtype and o.shape == w.shape and o.is_contiguous()
+        if dev == "cuda":
+            assert torch.equal(o, w)
+        else:
+            rel = 2e-16 if w.dtype == torch.float64 else 1.2e-7
+            torch.testing.assert_close(o, w, rtol=2 * rel, atol=0)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
 def test_luma_true_is_bt601(dev):
     a, b = _rgb_pair()
     x, y = _t(a, dev)[None], _t(b, dev)[None]

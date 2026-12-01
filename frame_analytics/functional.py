@@ -306,6 +306,18 @@ def _prep(x: torch.Tensor, y: torch.Tensor, luma, crop_border: int,
 def _apply_luma(x4, y4, mode, L, dtype):
     if mode is None:
         return x4, y4
+    # Native: both frames in one pass straight off the (possibly cropped)
+    # view, bit-identical to the torch chain below, which costs five
+    # full-frame kernels per frame plus a copy of the crop. Inference only --
+    # a wanted gradient keeps the differentiable chain.
+    if x4.dim() == 4 and x4.shape[1] == 3:
+        backend = _sys.modules.get("frame_analytics.backend")
+        if backend is None:
+            from . import backend
+        fast = backend.try_luma_pair(x4, y4, LUMA_COEFFS[mode], L,
+                                     _work_dtype(x4, dtype))
+        if fast is not None:
+            return fast
     return (rgb_to_luma(x4, mode, data_range=L, dtype=dtype),
             rgb_to_luma(y4, mode, data_range=L, dtype=dtype))
 

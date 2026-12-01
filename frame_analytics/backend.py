@@ -302,6 +302,46 @@ def _usable(x: torch.Tensor, y: torch.Tensor) -> bool:
     )
 
 
+def try_luma_pair(x: torch.Tensor, y: torch.Tensor, coeffs, L: float,
+                  wdt: torch.dtype):
+    """``(luma_x, luma_y)``, each a contiguous ``(N, 1, H, W)`` plane of
+    ``wdt``, from an ``(N, 3, H, W)`` pair -- strided views (a border crop)
+    welcome. ``None`` when no kernel applies, so the caller runs
+    :func:`functional.rgb_to_luma` instead; the values are the same.
+    """
+    ext = load()
+    if ext is None or not _usable(x, y):
+        return None
+    if wdt not in (torch.float32, torch.float64):
+        return None
+    if (x.dim() != 4 or x.shape != y.shape or x.shape[1] != 3
+            or x.stride() != y.stride() or x.stride(-1) != 1):
+        return None
+    n, _, h, w = (int(s) for s in x.shape)
+    if n == 0 or h == 0 or w == 0:
+        return None
+    sn, sc, sh, _ = (int(s) for s in x.stride())
+    cr, cg, cb, off = coeffs
+    try:
+        ox = torch.empty((n, 1, h, w), device=x.device, dtype=wdt)
+        oy = torch.empty((n, 1, h, w), device=x.device, dtype=wdt)
+        args = (_ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, h, w, sn, sc, sh,
+                float(cr), float(cg), float(cb), float(off * L) if off else 0.0,
+                _DTYPE_CODE[wdt], _ptr(ox), _ptr(oy))
+        if x.is_cuda:
+            if not (ext.has_cuda and y.is_cuda and x.device == y.device):
+                return None
+            _check(ext.cuda.fa_cuda_luma_pair(*args, _dev(x), _stream(x)), ext)
+        elif x.is_cpu and y.is_cpu:
+            _check(ext.cpu.fa_cpu_luma_pair(*args), ext)
+        else:
+            return None
+    except Exception as exc:
+        _warn_once(exc)
+        return None
+    return ox, oy
+
+
 # Block counts are a property of the kernel, so Python has to ask for them --
 # but the answer only depends on the shape, and asking is a CUDA runtime call.
 # Caching it keeps the query out of a graph capture entirely, since the warm-up
