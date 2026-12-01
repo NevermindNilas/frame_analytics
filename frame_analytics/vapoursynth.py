@@ -401,6 +401,85 @@ def _plane_to_tensor(frame, plane: int, device: torch.device) -> torch.Tensor:
     return t.unsqueeze_(0).unsqueeze_(0)
 
 
+class _Staging:
+    """Per-thread pinned host buffers for the host->device frame copies.
+
+    A pageable ``tensor.to("cuda")`` makes the driver stage the bytes through
+    its own pinned bounce buffer and blocks the calling thread until the copy
+    is done. Copying the plane into a reused pinned buffer instead lets the
+    upload run as a real asynchronous DMA, queued behind the previous frame's
+    kernels, and keeps the 3 planes of an RGB frame in one transfer.
+
+    Buffers are per thread (VapourSynth calls the selector from several
+    workers at once) and per ``(shape, dtype)``. Each one remembers the CUDA
+    event recorded after its last upload, and the next writer waits on it --
+    normally long since complete, because every frame ends with a sync when
+    its scores are read back.
+    """
+
+    def __init__(self):
+        self._tls = threading.local()
+
+    def upload(self, arrays, device: torch.device) -> torch.Tensor:
+        """``arrays`` (same shape and dtype) -> one ``(len, H, W)`` device tensor."""
+        a0 = arrays[0]
+        key = (len(arrays),) + a0.shape + (a0.dtype.str,)
+        bufs = getattr(self._tls, "bufs", None)
+        if bufs is None:
+            bufs = self._tls.bufs = {}
+        hit = bufs.get(key)
+        if hit is None:
+            host = torch.from_numpy(np.empty((len(arrays),) + a0.shape, a0.dtype))
+            hit = [host.pin_memory(), None]
+            bufs[key] = hit
+        host, event = hit
+        if event is not None:
+            event.synchronize()
+        for i, arr in enumerate(arrays):
+            # torch's copy releases the GIL (numpy's does not), so the other
+            # VapourSynth workers keep running; strided (padded) rows are fine
+            host[i].copy_(torch.from_numpy(arr))
+        dev = host.to(device, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(device))
+        hit[1] = ev
+        return dev
+
+
+_STAGING = _Staging()
+
+
+def _planes_to_device(frame, planes: Sequence[int], device: torch.device):
+    """``(planes, whole)``: planes of one VS frame as ``(1, 1, H, W)`` tensors
+    on ``device``, and ``(1, C, H, W)`` of all of them when that is free.
+
+    CUDA: through :class:`_Staging`; planes of one shape (all of an RGB or
+    4:4:4 frame) share one upload, come back as views of it, and ``whole``
+    is that upload. Elsewhere, or for uint16 on a torch without a uint16
+    dtype: :func:`_plane_to_tensor` per plane, and ``whole`` is None.
+    """
+    if device.type != "cuda":
+        return [_plane_to_tensor(frame, p, device) for p in planes], None
+    arrs = [np.asarray(frame[p]) for p in planes]
+    u16 = getattr(torch, "uint16", None)
+    if arrs[0].dtype == np.uint16 and u16 is None:
+        return [_plane_to_tensor(frame, p, device) for p in planes], None
+    out: List[Optional[torch.Tensor]] = [None] * len(planes)
+    groups: Dict[tuple, List[int]] = {}
+    for i, a in enumerate(arrs):
+        groups.setdefault(a.shape, []).append(i)
+    whole = None
+    for idx in groups.values():
+        dev = _STAGING.upload([arrs[i] for i in idx], device)
+        if dev.dtype == u16:
+            dev = dev.to(torch.float32)
+        for j, i in enumerate(idx):
+            out[i] = dev[j:j + 1].unsqueeze(0)
+        if len(idx) == len(planes):
+            whole = dev.unsqueeze(0)
+    return out, whole
+
+
 def _data_range(fmt) -> float:
     if fmt.sample_type == vs.FLOAT:
         return 1.0
@@ -410,6 +489,26 @@ def _data_range(fmt) -> float:
 # --------------------------------------------------------------------------- #
 # the scorer
 # --------------------------------------------------------------------------- #
+
+def _to_floats(vals: Sequence[Any]) -> List[float]:
+    """Scores -> Python floats with one device->host transfer, not one each.
+
+    ``float()`` of a CUDA scalar synchronises the stream; per feature and per
+    plane that was a full pipeline drain each. Every value is widened to
+    float64 first, which is exact, so the floats are the ones ``float(v)``
+    would give.
+    """
+    idx = [i for i, v in enumerate(vals) if isinstance(v, torch.Tensor)]
+    out = [float(v) if not isinstance(v, torch.Tensor) else 0.0 for v in vals]
+    by_dev: Dict[torch.device, List[int]] = {}
+    for i in idx:
+        by_dev.setdefault(vals[i].device, []).append(i)
+    for dev, ii in by_dev.items():
+        flat = torch.stack([vals[i].detach().reshape(()).to(torch.float64) for i in ii])
+        for i, v in zip(ii, flat.tolist()):
+            out[i] = v
+    return out
+
 
 class _Runner:
     """Everything about a ``Metric`` call that does not change per frame."""
@@ -457,39 +556,45 @@ class _Runner:
         return any(f.kind == "temporal" for f in self.feats)
 
     def scores(self, fref, fdist, fprev=None, fnext=None) -> Dict[str, float]:
-        planes: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
-
-        def plane(p):
-            if p not in planes:
-                planes[p] = (_plane_to_tensor(fref, p, self.device),
-                             _plane_to_tensor(fdist, p, self.device))
-            return planes[p]
-
-        image = None
-        out: Dict[str, float] = {}
+        # Upload only the planes some feature reads: every plane for a
+        # per-plane metric or an RGB image, else luma alone.
+        if self.is_rgb or any(f.kind == "per_plane" for f in self.feats):
+            need = list(range(self.n_planes))
+        else:
+            need = [0]
         with torch.inference_mode():
+            xs, xw = _planes_to_device(fref, need, self.device)
+            ys, yw = _planes_to_device(fdist, need, self.device)
+            planes = dict(zip(need, zip(xs, ys)))
+            image = None
+            names: List[str] = []
+            vals: list = []
             for f in self.feats:
                 kw = self.kwargs[f.name]
                 if f.kind == "per_plane":
                     for p in range(self.n_planes):
-                        x, y = plane(p)
-                        out[f.prop + self.suffix[p]] = float(f.fn(x, y, **kw))
+                        x, y = planes[p]
+                        names.append(f.prop + self.suffix[p])
+                        vals.append(f.fn(x, y, **kw))
                 elif f.kind == "temporal":      # VMAF: luma + neighbours
-                    x, y = plane(0)
+                    x, y = planes[0]
                     prev = (None if fprev is None
                             else _plane_to_tensor(fprev, 0, self.device))
                     nxt = (None if fnext is None
                            else _plane_to_tensor(fnext, 0, self.device))
-                    out.update(f.fn(x, y, prev, nxt, **kw))
+                    for k, v in f.fn(x, y, prev, nxt, **kw).items():
+                        names.append(k)
+                        vals.append(v)
                 else:
                     if image is None:
                         if self.is_rgb:
-                            image = (torch.cat([plane(p)[0] for p in range(3)], 1),
-                                     torch.cat([plane(p)[1] for p in range(3)], 1))
+                            image = (xw if xw is not None else torch.cat(xs, 1),
+                                     yw if yw is not None else torch.cat(ys, 1))
                         else:
-                            image = plane(0)
-                    out[f.prop] = float(f.fn(image[0], image[1], **kw))
-        return out
+                            image = planes[0]
+                    names.append(f.prop)
+                    vals.append(f.fn(image[0], image[1], **kw))
+            return dict(zip(names, _to_floats(vals)))
 
 
 # --------------------------------------------------------------------------- #

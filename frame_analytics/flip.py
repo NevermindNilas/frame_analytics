@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from . import functional as _F
-from ._metric_utils import plane_conv
+from ._metric_utils import _PlaneCorr, plane_conv
 from .functional import set_compile_enabled
 
 __all__ = ["flip", "set_compile_enabled"]
@@ -282,6 +282,231 @@ def _finish(dc: torch.Tensor, df: torch.Tensor) -> torch.Tensor:
     return _F._safe_positive_power(dc, 1.0 - df).clamp(0.0, 1.0)
 
 
+# --------------------------------------------------------------------------- #
+# fused path (default)
+#
+# The CSF (A, RG and both BY terms) and the feature responses (edge and point,
+# x and y) are all separable, and all of them filter the same replicate-padded
+# frame: the opponent planes ``[A, RG, BY]`` and the normalised achromatic
+# ``Y = (A + 16) / 116``. So the call becomes
+#
+#   front   sRGB -> padded ``[A, RG, BY, Y]`` (one compiled region),
+#   rows    7 row filters  ``[A, RG, BY1, BY2, Y*d_edge, Y*d_point, Y*g]``,
+#   cols    8 column filters ``[A, RG, BY1, BY2, rows_de*g, rows_dp*g,
+#           rows_g*d_edge, rows_g*d_point]``,
+#   tail    colour back-transform, Hunt/HyAB, feature magnitudes and remap
+#           (one compiled region, plane arithmetic: no concatenation, no 3x3
+#           GEMM, so nothing splits the fusion); the float64 pooling follows.
+#
+# Compiled on CUDA, the filters are shifted multiply-adds in their own
+# regions (see _filt). Otherwise -- CPU, compile off, or any eager fallback --
+# they are depthwise convolutions (oneDNN channels-last on CPU), and only the
+# pointwise front and tail are compiled. Kernels shorter than the shared
+# support are zero-extended to it; the replicate pad of the larger radius
+# contains every smaller one and zero taps add exact zeros, so every output is
+# the per-filter path's sum (float rounding only from summation order).
+# --------------------------------------------------------------------------- #
+
+#: Front planes feeding each row filter, and row outputs feeding each column
+#: filter (see the layout above).
+_ROW_SRC = (0, 1, 2, 2, 3, 3, 3)
+_COL_SRC = (0, 1, 2, 3, 4, 5, 6, 6)
+
+
+@torch.inference_mode(False)
+def _fused_banks(ppd: float, device, dtype):
+    """``(rows (7, K), cols (8, K), R, (m0, m1, m0 + m1), (row, col spans))``."""
+    key = ("fused", round(ppd, 6), str(device), str(dtype))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    ta, _, _ = _csf_1d(ppd, "A", device, torch.float64)
+    trg, _, _ = _csf_1d(ppd, "RG", device, torch.float64)
+    tby, mby, _ = _csf_1d(ppd, "BY", device, torch.float64)
+    de, g, _ = _feature_1d(ppd, "edge", device, torch.float64)
+    dp, _, _ = _feature_1d(ppd, "point", device, torch.float64)
+    # fx = rows d / cols g and fy = rows g / cols d, as in _feature_mag
+    rows = [ta[0], trg[0], tby[0], tby[1], de, dp, g]
+    cols = [ta[0], trg[0], tby[0], tby[1], g, g, de, dp]
+    R = max(k.numel() for k in rows + cols) // 2
+
+    def ext(ks):
+        return torch.stack([F.pad(k, (R - k.numel() // 2,) * 2) for k in ks]).to(dtype)
+
+    spans = tuple(tuple((R - k.numel() // 2, R + k.numel() // 2) for k in ks)
+                  for ks in (rows, cols))
+    out = (ext(rows), ext(cols), R, (mby[0], mby[1], sum(mby)), spans)
+    _kernel_cache[key] = out
+    return out
+
+
+def _fused_front(both: torch.Tensor, L: float, mat, inv_w, exposure_gain: float,
+                 R: int):
+    """sRGB stack -> replicate-padded ``[A, RG, BY, Y]`` planes."""
+    c = (both / L).clamp(0.0, 1.0)
+    lin = [_srgb_to_linear(c[:, i:i + 1]) for i in range(3)]
+    if exposure_gain != 1.0:
+        lin = [(v * exposure_gain).clamp(0.0, 1.0) for v in lin]
+    xyz = [mat[i, 0] * lin[0] + mat[i, 1] * lin[1] + mat[i, 2] * lin[2]
+           for i in range(3)]
+    x = xyz[0] * inv_w[0]
+    y = xyz[1] * inv_w[1]
+    z = xyz[2] * inv_w[2]
+    a_ = 116.0 * y - 16.0
+    st = torch.cat([a_, 500.0 * (x - y), 200.0 * (y - z), (a_ + 16.0) / 116.0], dim=1)
+    return F.pad(st, (R, R, R, R), mode="replicate")
+
+
+def _filt(x: torch.Tensor, k: torch.Tensor, src: tuple, spans: tuple, dim: int,
+          cat: bool):
+    """Valid correlation of plane ``x[:, src[c]]`` with ``k[c]`` along ``dim``
+    (-1 rows, -2 columns), for every ``c``; a tensor if ``cat`` else planes.
+    ``spans[c] = (lo, hi)``: the taps of ``k[c]`` that are not zero extension.
+
+    Inside a compiled region (and where enabled for the device): ``K``
+    shifted multiply-adds per plane, which Inductor fuses into one pass.
+    Anywhere else -- compile off or failed, or Dynamo falling back to eager
+    after its recompile limit -- a depthwise convolution: the shifted form
+    run eagerly would be ~K full-frame kernels per plane.
+    """
+    C, K = k.shape
+    if torch.compiler.is_compiling() and _FUSE_SHIFTS.get(x.device.type, False):
+        n_out = x.shape[dim] - K + 1
+        outs = []
+        for c, s in enumerate(src):
+            # zero-extension taps are skipped: adding exact zeros changes
+            # nothing but costs a load and a multiply-add per output
+            lo, hi = spans[c]
+            p = x[:, s:s + 1]
+            acc = k[c, lo] * p.narrow(dim, lo, n_out)
+            for j in range(lo + 1, hi + 1):
+                acc = acc + k[c, j] * p.narrow(dim, j, n_out)
+            outs.append(acc)
+        return torch.cat(outs, dim=1) if cat else outs
+    xs = x if src == tuple(range(x.shape[1])) else x[:, list(src)]
+    if (x.device.type == "cpu" and x.dtype == torch.float32
+            and x.shape[-2] * x.shape[-1] >= 128 * 128
+            and torch.backends.mkldnn.is_available() and torch.backends.mkldnn.enabled):
+        # oneDNN's float32 depthwise kernels want channels-last (see
+        # functional._separable_conv); below 128x128 the conversion costs more.
+        xs = xs.contiguous(memory_format=torch.channels_last)
+    w = k.view(C, 1, 1, K) if dim == -1 else k.view(C, 1, K, 1)
+    out = _dw(xs, w)
+    if cat:
+        return out
+    return [out[:, i:i + 1] for i in range(C)]
+
+
+def _rows_stage(st: torch.Tensor, krows: torch.Tensor, spans: tuple) -> torch.Tensor:
+    return _filt(st, krows, _ROW_SRC, spans, -1, True)
+
+
+def _fused_tail_planes(f, n: int, inv_mat, white, mat, inv_w, m0: float, m1: float,
+                       mtot: float, eps: float):
+    """Eight filtered planes -> ``(N, 1, H, W)`` error map, working dtype.
+
+    The arithmetic of ``_back_matrix_input``, ``_lab_hunt`` and the HyAB /
+    feature / remap steps of :func:`flip`, written per plane.
+    """
+    by = (m0 * f[2] + m1 * f[3]) / mtot
+    yv = (f[0] + 16.0) / 116.0
+    cx = f[1] / 500.0
+    cz = by / 200.0
+    xyz = ((yv + cx) * white[0], yv * white[1], (yv - cz) * white[2])
+    lin = [(inv_mat[i, 0] * xyz[0] + inv_mat[i, 1] * xyz[1]
+            + inv_mat[i, 2] * xyz[2]).clamp(0.0, 1.0) for i in range(3)]
+    delta = 6.0 / 29.0
+    cube = delta ** 3
+    fl = []
+    for i in range(3):
+        t = (mat[i, 0] * lin[0] + mat[i, 1] * lin[1] + mat[i, 2] * lin[2]) * inv_w[i]
+        fl.append(torch.where(t > cube, t.clamp_min(cube).pow(1.0 / 3.0),
+                              (t / (3.0 * delta * delta)) + (4.0 / 29.0)))
+    Lv = 116.0 * fl[1] - 16.0
+    hunt = 0.01 * Lv
+    av = hunt * (500.0 * (fl[0] - fl[1]))
+    bv = hunt * (200.0 * (fl[1] - fl[2]))
+    dL, da, db = Lv[:n] - Lv[n:], av[:n] - av[n:], bv[:n] - bv[n:]
+    hyab = dL.abs() + _F._safe_sqrt(((da ** 2) + (db ** 2)).clamp_min(eps))
+    dc = _epilogue(_F._safe_positive_power(hyab, _QC), _CMAX_QC, _PC, _PT)
+    edge = _F._safe_sqrt(f[4] * f[4] + f[6] * f[6])
+    point = _F._safe_sqrt(f[5] * f[5] + f[7] * f[7])
+    df = torch.maximum((edge[:n] - edge[n:]).abs(), (point[n:] - point[:n]).abs())
+    if eps:
+        df = df.clamp_min(eps)
+    df = _F._safe_positive_power(0.7071067811865476 * df, _QF)
+    return _finish(dc, df)
+
+
+def _cols_tail(rows_out, kcols, spans: tuple, n: int, inv_mat, white, mat, inv_w,
+               m0: float, m1: float, mtot: float, eps: float):
+    return _fused_tail_planes(_filt(rows_out, kcols, _COL_SRC, spans, -2, False), n,
+                              inv_mat, white, mat, inv_w, m0, m1, mtot, eps)
+
+
+def _dw(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Depthwise valid correlation; input-gradient via :class:`_PlaneCorr`.
+
+    ``_PlaneCorr`` saves only the bank, not the (8-channel, padded) input that
+    ``F.conv2d``'s autograd node would keep alive until backward.
+    """
+    c = x.shape[1]
+    with _F._no_autocast(x):
+        if x.requires_grad and torch.is_grad_enabled():
+            return _PlaneCorr.apply(x, w, (0, 0), c)
+        return F.conv2d(x, w, groups=c)
+
+
+#: Per device type: whether compiled regions filter by shifted multiply-adds
+#: (else depthwise convolutions, as eager calls always do). CPU: measured
+#: no clear difference, so it keeps the oneDNN convolutions (see the report).
+_FUSE_SHIFTS = {"cuda": True, "cpu": False}
+
+
+def _dyn(fn, key: str, device_type: str):
+    """Compiled with ``dynamic=True``: these regions are pointwise (the
+    pooling stays outside), so a dynamic kernel costs nothing, and a new
+    resolution or batch size does not spend one of Dynamo's per-function
+    recompiles -- after the limit a region runs eagerly."""
+    return _F._maybe_compile(fn, f"flip:{key}:{device_type}", dynamic=True)
+
+
+def _flip_fused(x4, y4, L: float, ppdv: float, wdt, gain: float, eps: float,
+                return_map: bool):
+    dev = x4.device
+    dts = dev.type
+    rows, cols, R, (m0, m1, mtot), (rsp, csp) = _fused_banks(ppdv, dev, wdt)
+    mat, inv_mat, iw, wht = _mats(dev, wdt)
+    n = x4.shape[0]
+    eps = float(eps)
+    both = torch.cat([x4.to(wdt), y4.to(wdt)], dim=0)
+    shifts = _FUSE_SHIFTS.get(dts, False)
+    front = _dyn(_fused_front, "fused_front", dts)
+    # With shifts, three compiled regions rather than one: inside a single
+    # graph Inductor inlines each producer into all K taps of its consumer
+    # (the colour transform recomputed per tap was 2.2 of 4.2 ms of a 1080p
+    # CUDA forward). The boundaries materialise each stage once. Without
+    # shifts the filters are convolutions and stay outside compiled regions.
+    rstage = _dyn(_rows_stage, "rows", dts) if shifts else _rows_stage
+    with _F._no_autocast(both):
+        # Each stage is dropped as soon as the next exists (peak memory).
+        st = front(both, L, mat, iw, gain, R)
+        del both
+        r = rstage(st, rows, rsp)
+        del st
+        if shifts:
+            err = _dyn(_cols_tail, "cols_tail", dts)(
+                r, cols, csp, n, inv_mat, wht, mat, iw, m0, m1, mtot, eps)
+        else:
+            f = _filt(r, cols, _COL_SRC, csp, -2, False)
+            del r
+            err = _dyn(_fused_tail_planes, "tail", dts)(
+                f, n, inv_mat, wht, mat, iw, m0, m1, mtot, eps)
+    if return_map:
+        return err.to(torch.float64)
+    return err.mean(dim=(1, 2, 3), dtype=torch.float64)
+
+
 def flip(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -317,6 +542,12 @@ def flip(
         raise ValueError(f"data_range must be > 0, got {L!r}")
     wdt = _F._work_dtype(x4, dtype)
     gain = 2.0 ** float(exposure) if exposure else 1.0
+    if _use_separable():
+        out = _flip_fused(x4, y4, L, ppdv, wdt, gain, eps, return_map)
+        if return_map:
+            return out
+        return out if reduction == "none" else out.mean()
+    # FLIP_SEPARABLE=0: the reference per-filter pipeline, full 2-D kernels.
     fwd = _maybe(_fwd_matrix_input, "fwd", x4.device.type)
     back = _maybe(_back_matrix_input, "back", x4.device.type)
     lht = _maybe(_lab_hunt, "lab", x4.device.type)
