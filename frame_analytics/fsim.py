@@ -21,6 +21,7 @@ Higher is better, 1.0 is identical (non-flat).
 
 from __future__ import annotations
 
+import functools
 import math
 import types
 from typing import Optional
@@ -165,10 +166,17 @@ def _noise_scalars(h: int, w: int, device, dtype):
 
 
 def _median_rows(samples: torch.Tensor) -> torch.Tensor:
-    """``samples.quantile(0.5, dim=1)`` for finite data: the same sort and
-    the same ``lerp`` of the two middle order statistics (MATLAB's median
-    averages them for an even count), without quantile's per-row NaN scan
-    (a NaN anywhere in the map makes every FFT response NaN anyway)."""
+    """``samples.quantile(0.5, dim=1)`` (MATLAB's median: the mean of the
+    two middle values for an even count).
+
+    CUDA: quantile is a full sort plus a per-row NaN scan; the same sort and
+    ``lerp`` of the two middle order statistics without the scan measured
+    2.2x faster, with identical values and gradients (ties included). A NaN
+    anywhere in the map makes every FFT response NaN anyway. CPU keeps
+    quantile, whose selection kernel was 4.6x faster than a sort there.
+    """
+    if not samples.is_cuda:
+        return samples.quantile(0.5, dim=1)
     n = samples.shape[1]
     srt = samples.sort(dim=1).values
     lo = srt[:, (n - 1) // 2]
@@ -235,13 +243,13 @@ def _pc_orient_block(vr: torch.Tensor):
 
 
 def _pc_orient_step(vr: torch.Tensor, em: torch.Tensor, s2: torch.Tensor,
-                    cc: torch.Tensor, e_acc, a_acc):
+                    cc: torch.Tensor, e_acc, a_acc, block=_pc_orient_block):
     """One orientation: responses -> noise-thresholded energy and amplitude
     sums added onto the accumulators (``None`` for the first orientation;
     accumulating from the first term equals accumulating onto zeros, as
     ``0 + t`` is exact). Compiled as one region: the block, the threshold's
     scalar chain and the accumulation were ~25 separate kernels."""
-    energy_o, sum_an, a0 = _pc_orient_block(vr)
+    energy_o, sum_an, a0 = block(vr)
     # em / s2 / cc: this orientation's 0-d noise scalars (tensors, so the
     # four orientations share one compiled graph).
     thresh = _noise_threshold(a0, em.view(1), s2.view(1), cc.view(1), 0)
@@ -314,8 +322,14 @@ def _phase_congruency_stacked(gray: torch.Tensor,
     # with autograd recording it keeps the eager step (compile_grad=False).
     if (not compile_grad and torch.is_grad_enabled() and gray.requires_grad):
         step = _pc_orient_step
-    else:
+    elif gray.is_cuda:
         step = _step_variant(gray)
+    else:
+        # CPU: only the pointwise block compiled, as before (quantile has no
+        # Inductor lowering; inside a compiled graph it falls back anyway).
+        step = functools.partial(
+            _pc_orient_step,
+            block=_fn._maybe_compile(_pc_orient_block, "fsim:pc_orient"))
     e_parts, a_parts = [], []
     for (lo, hi) in chunks:
         sp = spec[lo:hi].unsqueeze(1)
