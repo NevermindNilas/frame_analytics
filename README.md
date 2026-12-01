@@ -758,10 +758,136 @@ eigenvalue calculation cannot be captured safely; `graph_captured` is `False`.
 ## License
 
 Apache 2.0 — except the bundled LPIPS weights, which carry their upstream BSD
-terms; see [`frame_analytics/weights/`](frame_analytics/weights/).
+terms; see [`frame_analytics/weights/`](frame_analytics/weights/). The bundled
+libvmaf VMAF models are BSD+Patent (Netflix), `weights/LICENSE.vmaf`.
 
 Wang, Bovik, Sheikh, Simoncelli. *Image Quality Assessment: From Error
 Visibility to Structural Similarity.* IEEE TIP 13(4), 2004.
 
 Zhang, Isola, Efros, Shechtman, Wang. *The Unreasonable Effectiveness of Deep
 Features as a Perceptual Metric.* CVPR 2018.
+
+<!-- VMAF section (frame_analytics.vmaf) -->
+## VMAF
+
+`fa.vmaf` is libvmaf's **float** VMAF (`vmaf_float_v0.6.1` and friends),
+transcribed from libvmaf 3.2 rather than approximated: the same filters and
+mirror rules, the same float32 arithmetic in the same order, the same
+`log2f` approximation, the same ADM border regions, the same float32
+row-by-row accumulation, and the libsvm nu-SVR on top. It is not `adm_like`
+(which is ADM-*inspired*); this one is the real thing.
+
+```python
+import frame_analytics as fa
+
+# (N, 1, H, W) Y planes, N = time (frame 0 first) -- VMAF is a video metric:
+# motion2 compares each reference frame with its neighbours.
+score = fa.vmaf(ref_y, dist_y)                          # clip mean, like libvmaf's pooled mean
+per_frame = fa.vmaf(ref_y, dist_y, reduction="none")    # (N,) float64
+s, feats = fa.vmaf(ref_y, dist_y, return_features=True) # adm2, motion2, vif_scale0..3, ...
+
+fa.vmaf(ref10, dist10, bit_depth=10)                    # uint16/int32 10-bit code values
+fa.vmaf(ref_yuv444, dist_yuv444, yuv=True)              # (N, 3, H, W): channel 0 is Y
+fa.vmaf(r, d, model="vmaf_float_4k_v0.6.1")             # or "vmaf_float_v0.6.1neg", or a .json path
+
+m = fa.VMAF(bit_depth=10)                               # streaming: carries the motion state
+for r, d in chunks:                                     # any chunk length, incl. 1 frame
+    m.update(r, d)                                      # scores of the frames that became final
+m.flush(); m.compute()                                  # == fa.vmaf(all_r, all_d, reduction="none")
+```
+
+The features are public too: `fa.vmaf_vif` (`float_vif`, `vif_scale0..3`),
+`fa.vmaf_adm` (`float_adm`: `adm2`, `adm_scale0..3`), `fa.vmaf_motion`
+(`float_motion`: `motion2`, or raw `motion`), `fa.vmaf_features` (all of
+them). In VapourSynth it is feature **27**:
+`fa_vs.Metric(ref, dist, "vmaf")` writes `vmaf`, `adm2`, `motion2` and
+`vif_scale0`…`3` to each frame, requesting the neighbouring reference frames
+itself, so frame *n* gets exactly the score the whole clip would give it.
+
+Input is the luma plane, read the way libvmaf's `picture_copy` reads it:
+`Y / 2**(bit_depth-8) - 128` in float32, so 10-bit is scored in 8-bit units
+as the `vmaf` CLI does. `bit_depth` defaults to 8 for `uint8` and is
+required for wider integer types; float input is code values when
+`bit_depth` is given, `0..data_range` (default 1.0) otherwise. RGB input
+needs `luma="bt709"` (or `"bt601"`) and is then *not* what libvmaf scores
+for a YUV encode. Frames must be at least 32×32. Long clips are processed in
+chunks of ~8 1080p frames, so memory stays bounded.
+
+The three libvmaf float models ship in the wheel
+(`frame_analytics/weights/vmaf/`, BSD+Patent, Netflix — see
+`weights/LICENSE.vmaf`); any other libvmaf `LIBSVMNUSVR` JSON model loads by
+path. `enable_transform=` / `disable_clip=` are the CLI's model switches.
+
+### Accuracy against libvmaf
+
+Reference: libvmaf 3.2.1 built with `-Denable_float=true` (distribution
+builds, including the `vmaf` CLI and ffmpeg's `libvmaf`, usually leave the
+float extractors out), through its C API for full double precision, plus the
+`vmaf` CLI on the same y4m files. `bench/validate_vmaf.py`: gradients+noise,
+natural content (+noise, blur, JPEG-like 8×8 DCT blocking, sharpening),
+white noise, flat frames, identical pairs; 97×131 (odd), 144×176, 240×352,
+720×1280 and 1080p; 8 and 10 bit; all three models. Max |error| over every
+frame of every clip:
+
+| clip | bits | vif s0..s3 | adm2 | adm s0..s3 | motion2 | VMAF 4k | VMAF v0.6.1 | VMAF neg |
+|---|---|---|---|---|---|---|---|---|
+| gradient+noise | 8bit | 0 | 0 | 0 | 0 | 4.5e-12 | 4.1e-12 | 5.7e-12 |
+| gradient+noise | 10bit | 0 | 0 | 0 | 0 | 6.3e-12 | 3.5e-12 | 5.0e-06 |
+| natural+noise | 8bit | 0 | 1.9e-08 | 8.8e-08 | 0 | 1.6e-06 | 2.0e-06 | 8.4e-06 |
+| natural+noise | 10bit | 0 | 7.4e-08 | 1.5e-07 | 0 | 1.3e-05 | 1.6e-05 | 8.4e-06 |
+| natural+blur | 8bit | 0 | 3.8e-08 | 7.5e-08 | 0 | 6.0e-06 | 7.4e-06 | 7.8e-06 |
+| natural+blur | 10bit | 0 | 3.7e-08 | 8.0e-08 | 0 | 6.0e-06 | 7.3e-06 | 1.1e-05 |
+| natural+blocking | 8bit | 0 | 3.1e-08 | 1.1e-07 | 0 | 5.5e-06 | 6.7e-06 | 8.7e-06 |
+| natural+blocking | 10bit | 0 | 2.0e-08 | 1.7e-07 | 0 | 3.6e-06 | 4.4e-06 | 1.2e-05 |
+| white noise | 8bit | 0 | 3.8e-08 | 1.5e-07 | 0 | 6.1e-06 | 7.4e-06 | 6.7e-06 |
+| white noise | 10bit | 0 | 3.8e-08 | 1.5e-07 | 0 | 6.1e-06 | 7.4e-06 | 6.7e-06 |
+| natural, enhanced | 8bit | 0 | 0 | 0 | 0 | 0 | 6.0e-13 | 5.7e-12 |
+| natural, enhanced | 10bit | 0 | 0 | 0 | 0 | 9.4e-13 | 2.1e-12 | 4.4e-12 |
+| flat | 8bit | 0 | 1.6e-08 | 1.0e-07 | 0 | 2.8e-06 | 3.5e-06 | 2.5e-06 |
+| flat | 10bit | 0 | 0 | 0 | 0 | 6.3e-12 | 4.3e-12 | 3.4e-12 |
+| identical | 8bit | 0 | 0 | 0 | 0 | 0 | 4.0e-12 | 4.0e-12 |
+| **all clips** | | **0** | **7.4e-08** | **1.7e-07** | **0** | **1.3e-05** | **1.6e-05** | **1.2e-05** |
+
+VIF and motion are **bit-identical** to libvmaf, on CPU and on CUDA: every
+per-pixel term is reproduced exactly, and the sums are taken in libvmaf's
+own float32 row-by-row order (`exact=True`, the default). The compiled
+kernels run with Inductor's strict numerics (no FMA contraction, IEEE
+division): left to its defaults, Triton contracts `E[x²] − μ²` into an FMA,
+which is a different number in a cancellation, and VMAF moved by up to 3e-3.
+ADM agrees to the last bit in most frames; the exceptions come from libvmaf
+dividing by `_mm_rcp_ss` plus one Newton step (`rcp_s` in `adm_tools.c`), a
+hardware *estimate* of 1/x whose table differs between CPU vendors (so
+libvmaf's own ADM is not portable bit for bit either), where this uses an
+exact division — confirmed by swapping in the real instruction, which makes
+those frames exact. One 1-ulp ADM case on an odd-size frame remains
+unexplained. `exact=False` sums in float64 instead: closer to the true value,
+further from libvmaf (up to ~2e-5 on `vif_scale0` of large flat frames).
+
+### Speed
+
+1080p and 2160p, 8-bit, natural content with DCT blocking, input already
+decoded and resident; `bench/bench_vmaf.py`. RTX 3090; i7-13700K (8P+8E,
+24 threads). The libvmaf numbers are the same 3.2.1 float build as above
+(meson defaults, `--threads 24`); the integer model's numbers are the
+distribution build and are a different, cheaper computation.
+
+| | 1080p fps | 2160p fps |
+|---|---:|---:|
+| **frame_analytics CUDA**, 8 frames per call | **586** | **143** |
+| frame_analytics CUDA, 1 frame per call (`VMAF.update`) | 366 | |
+| frame_analytics CPU, 16 torch threads † | 31 | |
+| `vmaf` CLI, float model, 24 threads † | 57 | |
+| ffmpeg `libvmaf`, float model, 24 threads † | 49 | |
+| `vmaf` CLI, *integer* model (default), 24 threads † | 145 | |
+
+† measured while other jobs loaded the CPU (load average ~24); ours and the
+CLI alternated within one run, so the ratio holds better than the absolute
+numbers. On a quieter machine, before the libvmaf-order summation was added,
+the same pair measured 50 vs 72 fps. So on CPU this is roughly half to
+two-thirds of libvmaf's speed; on CUDA it is 8–10x the 24-thread CLI. Most
+CPU time goes to VIF's 17-tap scale-0 filters (5 planes); torch's default
+16 threads beat 24 on this hybrid CPU (24 measured ~4x slower: E-core
+stragglers). The first call at a new frame size compiles (`torch.compile`);
+frames under 256×256 skip compilation.
+
+<!-- end VMAF section -->
