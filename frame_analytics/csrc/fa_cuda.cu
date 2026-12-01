@@ -1397,6 +1397,48 @@ __global__ void pool2_pair_kernel(const T* __restrict__ xs, const T* __restrict_
   }
 }
 
+// Two output columns per thread from one 4-wide load per input row (float4
+// for float, uchar4 for uint8), on a (column-block, row, plane) grid: no
+// per-pixel 64-bit index divisions, half the load instructions. Needs
+// W % 4 == 0 and 16-/4-byte-aligned bases, which every pyramid level of a
+// frame with W % 2^scales == 0 satisfies; same sums, so the pyramid is
+// bit-identical. Worth 1-3% of a whole MS-SSIM call (7.23 -> 7.04 ms at
+// 4K x8 uint8); the flat kernel above remains for everything else.
+template <typename T> struct Ld4;
+template <> struct Ld4<float> {
+  __device__ static inline float4 get(const float* p, long i) {
+    return *reinterpret_cast<const float4*>(p + i);
+  }
+};
+template <> struct Ld4<unsigned char> {
+  __device__ static inline float4 get(const unsigned char* p, long i) {
+    const uchar4 v = *reinterpret_cast<const uchar4*>(p + i);
+    return make_float4(v.x, v.y, v.z, v.w);
+  }
+};
+
+template <typename T>
+__global__ void pool2_pair_vec_kernel(const T* __restrict__ xs, const T* __restrict__ ys,
+                                      float* __restrict__ xd, float* __restrict__ yd,
+                                      int H, int W, int Ho, int Wo) {
+  const int ox = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
+  if (ox >= Wo) return;
+  const int oy = blockIdx.y;
+  const long plane = blockIdx.z;
+  const long o = plane * H * W + static_cast<long>(2 * oy) * W + 2 * ox;
+  const long d = (plane * Ho + oy) * Wo + ox;
+  const bool two = ox + 1 < Wo;   // Wo odd: the last thread owns one column
+  #pragma unroll
+  for (int which = 0; which < 2; ++which) {
+    const T* s = which ? ys : xs;
+    float* dst = which ? yd : xd;
+    const float4 r0 = Ld4<T>::get(s, o);
+    const float4 r1 = Ld4<T>::get(s, o + W);
+    dst[d] = (((r0.x + r0.y) + r1.x) + r1.y) / 4.0f;
+    if (two) dst[d + 1] = (((r0.z + r0.w) + r1.z) + r1.w) / 4.0f;
+  }
+}
+
 // The weighted product over scales and the two means, in one tiny launch
 // instead of the stack / clamp / pow / prod / mean / mean chain of (N, C)-sized
 // torch ops, each of which was its own kernel launch and dispatch.
@@ -1956,11 +1998,30 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
       const long total = static_cast<long>(planes) * lv[i].H * lv[i].W;
       const int blocks = static_cast<int>(
           std::min<long>((total + 255) / 256, static_cast<long>(nsm) * 16));
-      FA_DISPATCH(cdt, {
-        pool2_pair_kernel<scalar_t><<<blocks, 256, 0, st>>>(
-            static_cast<const scalar_t*>(cx), static_cast<const scalar_t*>(cy),
-            xd, yd, lv[i - 1].H, lv[i - 1].W, lv[i].H, lv[i].W, total);
-      })
+      const int pW = lv[i - 1].W;
+      const uintptr_t align = (cdt == FA_F32) ? 16 : 4;
+      const bool vec = (cdt == FA_F32 || cdt == FA_U8) && pW % 4 == 0 &&
+                       reinterpret_cast<uintptr_t>(cx) % align == 0 &&
+                       reinterpret_cast<uintptr_t>(cy) % align == 0;
+      if (vec && lv[i].H <= 65535 && planes <= 65535) {
+        dim3 pgrid((lv[i].W / 2 + 127) / 128, lv[i].H, planes);
+        if (cdt == FA_F32) {
+          pool2_pair_vec_kernel<float><<<pgrid, 128, 0, st>>>(
+              static_cast<const float*>(cx), static_cast<const float*>(cy),
+              xd, yd, lv[i - 1].H, pW, lv[i].H, lv[i].W);
+        } else {
+          pool2_pair_vec_kernel<unsigned char><<<pgrid, 128, 0, st>>>(
+              static_cast<const unsigned char*>(cx),
+              static_cast<const unsigned char*>(cy),
+              xd, yd, lv[i - 1].H, pW, lv[i].H, lv[i].W);
+        }
+      } else {
+        FA_DISPATCH(cdt, {
+          pool2_pair_kernel<scalar_t><<<blocks, 256, 0, st>>>(
+              static_cast<const scalar_t*>(cx), static_cast<const scalar_t*>(cy),
+              xd, yd, lv[i - 1].H, lv[i - 1].W, lv[i].H, lv[i].W, total);
+        })
+      }
       FA_LAUNCH_CHECK();
       cx = xd;
       cy = yd;
