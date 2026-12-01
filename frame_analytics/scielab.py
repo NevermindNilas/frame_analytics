@@ -245,7 +245,8 @@ def _epi_lab_mean(f1, f2, Minv, white):
 # component: three for the achromatic channel, two each for RG and BY at the
 # default table), each zero-extended to the widest support (a width-1 delta
 # becomes a centred unit tap); one compiled epilogue forms the weighted
-# component sums, XYZ, Lab and delta-E, and pools. The reflect pad of the
+# component sums, XYZ, Lab and delta-E (the float64 pooling follows, eager).
+# The reflect pad of the
 # larger radius starts with every smaller one and zero taps add exact zeros,
 # so each component is the per-component ``_separable_crop`` sum (float
 # rounding only from summation order).

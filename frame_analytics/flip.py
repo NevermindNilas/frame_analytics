@@ -294,9 +294,9 @@ def _finish(dc: torch.Tensor, df: torch.Tensor) -> torch.Tensor:
 #   rows    7 row filters  ``[A, RG, BY1, BY2, Y*d_edge, Y*d_point, Y*g]``,
 #   cols    8 column filters ``[A, RG, BY1, BY2, rows_de*g, rows_dp*g,
 #           rows_g*d_edge, rows_g*d_point]``,
-#   tail    colour back-transform, Hunt/HyAB, feature magnitudes, remap and
-#           pooling (one compiled region, plane arithmetic: no concatenation,
-#           no 3x3 GEMM, so nothing splits the fusion).
+#   tail    colour back-transform, Hunt/HyAB, feature magnitudes and remap
+#           (one compiled region, plane arithmetic: no concatenation, no 3x3
+#           GEMM, so nothing splits the fusion); the float64 pooling follows.
 #
 # Compiled on CUDA, the filters are shifted multiply-adds in their own
 # regions (see _filt). Otherwise -- CPU, compile off, or any eager fallback --
