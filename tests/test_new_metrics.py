@@ -175,3 +175,16 @@ def test_vapoursynth_registry_closed():
                  "dss", "nlpd", "fsim", "srsim", "vsi", "mdsi",
                  "haarpsi", "adm_like", "psnr_hvs_m", "flip", "scielab"]:
         assert name in feats, name
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("name", ["ciede2000", "flip", "scielab", "dss"])
+def test_loss_against_an_inference_mode_target(name, dev):
+    """A target made under torch.inference_mode (a dataloader, VapourSynth
+    frames) with a prediction that requires grad."""
+    g = torch.Generator().manual_seed(9)
+    with torch.inference_mode():
+        target = torch.rand(1, 3, 48, 48, generator=g).to(dev)
+    pred = (torch.rand(1, 3, 48, 48, generator=g).to(dev) * 0.1 + 0.45).requires_grad_(True)
+    getattr(fa, name)(target, pred).backward()
+    assert pred.grad is not None and torch.isfinite(pred.grad).all()

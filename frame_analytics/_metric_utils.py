@@ -209,7 +209,11 @@ def per_image_pair(fn, a: torch.Tensor, b: torch.Tensor):
         def run(t):
             if t.requires_grad:
                 return fn(t)
-            out = fn(t.detach().requires_grad_(True))
+            # an inference tensor (a target made under inference_mode) can't
+            # be flagged requires_grad, and its detach() still is one: clone
+            # it in normal mode (grad mode is on here) first
+            src = t.detach().clone() if t.is_inference() else t.detach()
+            out = fn(src.requires_grad_(True))
             if isinstance(out, torch.Tensor):
                 return out.detach()
             return type(out)(o.detach() for o in out)
