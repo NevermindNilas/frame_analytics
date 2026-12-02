@@ -212,6 +212,32 @@ _MIN_SIDE = 32
 _UINT16 = getattr(torch, "uint16", None)
 
 
+def _check_int(t4: torch.Tensor, bit_depth: Optional[int]):
+    """Integer code values: resolve and validate ``bit_depth`` and the sample
+    range. Returns ``(samples, bit_depth)``; int16 at 16 bits comes back as
+    its uint16 bits in int32."""
+    dt = t4.dtype
+    if bit_depth is None:
+        if dt is torch.uint8:
+            bit_depth = 8
+        else:
+            raise ValueError(f"{dt} input needs bit_depth= (8, 10, 12 or 16)")
+    if bit_depth not in (8, 10, 12, 16):
+        raise ValueError(f"bit_depth must be 8, 10, 12 or 16, got {bit_depth}")
+    if dt is torch.int16 and bit_depth == 16:
+        # a 16-bit plane in int16 storage: the bits are uint16 (as CAMBI reads them)
+        return t4.to(torch.int32) & 0xFFFF, bit_depth
+    if not (dt is torch.uint8 and bit_depth == 8) and not (
+            _UINT16 is not None and dt is _UINT16 and bit_depth == 16):
+        lo, hi = torch.aminmax(t4 if dt in (torch.int16, torch.int32, torch.int64)
+                               else t4.to(torch.int32))
+        lo, hi = int(lo), int(hi)
+        if lo < 0 or hi >= (1 << bit_depth):
+            raise ValueError(f"{bit_depth}-bit input must lie in 0..{(1 << bit_depth) - 1}, "
+                             f"got samples in {lo}..{hi}")
+    return t4, bit_depth
+
+
 def _to_luma(t: torch.Tensor, *, bit_depth: Optional[int], yuv: bool, luma,
              data_range: Optional[float]) -> torch.Tensor:
     """Any accepted input -> ``(N, 1, H, W)``: integer code values (tagged with
@@ -226,14 +252,16 @@ def _to_luma(t: torch.Tensor, *, bit_depth: Optional[int], yuv: bool, luma,
             t4 = t4[:, :1]
         elif luma is not None:
             mode = _F._resolve_luma(luma)
-            L = (float(data_range) if data_range is not None
-                 else float((1 << bit_depth) - 1) if bit_depth is not None
-                 else _F._infer_data_range(t4))
-            t4 = _F.rgb_to_luma(t4, mode, data_range=L, dtype=torch.float32)
-            # the luma is now float in 0..L: below it must be read as such,
-            # not as the 0..1 a float input defaults to
-            if bit_depth is None:
-                data_range = L
+            if not t4.dtype.is_floating_point:
+                # integer RGB: the same bit-depth and range rules as a Y plane,
+                # then luma in code values of that depth
+                t4, bit_depth = _check_int(t4, bit_depth)
+                t4 = _F.rgb_to_luma(t4, mode, data_range=float((1 << bit_depth) - 1),
+                                    dtype=torch.float32)
+            else:
+                L = (float(data_range) if data_range is not None
+                     else float((1 << bit_depth) - 1) if bit_depth is not None else 1.0)
+                t4 = _F.rgb_to_luma(t4, mode, data_range=L, dtype=torch.float32)
         else:
             raise ValueError(
                 "3-channel input: pass yuv=True for YUV 4:4:4 planes (channel 0 "
@@ -248,24 +276,7 @@ def _to_luma(t: torch.Tensor, *, bit_depth: Optional[int], yuv: bool, luma,
 
     dt = t4.dtype
     if not dt.is_floating_point:
-        if bit_depth is None:
-            if dt is torch.uint8:
-                bit_depth = 8
-            else:
-                raise ValueError(f"{dt} input needs bit_depth= (8, 10, 12 or 16)")
-        if bit_depth not in (8, 10, 12, 16):
-            raise ValueError(f"bit_depth must be 8, 10, 12 or 16, got {bit_depth}")
-        if dt is torch.int16 and bit_depth == 16:
-            # a 16-bit plane in int16 storage: the bits are uint16 (as CAMBI reads them)
-            t4 = t4.to(torch.int32) & 0xFFFF
-        elif not (dt is torch.uint8 and bit_depth == 8) and not (
-                _UINT16 is not None and dt is _UINT16 and bit_depth == 16):
-            lo, hi = torch.aminmax(t4 if dt in (torch.int16, torch.int32, torch.int64)
-                                   else t4.to(torch.int32))
-            lo, hi = int(lo), int(hi)
-            if lo < 0 or hi >= (1 << bit_depth):
-                raise ValueError(f"{bit_depth}-bit input must lie in 0..{(1 << bit_depth) - 1}, "
-                                 f"got samples in {lo}..{hi}")
+        t4, bit_depth = _check_int(t4, bit_depth)
         return _raw(t4, bit_depth)
     if bit_depth is not None:
         if bit_depth not in (8, 10, 12, 16):
@@ -403,6 +414,8 @@ def _native_acc(r: torch.Tensor, d: Optional[torch.Tensor], bd: Optional[int], f
     try:
         return vn.vmaf_acc(r, d, code, n, h, w, div, flags, params, 2.0, float(adm_egl),
                            prev_blur)
+    except MemoryError:
+        raise                   # the torch path would need more, not less
     except Exception as exc:  # noqa: BLE001 - KernelError, a failed build
         if vn._loud():
             raise
@@ -1352,9 +1365,9 @@ def vmaf(ref: torch.Tensor, dist: torch.Tensor, *,
 
     ``pairs=True`` scores the ``N`` (ref, dist) pairs as independent
     one-frame clips instead -- what a batch of unrelated pairs (e.g. frame
-    deduplication) wants. Each score is then exactly what libvmaf gives
-    that pair as a clip of its own (motion 0), and nothing is computed
-    across neighbours. With ``pairs=False`` a batch of unrelated pairs gets
+    deduplication) wants. Each score is then what libvmaf gives that pair
+    as a clip of its own (motion 0; every feature bit-identical, the SVM's
+    float64 sums to ~1e-12), and nothing is computed across neighbours. With ``pairs=False`` a batch of unrelated pairs gets
     the motion *between* them, which inflates the scores.
 
     Returns the clip mean (``reduction="mean"``, libvmaf's pooled ``mean``)

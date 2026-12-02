@@ -148,6 +148,13 @@ def _cpu_lib():
     return _video_native.load_cpu()
 
 
+def _video_native_check(code: int, what: str) -> None:
+    """Status codes as the other video kernels map them (MemoryError for
+    an allocation failure)."""
+    from . import _video_native
+    _video_native._check(code, what)
+
+
 def _native_block_stats(lib, rp, dp, m1, m2, b, ds, order, temporal, bd):
     """sa, ta, [sse per plane] as numpy int64 ``(N, blocks)`` from the C++ kernel."""
     n, h, w = rp[0].shape
@@ -166,8 +173,7 @@ def _native_block_stats(lib, rp, dp, m1, m2, b, ds, order, temporal, bd):
     code_ = lib.fav_cpu_xpsnr_luma(seq.data_ptr(), r0.data_ptr(), code, n, h, w, b, int(ds),
                                    order, int(bool(temporal)), sa.data_ptr(), ta.data_ptr(),
                                    sse0.data_ptr())
-    if code_ != 0:
-        raise RuntimeError(f"fav_cpu_xpsnr_luma failed ({code_})")
+    _video_native_check(code_, "fav_cpu_xpsnr_luma")
     sse = [sse0.numpy()]
     for c in range(1, len(rp)):
         hc, wc = rp[c].shape[1:]
@@ -176,8 +182,7 @@ def _native_block_stats(lib, rp, dp, m1, m2, b, ds, order, temporal, bd):
         out = torch.empty((n, ((wc + bx - 1) // bx) * ((hc + by - 1) // by)), dtype=torch.int64)
         code_ = lib.fav_cpu_xpsnr_sse(oc.data_ptr(), rc.data_ptr(), code, n, hc, wc, bx, by,
                                       out.data_ptr())
-        if code_ != 0:
-            raise RuntimeError(f"fav_cpu_xpsnr_sse failed ({code_})")
+        _video_native_check(code_, "fav_cpu_xpsnr_sse")
         sse.append(out.numpy())
     return sa.numpy(), ta.numpy(), sse
 

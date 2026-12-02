@@ -451,3 +451,16 @@ def test_flush_ends_the_clip():
                       fa.vmaf(b, b + 1, data_range=255.0, reduction="none")])
     assert torch.equal(m.compute(), want)
     assert m.update(a[:0], a[:0]).numel() == 0
+
+
+def test_integer_rgb_follows_the_y_plane_rules():
+    g = torch.Generator().manual_seed(6)
+    rgb = torch.randint(0, 1024, (1, 3, 48, 48), generator=g, dtype=torch.int16)
+    with pytest.raises(ValueError):
+        fa.vmaf(rgb, rgb, luma="bt709")                 # int16 needs bit_depth
+    with pytest.raises(ValueError):
+        fa.vmaf(rgb, rgb, luma="bt709", bit_depth=8)    # samples above 255
+    ok = fa.vmaf(rgb, rgb, luma="bt709", bit_depth=10)
+    want = fa.vmaf(fa.rgb_to_luma(rgb.float(), "bt709", data_range=1023.0),
+                   fa.rgb_to_luma(rgb.float(), "bt709", data_range=1023.0), bit_depth=10)
+    assert float(ok) == float(want)
