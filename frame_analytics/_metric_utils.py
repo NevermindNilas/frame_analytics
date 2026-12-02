@@ -20,7 +20,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-__all__ = ["plane_conv"]
+__all__ = ["plane_conv", "per_image_pair"]
 
 
 class _Null:
@@ -181,3 +181,37 @@ def depthwise_conv(x: torch.Tensor, weight: torch.Tensor, *,
                 or pad[0] > w.shape[-2] - 1 or pad[1] > w.shape[-1] - 1):
             return F.conv2d(x, w, padding=pad, groups=c)
         return _PlaneCorr.apply(x, w, pad, c)
+
+
+def _functorch_level():
+    try:
+        from torch._C._functorch import maybe_current_level
+    except ImportError:     # pragma: no cover - older torch
+        return None
+    return maybe_current_level()
+
+
+def per_image_pair(fn, a: torch.Tensor, b: torch.Tensor):
+    """``(fn(a), fn(b))`` computed by identical code for both images.
+
+    A compiled region is a different program with and without autograd
+    (Inductor compiles an inference graph and a training graph), and the two
+    round differently. When only one of ``a`` / ``b`` requires grad -- the
+    usual loss ``metric(target, prediction)`` -- the other side would run the
+    inference program and identical images would no longer compare exactly
+    equal (metric(x, x) != 0, a nonzero gradient at the optimum). Here that
+    side runs the training program too, on a detached copy, and its output is
+    detached again: same forward arithmetic, no extra backward work.
+    ``fn`` returns a tensor or a tuple / list of tensors.
+    """
+    if (torch.is_grad_enabled() and a.requires_grad != b.requires_grad
+            and _functorch_level() is None):   # requires_grad_() is illegal under torch.func
+        def run(t):
+            if t.requires_grad:
+                return fn(t)
+            out = fn(t.detach().requires_grad_(True))
+            if isinstance(out, torch.Tensor):
+                return out.detach()
+            return type(out)(o.detach() for o in out)
+        return run(a), run(b)
+    return fn(a), fn(b)

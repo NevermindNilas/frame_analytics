@@ -69,7 +69,7 @@ def test_identity(dev, name, size, ident, direc):
 
 
 @pytest.mark.parametrize("compiled", [True, False])
-@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32, torch.float16, torch.float64])
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("name", ["ciede2000", "flip", "scielab"])
 def test_colour_identity_is_exactly_zero(name, dev, dtype, compiled, monkeypatch):
@@ -80,7 +80,8 @@ def test_colour_identity_is_exactly_zero(name, dev, dtype, compiled, monkeypatch
 
     monkeypatch.setattr(functional, "_COMPILE_ENABLED", compiled)
     fn = getattr(fa, name)
-    for shape in ((1, 3, 17, 23), (2, 3, 64, 64), (3, 3, 97, 131), (1, 3, 256, 320)):
+    for shape in ((1, 3, 17, 23), (1, 3, 33, 37), (5, 3, 33, 37), (2, 3, 64, 64),
+                  (3, 3, 97, 131), (4, 3, 97, 131), (1, 3, 256, 320)):
         g = torch.Generator().manual_seed(shape[-1])
         x = torch.rand(shape, generator=g)
         x = (x * 255).round().to(torch.uint8) if dtype == torch.uint8 else x.to(dtype)
@@ -90,11 +91,24 @@ def test_colour_identity_is_exactly_zero(name, dev, dtype, compiled, monkeypatch
                 got = fn(x, x.clone(), **kw)
             assert torch.count_nonzero(got) == 0, (shape, kw, float(got.abs().max()))
         if dtype != torch.uint8:
-            y = x.float().clone().requires_grad_(True)
-            got = fn(x.float(), y)
+            xf = x if dtype == torch.float64 else x.float()
+            y = xf.clone().requires_grad_(True)
+            got = fn(xf, y)
             assert float(got) == 0.0, (shape, "autograd", float(got))
             got.backward()
-            assert torch.isfinite(y.grad).all()
+            # the optimum: the gradient is 0 there too, not just finite
+            assert torch.count_nonzero(y.grad) == 0, (shape, float(y.grad.abs().max()))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_dss_identity_is_exactly_one(dev):
+    for shape in ((1, 3, 64, 64), (2, 3, 61, 47)):
+        x = torch.rand(shape, generator=torch.Generator().manual_seed(shape[-1])).to(dev)
+        got = fa.dss(x, x.clone(), reduction="none")
+        if dev == "cpu":    # CUDA's cuBLAS was ~7e-8 off already in 0.8.0
+            assert torch.all(got == 1.0), got
+        else:
+            assert torch.allclose(got, torch.ones_like(got), atol=1e-6)
 
 
 @pytest.mark.parametrize("dev", DEVICES)

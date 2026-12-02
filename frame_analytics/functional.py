@@ -151,8 +151,23 @@ def _psnr_bias(L: float) -> float:
     return b
 
 
+_BACKEND = None
+
+
 def _backend_mod():
-    return _sys.modules.get("frame_analytics.backend")
+    """``frame_analytics.backend``, imported on first use.
+
+    Not ``sys.modules.get``: while one thread is still executing the module,
+    that returns the half-initialised object to every other thread (which
+    then fails on a missing attribute). ``from . import`` waits on the
+    module's import lock instead; afterwards this is one global read.
+    """
+    global _BACKEND
+    b = _BACKEND
+    if b is None:
+        from . import backend as b
+        _BACKEND = b
+    return b
 
 
 _HAS_UINT16 = hasattr(torch, "uint16")
@@ -311,9 +326,7 @@ def _apply_luma(x4, y4, mode, L, dtype):
     # full-frame kernels per frame plus a copy of the crop. Inference only --
     # a wanted gradient keeps the differentiable chain.
     if x4.dim() == 4 and x4.shape[1] == 3:
-        backend = _sys.modules.get("frame_analytics.backend")
-        if backend is None:
-            from . import backend
+        backend = _backend_mod()
         fast = backend.try_luma_pair(x4, y4, LUMA_COEFFS[mode], L,
                                      _work_dtype(x4, dtype))
         if fast is not None:
@@ -377,9 +390,7 @@ def mse(
         raise ValueError(f"reduction must be 'mean' or 'none', got {reduction!r}")
     per_image = reduction == "none"
 
-    backend = _sys.modules.get("frame_analytics.backend")
-    if backend is None:
-        from . import backend
+    backend = _backend_mod()
 
     # Flat fast path: no luma and no crop means the kernel needs nothing that
     # _prep computes, and _prep costs more than the kernel below ~720p.
@@ -437,9 +448,7 @@ def psnr(
     if reduction not in ("mean", "none"):
         raise ValueError(f"reduction must be 'mean' or 'none', got {reduction!r}")
 
-    backend = _sys.modules.get("frame_analytics.backend")
-    if backend is None:
-        from . import backend
+    backend = _backend_mod()
 
     # Flat fast path, as in :func:`mse`: for the plain-PSNR call the 4-D view,
     # the luma resolution and the crop are all no-ops, and skipping them takes
@@ -764,13 +773,12 @@ def ssim(
     # the float32 precision that E[x^2] - E[x]^2 would otherwise throw away.
     shift = 0.5 * L
 
-    backend = _sys.modules.get("frame_analytics.backend")
-    if backend is None:
-        from . import backend
+    backend = _backend_mod()
 
     # Differentiable native path: only worth taking when a gradient is actually
     # wanted, since it saves x and y and builds an autograd node.
     if (backend_hint != "torch"
+            and wdt == torch.float32       # the fused kernels compute in float32
             and (x4.requires_grad or y4.requires_grad)
             and torch.is_grad_enabled()
             and reduction == "mean"
@@ -957,11 +965,10 @@ class _FusedMSSSIM(torch.autograd.Function):
 
 def _ssim_cs_pair(x4, y4, win, wdt, shift, C1, C2, backend_hint):
     """``(ssim, cs)``, each ``(N, C)``, from whichever backend can serve it."""
-    backend = _sys.modules.get("frame_analytics.backend")
-    if backend is None:
-        from . import backend
+    backend = _backend_mod()
 
     if (backend_hint != "torch"
+            and wdt == torch.float32       # the fused kernels compute in float32
             and (x4.requires_grad or y4.requires_grad)
             and torch.is_grad_enabled()
             and backend.ssim_cs_autograd_available(x4, y4, win.numel())):
@@ -1051,9 +1058,7 @@ def ms_ssim(
     # their dispatch cost more than the kernels, and on CPU it alternated
     # between torch's thread pool and the library's at every scale.
     if backend_hint != "torch" and wdt == torch.float32:
-        backend = _sys.modules.get("frame_analytics.backend")
-        if backend is None:
-            from . import backend
+        backend = _backend_mod()
         fast = backend.try_ms_ssim(x4, y4, win=win, shift=shift, C1=C1, C2=C2,
                                    weights=w, weights_t=_ms_weights(w, x4.device),
                                    per_image=reduction == "none")
@@ -1063,9 +1068,7 @@ def ms_ssim(
     fused = None
     if (backend_hint != "torch" and wdt == torch.float32
             and (x4.requires_grad or y4.requires_grad) and torch.is_grad_enabled()):
-        backend = _sys.modules.get("frame_analytics.backend")
-        if backend is None:
-            from . import backend
+        backend = _backend_mod()
         if backend.ssim_cs_autograd_available(x4, y4, win_size):
             # the whole differentiable pyramid as one autograd node
             s_all, cs_all = _FusedMSSSIM.apply(x4, y4, win, shift, C1, C2, len(w))
@@ -1111,6 +1114,7 @@ def ms_ssim(
 _prewitt_cache: dict = {}
 
 
+@torch.inference_mode(False)  # cached: must stay usable under autograd
 def _prewitt_pair(device, dtype) -> torch.Tensor:
     """``(2, 1, 3, 3)``: the horizontal and vertical Prewitt taps, /3."""
     key = (device, dtype)
@@ -1242,9 +1246,7 @@ def _gmsd_common(x, y, data_range, T, eps, downsample, dtype, luma, crop_border,
     ev = float(eps) if eps is not None else (1e-6 * L) ** 2
 
     if backend_hint != "torch":
-        backend = _sys.modules.get("frame_analytics.backend")
-        if backend is None:
-            from . import backend
+        backend = _backend_mod()
 
         # Two cases the native kernel cannot serve: it never materialises the
         # map, and it works in float32 throughout, so a caller who asked for
@@ -1493,9 +1495,7 @@ def _pixel_loss(name, x, y, param, reduction, dtype, out_dtype, luma,
     op, fn_mean, fn_per_image = _PIXEL_OPS[name]
     per_image = reduction == "none"
 
-    backend = _sys.modules.get("frame_analytics.backend")
-    if backend is None:
-        from . import backend
+    backend = _backend_mod()
 
     if backend_hint != "torch" and mode is not None and wdt == torch.float32:
         fast = backend.try_luma_pixel(x4, y4, LUMA_COEFFS[mode], L, op=op,

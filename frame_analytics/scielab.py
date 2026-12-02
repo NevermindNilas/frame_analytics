@@ -24,7 +24,7 @@ import torch
 import torch.nn.functional as F
 
 from . import functional as _F
-from ._metric_utils import _PlaneCorr, plane_conv
+from ._metric_utils import _PlaneCorr, per_image_pair, plane_conv
 from .functional import set_compile_enabled
 
 __all__ = [
@@ -260,13 +260,12 @@ def _epi_lab_mean(f1, f2, Minv, white):
 #
 # Identical inputs score exactly 0, which takes two rules here:
 # * every per-image quantity the two images are compared on comes out of
-#   the same compiled kernel run the same way for each image -- on CPU,
-#   Inductor's vector loop ends in a scalar remainder whose pow/cbrt can
-#   differ from the vectorised ones by an ulp, so wherever the two images
-#   would land in different parts of one loop, the region is called once per
-#   image instead of once on the ``[ref; dist]`` stack (CUDA kernels run the
-#   same instructions for every element, so one call over the stack is safe
-#   there);
+#   the same compiled kernel run the same way for each image, so every
+#   region is called once per image, never on the ``[ref; dist]`` stack --
+#   on CPU Inductor's vector loop ends in a scalar remainder whose pow/cbrt
+#   can differ from the vectorised ones by an ulp, and on CUDA the two
+#   halves of one stacked call were measured an ulp apart too (scielab's
+#   Lab stage at odd sizes, FLIP's column features under autograd);
 # * those quantities are materialised (a compiled region's output) before
 #   they are differenced: inlined as two expression trees into one kernel,
 #   Triton contracts ``a*b - c`` into an fma on one side of a difference and
@@ -444,28 +443,29 @@ def _scielab_fused(x4, y4, L: float, ppd: float, wdt, S, O, Minv, white, mode: i
     # Inductor would inline the front into every tap. Without, the filters
     # are convolutions and stay outside compiled regions.
     rstage = _dyn(_rows_stage, "rows", dts) if shifts else _rows_stage
-    with _F._no_autocast(xw):
-        # Each stage is dropped as soon as the next exists (peak memory).
-        if dts == "cuda":
-            st = front(torch.cat([xw, yw], dim=0), L, S, O, P)
-        else:   # one call per image: see "Identical inputs" above
-            st = torch.cat([front(xw, L, S, O, P), front(yw, L, S, O, P)], dim=0)
-        del xw, yw
+    lab = _dyn(_opp_lab, "lab", dts)
+    cols_opp = _dyn(_cols_opp, "cols_opp", dts) if shifts else None
+    osum = None if shifts else _dyn(_opp_sum, "opp", dts)
+
+    def side(img):
+        # One image through every stage. Never a stacked [x; y] call: a
+        # compiled region can round the two halves of a stack differently
+        # (FMA contraction, vector tails -- measured on CPU and on CUDA), and
+        # then scielab(x, x) is not 0 and its gradient not 0 at the optimum.
+        st = front(img, L, S, O, P)
         r = rstage(st, bank, src, spans)
         del st
-        lab = _dyn(_opp_lab, "lab", dts)
         if shifts:
-            # CUDA: one call over the stack is uniform (see above)
-            opp = _dyn(_cols_opp, "cols_opp", dts)(r, bank, spans, src, wts)
-            del r
-            labs = lab(opp, Minv, white)
-            lab1, lab2 = [p[:n] for p in labs], [p[n:] for p in labs]
-        else:   # per image from here on (CPU: see "Identical inputs" above)
+            opp = cols_opp(r, bank, spans, src, wts)
+        else:
             comps = _filt(r, bank, tuple(range(bank.shape[0])), spans, -2, False)
-            del r
-            osum = _dyn(_opp_sum, "opp", dts)
-            lab1 = lab(osum([c[:n] for c in comps], src, wts), Minv, white)
-            lab2 = lab(osum([c[n:] for c in comps], src, wts), Minv, white)
+            opp = osum(list(comps), src, wts)
+        del r
+        return lab(opp, Minv, white)
+
+    with _F._no_autocast(xw):
+        lab1, lab2 = per_image_pair(side, xw, yw)
+        del xw, yw
         d = _dyn(_lab_delta, "delta", dts)(lab1, lab2)
     if mode == 0:
         return d

@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from . import functional as _F
-from ._metric_utils import _PlaneCorr, plane_conv
+from ._metric_utils import _PlaneCorr, per_image_pair, plane_conv
 from .functional import set_compile_enabled
 
 __all__ = ["flip", "set_compile_enabled"]
@@ -311,13 +311,12 @@ def _finish(dc: torch.Tensor, df: torch.Tensor) -> torch.Tensor:
 
 # Identical inputs score exactly 0, which takes two rules here:
 # * every per-image quantity the two images are compared on comes out of
-#   the same compiled kernel run the same way for each image -- on CPU,
-#   Inductor's vector loop ends in a scalar remainder whose pow/cbrt can
-#   differ from the vectorised ones by an ulp, so wherever the two images
-#   would land in different parts of one loop, the region is called once per
-#   image instead of once on the ``[ref; dist]`` stack (CUDA kernels run the
-#   same instructions for every element, so one call over the stack is safe
-#   there);
+#   the same compiled kernel run the same way for each image, so every
+#   region is called once per image, never on the ``[ref; dist]`` stack --
+#   on CPU Inductor's vector loop ends in a scalar remainder whose pow/cbrt
+#   can differ from the vectorised ones by an ulp, and on CUDA the two
+#   halves of one stacked call were measured an ulp apart too (scielab's
+#   Lab stage at odd sizes, FLIP's column features under autograd);
 # * those quantities are materialised (a compiled region's output) before
 #   they are differenced: inlined as two expression trees into one kernel,
 #   Triton contracts ``a*b - c`` into an fma on one side of a difference and
@@ -515,26 +514,26 @@ def _flip_fused(x4, y4, L: float, ppdv: float, wdt, gain: float, eps: float,
     # CUDA forward). The boundaries materialise each stage once. Without
     # shifts the filters are convolutions and stay outside compiled regions.
     rstage = _dyn(_rows_stage, "rows", dts) if shifts else _rows_stage
-    with _F._no_autocast(xw):
-        # Each stage is dropped as soon as the next exists (peak memory).
-        if dts == "cuda":
-            st = front(torch.cat([xw, yw], dim=0), L, mat, iw, gain, R)
-        else:   # one call per image: see "Identical inputs" above
-            st = torch.cat([front(xw, L, mat, iw, gain, R),
-                            front(yw, L, mat, iw, gain, R)], dim=0)
-        del xw, yw
+    cf = _dyn(_cols_features, "cols_features", dts) if shifts else None
+    sf = None if shifts else _dyn(_stack_features, "features", dts)
+
+    def side(img):
+        # One image through every stage. Never a stacked [x; y] call: a
+        # compiled region can round the two halves of a stack differently
+        # (measured on CPU, and on CUDA under autograd), and then flip(x, x)
+        # is not 0 and its gradient not 0 at the optimum.
+        st = front(img, L, mat, iw, gain, R)
         r = rstage(st, rows, rsp)
         del st
-        if shifts:   # CUDA: one call over the stack is uniform (see above)
-            fs = _dyn(_cols_features, "cols_features", dts)(
-                r, cols, csp, inv_mat, wht, mat, iw, m0, m1, mtot)
-            f1, f2 = [p[:n] for p in fs], [p[n:] for p in fs]
-        else:
-            f = _filt(r, cols, _COL_SRC, csp, -2, False)
-            del r
-            sf = _dyn(_stack_features, "features", dts)
-            f1 = sf([p[:n] for p in f], inv_mat, wht, mat, iw, m0, m1, mtot)
-            f2 = sf([p[n:] for p in f], inv_mat, wht, mat, iw, m0, m1, mtot)
+        if shifts:
+            return cf(r, cols, csp, inv_mat, wht, mat, iw, m0, m1, mtot)
+        f = _filt(r, cols, _COL_SRC, csp, -2, False)
+        del r
+        return sf(list(f), inv_mat, wht, mat, iw, m0, m1, mtot)
+
+    with _F._no_autocast(xw):
+        f1, f2 = per_image_pair(side, xw, yw)
+        del xw, yw
         err = _dyn(_pair_error, "pair_error", dts)(f1, f2, eps)
     if return_map:
         return err.to(torch.float64)

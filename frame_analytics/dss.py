@@ -111,20 +111,25 @@ def _block_dct_kept(x: torch.Tensor, y: torch.Tensor, n: int, kept):
     cuBLAS ran the ``C @ X`` products (and their backward) as an
     ``M = 8 * blocks, N = K = 8`` GEMM with mostly idle 128x128 tiles, and
     only the kept subbands are ever used.
+
+    One GEMM per *image*, not one over the ``[x; y]`` stack: a BLAS may round
+    the two row halves of one product differently (MKL did), and then
+    ``dss(x, x)`` is not exactly 1.
     """
-    both = torch.cat([x, y], dim=0)
-    nb = both.shape[0]
-    h, w = both.shape[-2], both.shape[-1]
+    h, w = x.shape[-2], x.shape[-1]
     hb, wb = h // n, w // n
-    kk = _dct_kron_kept(n, kept, both.device, both.dtype)
+    kk = _dct_kron_kept(n, kept, x.device, x.dtype)
     na = kk.shape[1]
-    blk = both.reshape(nb, hb, n, wb, n).permute(0, 1, 3, 2, 4).reshape(nb * hb * wb, n * n)
-    with _no_autocast(blk):
-        sub = blk @ kk                                     # (blocks, na)
-    sub = sub.view(nb, hb, wb, na).permute(0, 3, 1, 2).contiguous()
-    sub = sub.view(nb * na, 1, hb, wb)
-    m = x.shape[0] * na
-    return sub[:m], sub[m:]
+
+    def one(t):
+        nb = t.shape[0]
+        blk = t.reshape(nb, hb, n, wb, n).permute(0, 1, 3, 2, 4).reshape(nb * hb * wb, n * n)
+        with _no_autocast(blk):
+            sub = blk @ kk                                 # (blocks, na)
+        sub = sub.view(nb, hb, wb, na).permute(0, 3, 1, 2).contiguous()
+        return sub.view(nb * na, 1, hb, wb)
+
+    return one(x), one(y)
 
 
 @torch.inference_mode(False)

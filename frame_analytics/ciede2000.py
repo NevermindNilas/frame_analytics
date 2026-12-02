@@ -22,6 +22,7 @@ from typing import Optional
 import torch
 
 from . import functional as _F
+from ._metric_utils import per_image_pair
 from .functional import set_compile_enabled
 
 __all__ = [
@@ -214,8 +215,15 @@ def _de00_fn(device):
 
 
 def _lab_pair_demap(lab1, lab2, kL: float, kC: float, kH: float):
-    """Two ``(L, a, b)`` plane triples -> ``(N, 1, H, W)`` dE00 map."""
-    return _de00_planes(*lab1, *lab2, kL, kC, kH)
+    """Two ``(L, a, b)`` plane triples -> ``(N, 1, H, W)`` dE00 map.
+
+    Identical colours are pinned to exactly 0: inside one kernel the two
+    sides' C', h' chains can still be contracted differently (float64 on
+    CUDA came out ~1e-15). ``where`` also keeps the gradient there 0.
+    """
+    d = _de00_planes(*lab1, *lab2, kL, kC, kH)
+    same = (lab1[0] == lab2[0]) & (lab1[1] == lab2[1]) & (lab1[2] == lab2[2])
+    return torch.where(same, torch.zeros_like(d), d)
 
 
 def _rgb_pair_to_demap(x4, y4, inv_l: float, cr, cg, cb,
@@ -234,8 +242,7 @@ def _rgb_pair_to_demap(x4, y4, inv_l: float, cr, cg, cb,
     """
     dts = x4.device.type
     conv = _F._maybe_compile(_lab_planes, f"ciede2000:lab_planes:{dts}", dynamic=True)
-    lab1 = conv(x4, inv_l, cr, cg, cb)
-    lab2 = conv(y4, inv_l, cr, cg, cb)
+    lab1, lab2 = per_image_pair(lambda t: conv(t, inv_l, cr, cg, cb), x4, y4)
     return _F._maybe_compile(_lab_pair_demap, f"ciede2000:lab_pair_demap:{dts}",
                              dynamic=True)(lab1, lab2, kL, kC, kH)
 

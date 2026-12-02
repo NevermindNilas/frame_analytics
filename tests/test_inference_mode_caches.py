@@ -24,7 +24,7 @@ METRICS = [
     ("l1", 64), ("charbonnier", 64), ("huber", 64), ("lpips", 64),
     ("ssimulacra2", 64), ("ms_gmsd", 64), ("vifp", 64), ("iw_ssim", 256),
     ("dss", 64), ("nlpd", 64), ("fsim", 64), ("srsim", 64), ("vsi", 64),
-    ("mdsi", 64), ("haarpsi", 64), ("adm_like", 64), ("ciede2000", 64),
+    ("mdsi", 64), ("haarpsi", 64), ("adm_like", 64), ("ciede2000", 64), ("gms", 64),
     ("flip", 64), ("scielab", 64),
 ]
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -38,22 +38,34 @@ for name, size in cases:
     x = torch.rand(1, 3, int(size), int(size), generator=g).to(dev)
     pairs[name] = (x, (x + 0.05 * torch.randn(x.shape, generator=g).to(dev)).clamp(0, 1))
 # every cache gets filled under inference mode first ...
+EXTRA = {   # option paths with caches of their own
+    "gmsd": ({"backend_hint": "torch"}, {"return_map": True}, {"dtype": torch.float64}),
+    "gms": ({"backend_hint": "torch"}, {"dtype": torch.float64}),
+    "ssim": ({"backend_hint": "torch"}, {"dtype": torch.float64}),
+    "ms_ssim": ({"backend_hint": "torch"},),
+}
 with torch.inference_mode():
     for name, _ in cases:
         getattr(fa, name)(*pairs[name])
         if name in ("psnr", "ssim", "mse"):
             getattr(fa, name)(*pairs[name], luma="bt601")
+        for kw in EXTRA.get(name, ()):
+            getattr(fa, name)(*pairs[name], **kw)
+            getattr(fa, name)(*(p.double() for p in pairs[name]), **kw)
 # ... and must still work under autograd afterwards
 bad = []
 for name, _ in cases:
     x, y = pairs[name]
-    for kw in ({}, {"luma": "bt601"}) if name in ("psnr", "ssim", "mse") else ({},):
-        xg = x.clone().requires_grad_(True)
-        try:
-            getattr(fa, name)(xg, y, **kw).sum().backward()
-            assert xg.grad is not None and torch.isfinite(xg.grad).all()
-        except Exception as e:  # noqa: BLE001
-            bad.append(f"{name}{kw}: {type(e).__name__}: {str(e)[:200]}")
+    kws = [{}] + ([{"luma": "bt601"}] if name in ("psnr", "ssim", "mse") else [])
+    kws += [k for k in EXTRA.get(name, ()) if "return_map" not in k]
+    for kw in kws:
+        for xx, yy in ((x, y), (x.double(), y.double())):
+            xg = xx.clone().requires_grad_(True)
+            try:
+                getattr(fa, name)(xg, yy, **kw).sum().backward()
+                assert xg.grad is not None and torch.isfinite(xg.grad).all()
+            except Exception as e:  # noqa: BLE001
+                bad.append(f"{name}{kw}[{xx.dtype}]: {type(e).__name__}: {str(e)[:200]}")
 print("BAD", *bad, sep="\n") if bad else print("ok")
 """
 

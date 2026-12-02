@@ -208,6 +208,7 @@ def _check(code: int, ext: _Native) -> None:
 _win_cache: dict = {}
 
 
+@torch.inference_mode(False)  # cached: must stay usable under autograd
 def _win_f32(win: torch.Tensor) -> torch.Tensor:
     """The window as contiguous float32, without recasting it every call.
 
