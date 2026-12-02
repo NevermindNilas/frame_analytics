@@ -1052,16 +1052,20 @@ class VMAF(nn.Module):
     ...     m.update(r, d)
     >>> m.flush(); m.compute().mean()  # == fa.vmaf(all_ref, all_dist)
 
+    ``pairs=True`` makes ``forward`` score independent (ref, dist) pairs
+    (see :func:`frame_analytics.vmaf`); ``update`` always streams a clip.
+
     Higher is better (0..100). Not differentiable; there is no ``.loss()``.
     """
 
     def __init__(self, model="vmaf_float_v0.6.1", bit_depth: Optional[int] = None,
                  yuv: bool = False, luma=None, data_range: Optional[float] = None,
                  enable_transform: bool = False, disable_clip: bool = False,
-                 reduction: str = "mean", exact: bool = True):
+                 reduction: str = "mean", exact: bool = True, pairs: bool = False):
         super().__init__()
         self.model = _vmaf_mod.load_vmaf_model(model)
         self.exact = exact
+        self.pairs = pairs
         self.bit_depth = bit_depth
         self.yuv = yuv
         self.luma = luma
@@ -1079,7 +1083,7 @@ class VMAF(nn.Module):
         return _vmaf_mod.vmaf(ref, dist, model=self.model, reduction=self.reduction,
                               enable_transform=self.enable_transform,
                               disable_clip=self.disable_clip, exact=self.exact,
-                              **self._kw())
+                              pairs=self.pairs, **self._kw())
 
     def reset(self) -> None:
         self._prev_blur = None

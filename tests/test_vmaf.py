@@ -396,3 +396,20 @@ def test_no_torch_compile_needed(monkeypatch):
     _torch_path(monkeypatch)
     b = fa.vmaf(r, d, reduction="none")
     torch.testing.assert_close(a, b, rtol=0, atol=1e-4)
+
+
+def test_pairs_mode_scores_each_pair_as_its_own_clip():
+    """pairs=True == scoring every pair alone (motion 0), batched."""
+    g = torch.Generator().manual_seed(7)
+    r = (torch.rand(5, 1, 64, 96, generator=g) * 255).round()
+    d = (r + torch.randn(r.shape, generator=g) * 6).clamp(0, 255).round()
+    batched = fa.vmaf(r, d, data_range=255.0, pairs=True, reduction="none")
+    alone = torch.stack([fa.vmaf(r[i:i + 1], d[i:i + 1], data_range=255.0,
+                                 reduction="none")[0] for i in range(5)])
+    assert torch.equal(batched, alone)
+    clip = fa.vmaf(r, d, data_range=255.0, reduction="none")
+    assert clip[0] == batched[0] and not torch.equal(clip, batched)
+    f = fa.vmaf_features(r, d, data_range=255.0, pairs=True)
+    assert torch.count_nonzero(f["motion"]) == 0 and torch.count_nonzero(f["motion2"]) == 0
+    m = fa.VMAF(data_range=255.0, pairs=True, reduction="none")
+    assert torch.equal(m(r, d), batched)

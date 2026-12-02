@@ -1203,6 +1203,23 @@ def _features(r, d, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
     return out
 
 
+def _clip_features(r, d, *, adm_egl, vif_egl, exact, pairs):
+    """:func:`_features` of a clip (``pairs=False``, N = time) or of N
+    independent one-frame clips (``pairs=True``): there every frame is its
+    own clip's first frame, whose ``motion``/``motion2`` libvmaf reports as 0,
+    so no motion is computed at all."""
+    if not pairs:
+        out = _features(r, d, adm_egl=adm_egl, vif_egl=vif_egl, exact=exact)
+        out.pop("_blur_last", None)
+        return out
+    out = _features(r, d, adm_egl=adm_egl, vif_egl=vif_egl, exact=exact,
+                    parts=("adm", "vif"))
+    zero = torch.zeros(r.shape[0], dtype=torch.float64, device=r.device)
+    out["motion"] = zero
+    out["motion2"] = zero.clone()
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # public functions
 # --------------------------------------------------------------------------- #
@@ -1290,11 +1307,12 @@ def vmaf_features(ref: torch.Tensor, dist: torch.Tensor, *,
                   bit_depth: Optional[int] = None, yuv: bool = False, luma=None,
                   data_range: Optional[float] = None, adm_enhn_gain_limit: float = 100.0,
                   vif_enhn_gain_limit: float = 100.0,
-                  exact: bool = True) -> Dict[str, torch.Tensor]:
+                  exact: bool = True, pairs: bool = False) -> Dict[str, torch.Tensor]:
     """Every float VMAF feature of a clip, ``{name: (N,) float64}``.
 
     Names as libvmaf's output aliases them: ``adm2``, ``adm_scale0..3``,
-    ``motion``, ``motion2``, ``vif_scale0..3``. ``N`` is time.
+    ``motion``, ``motion2``, ``vif_scale0..3``. ``N`` is time, unless
+    ``pairs=True`` (see :func:`vmaf`).
 
     ``exact=True`` (default) sums the per-pixel terms the way libvmaf does,
     in float32 row by row, which is what makes the result match libvmaf to
@@ -1302,10 +1320,8 @@ def vmaf_features(ref: torch.Tensor, dist: torch.Tensor, *,
     up to ~2e-5 away from libvmaf on large flat frames).
     """
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
-    out = _features(r, d, adm_egl=adm_enhn_gain_limit, vif_egl=vif_enhn_gain_limit,
-                    exact=exact)
-    out.pop("_blur_last", None)
-    return out
+    return _clip_features(r, d, adm_egl=adm_enhn_gain_limit,
+                          vif_egl=vif_enhn_gain_limit, exact=exact, pairs=pairs)
 
 
 @torch.no_grad()
@@ -1314,8 +1330,15 @@ def vmaf(ref: torch.Tensor, dist: torch.Tensor, *,
          bit_depth: Optional[int] = None, yuv: bool = False, luma=None,
          data_range: Optional[float] = None, reduction: str = "mean",
          enable_transform: bool = False, disable_clip: bool = False,
-         return_features: bool = False, exact: bool = True):
+         return_features: bool = False, exact: bool = True, pairs: bool = False):
     """libvmaf float VMAF of a clip. ``N`` (the leading dim) is **time**.
+
+    ``pairs=True`` scores the ``N`` (ref, dist) pairs as independent
+    one-frame clips instead -- what a batch of unrelated pairs (e.g. frame
+    deduplication) wants. Each score is then exactly what libvmaf gives
+    that pair as a clip of its own (motion 0), and nothing is computed
+    across neighbours. With ``pairs=False`` a batch of unrelated pairs gets
+    the motion *between* them, which inflates the scores.
 
     Returns the clip mean (``reduction="mean"``, libvmaf's pooled ``mean``)
     or the per-frame scores ``(N,)`` float64 (``"none"``). With
@@ -1333,8 +1356,8 @@ def vmaf(ref: torch.Tensor, dist: torch.Tensor, *,
     """
     m = load_vmaf_model(model)
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
-    feats = _features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, exact=exact)
-    feats.pop("_blur_last", None)
+    feats = _clip_features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, exact=exact,
+                           pairs=pairs)
     score = _reduce(m.predict(feats, enable_transform=enable_transform,
                               disable_clip=disable_clip), reduction)
     if return_features:

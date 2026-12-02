@@ -476,6 +476,14 @@ Caveats:
   penalties, HVPs, `torch.func.hessian`) raises rather than silently returning
   zeros. For a second derivative use `backend_hint="torch"` with
   `fa.set_compile_enabled(False)`.
+- Several of the perceptual metrics (VIFp, IW-SSIM, NLPD, FSIM, MDSI,
+  HaarPSI, FLIP, S-CIELAB, ...) run as `torch.compile`d regions, which is
+  where much of their speed comes from. The price is paid once per input
+  shape: the first VIFp/IW-SSIM call in a fresh process takes ~25-75 s on an
+  RTX 3090 (forward + backward). Inductor's on-disk cache makes later
+  processes far cheaper. For one-off scoring of a few images, call
+  `fa.set_compile_enabled(False)` first: the eager path gives the same
+  numbers to float rounding, immediately.
 
 ## Reporting conventions
 
@@ -914,6 +922,10 @@ s, feats = fa.vmaf(ref_y, dist_y, return_features=True) # adm2, motion2, vif_sca
 fa.vmaf(ref10, dist10, bit_depth=10)                    # uint16/int32 10-bit code values
 fa.vmaf(ref_yuv444, dist_yuv444, yuv=True)              # (N, 3, H, W): channel 0 is Y
 fa.vmaf(r, d, model="vmaf_float_4k_v0.6.1")             # or "vmaf_float_v0.6.1neg", or a .json path
+
+# a batch of *unrelated* pairs (e.g. deduplication): score each pair as a
+# one-frame clip of its own -- motion 0, nothing computed across the batch
+fa.vmaf(refs, dists, data_range=255.0, pairs=True, reduction="none")
 
 m = fa.VMAF(bit_depth=10)                               # streaming: carries the motion state
 for r, d in chunks:                                     # any chunk length, incl. 1 frame
