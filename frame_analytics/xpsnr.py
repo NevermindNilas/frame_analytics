@@ -29,7 +29,9 @@ Reproduced quirks (each is what ffmpeg computes, not a choice made here):
 
 Not reproduced: above 2048x1152 with an odd width or height, ffmpeg's 2x2
 gathers read one sample past the plane edge (into the next row, or past the
-buffer); here that sample is 0.
+buffer); here that sample is 0. And 16-bit input with samples >= 32768:
+ffmpeg 9.1's numbers then differ, consistent with it reading the samples
+as signed 16-bit; here they are read as the unsigned values they are.
 
 API: ``xpsnr(ref, dist)`` with ``ref``/``dist`` either one tensor ``(N, C, H,
 W)`` -- ``C`` planes at one resolution (Y or Y/U/V 4:4:4) -- or a sequence of
@@ -333,6 +335,10 @@ def _wsse64(v: np.ndarray, avg_act: float) -> np.ndarray:
 # public API
 # --------------------------------------------------------------------------- #
 
+#: Frames per internal chunk = this many pixels / frame size (8 frames of 1080p).
+_CHUNK_PIXELS = 8 * 1920 * 1080
+
+
 def xpsnr(
     ref: Union[torch.Tensor, Sequence[torch.Tensor]],
     dist: Union[torch.Tensor, Sequence[torch.Tensor]],
@@ -392,6 +398,18 @@ def xpsnr(
     n, h, w = rp[0].shape
     if n == 0:
         raise ValueError("no frames")
+    step = max(1, _CHUNK_PIXELS // (h * w))
+    if n > step:
+        # a long clip in chunks of ~8 1080p frames, the history carried in
+        # the state: bounded memory, the numbers of one pass
+        st = state if state is not None else XPSNRState()
+        kw = dict(bit_depth=bd, fps=fps, temporal=temporal, state=st, backend=backend)
+        parts = [xpsnr([p[i:i + step] for p in rp], [p[i:i + step] for p in dp],
+                       return_pooled=return_pooled and i + step >= n, **kw)
+                 for i in range(0, n, step)]
+        out = {k: torch.cat([q[k] for q in parts]) for k in parts[0]}
+        out.update({k: v for k, v in parts[-1].items() if k not in parts[0]})
+        return out
     rp = [_to_int(p, bd) for p in rp]
     dp = [_to_int(p, bd) for p in dp]
     mx = (1 << bd) - 1
@@ -453,9 +471,11 @@ def xpsnr(
                 ta = ta.cpu().numpy().reshape(n, -1)
                 sse = [s.cpu().numpy().reshape(n, -1) for s in sse]
             if temporal:
-                st.m1 = o[-1:].to(torch.int32)
+                # copies: for int32 input .to() would return a view of the
+                # caller's buffer, which a streaming caller reuses
+                st.m1 = o[-1:].to(torch.int32, copy=True)
                 if order == 2:
-                    st.m2 = o[-2:-1].to(torch.int32) if n >= 2 else m1
+                    st.m2 = o[-2:-1].to(torch.int32, copy=True) if n >= 2 else m1
 
             small, area, narrow, full = _block_geometry(h, w, b, b_val)
             small, area, narrow, full = (a.reshape(-1) for a in (small, area, narrow, full))

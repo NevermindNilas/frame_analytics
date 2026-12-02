@@ -218,6 +218,8 @@ def _to_luma(t: torch.Tensor, *, bit_depth: Optional[int], yuv: bool, luma,
     their bit depth, converted by the kernels themselves) or float32 libvmaf
     units (``Y - 128``)."""
     t4 = _F._as_nchw(t)
+    if t4.shape[0] == 0:
+        raise ValueError("VMAF needs at least one frame, got N=0")
     c = t4.shape[1]
     if c == 3:
         if yuv:
@@ -228,6 +230,10 @@ def _to_luma(t: torch.Tensor, *, bit_depth: Optional[int], yuv: bool, luma,
                  else float((1 << bit_depth) - 1) if bit_depth is not None
                  else _F._infer_data_range(t4))
             t4 = _F.rgb_to_luma(t4, mode, data_range=L, dtype=torch.float32)
+            # the luma is now float in 0..L: below it must be read as such,
+            # not as the 0..1 a float input defaults to
+            if bit_depth is None:
+                data_range = L
         else:
             raise ValueError(
                 "3-channel input: pass yuv=True for YUV 4:4:4 planes (channel 0 "
@@ -249,6 +255,17 @@ def _to_luma(t: torch.Tensor, *, bit_depth: Optional[int], yuv: bool, luma,
                 raise ValueError(f"{dt} input needs bit_depth= (8, 10, 12 or 16)")
         if bit_depth not in (8, 10, 12, 16):
             raise ValueError(f"bit_depth must be 8, 10, 12 or 16, got {bit_depth}")
+        if dt is torch.int16 and bit_depth == 16:
+            # a 16-bit plane in int16 storage: the bits are uint16 (as CAMBI reads them)
+            t4 = t4.to(torch.int32) & 0xFFFF
+        elif not (dt is torch.uint8 and bit_depth == 8) and not (
+                _UINT16 is not None and dt is _UINT16 and bit_depth == 16):
+            lo, hi = torch.aminmax(t4 if dt in (torch.int16, torch.int32, torch.int64)
+                                   else t4.to(torch.int32))
+            lo, hi = int(lo), int(hi)
+            if lo < 0 or hi >= (1 << bit_depth):
+                raise ValueError(f"{bit_depth}-bit input must lie in 0..{(1 << bit_depth) - 1}, "
+                                 f"got samples in {lo}..{hi}")
         return _raw(t4, bit_depth)
     if bit_depth is not None:
         if bit_depth not in (8, 10, 12, 16):

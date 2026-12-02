@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
 import warnings
 from typing import Optional
 
@@ -31,6 +32,10 @@ _cuda = None
 _cpu_tried = False
 _cuda_tried = False
 _errors: dict = {}
+# First use builds (or dlopens) the library; every other thread waits for
+# that instead of seeing "tried, nothing loaded" and silently taking the
+# torch path (VapourSynth scores its first frames on several threads).
+_load_lock = threading.RLock()
 _threads_set = -1
 
 
@@ -149,10 +154,16 @@ def _fail(key: str, exc: BaseException):
 
 
 def load_cpu():
-    global _cpu, _cpu_tried
     if _cpu is not None or _cpu_tried or _disabled():
         return _cpu
-    _cpu_tried = True
+    with _load_lock:
+        return _load_cpu_locked()
+
+
+def _load_cpu_locked():
+    global _cpu, _cpu_tried
+    if _cpu is not None or _cpu_tried:
+        return _cpu
     src = _cabi._CSRC / "fa_video_cpu.cpp"
     try:
         avx2 = _host_avx2()
@@ -169,15 +180,23 @@ def load_cpu():
     except Exception as exc:  # pragma: no cover - environment dependent
         _cpu = None
         _fail("fa_video_cpu", exc)
+    _cpu_tried = True
     return _cpu
 
 
 def load_cuda():
-    global _cuda, _cuda_tried
     if _cuda is not None or _cuda_tried or _disabled():
         return _cuda
-    _cuda_tried = True
+    with _load_lock:
+        return _load_cuda_locked()
+
+
+def _load_cuda_locked():
+    global _cuda, _cuda_tried
+    if _cuda is not None or _cuda_tried:
+        return _cuda
     if sys.platform == "darwin" or not torch.cuda.is_available():
+        _cuda_tried = True
         return None
     src = _cabi._CSRC / "fa_video_cuda.cu"
     try:
@@ -193,6 +212,7 @@ def load_cuda():
     except Exception as exc:  # pragma: no cover - environment dependent
         _cuda = None
         _fail("fa_video_cuda", exc)
+    _cuda_tried = True
     return _cuda
 
 
@@ -201,6 +221,8 @@ def status() -> dict:
 
 
 def _check(code: int, what: str):
+    if code == 8:       # FA_E_NOMEM: the kernel caught a bad_alloc
+        raise MemoryError(f"{what}: out of host memory")
     if code != 0:
         raise _cabi.KernelError(f"{what}: {_cabi.status_text(code)}")
 
@@ -362,17 +384,35 @@ def rcp_table():
     table for the CUDA kernels (``bits = -1``: not reproducible, divide)."""
     hit = _RCP_TABLES.get("host")
     if hit is None:
-        import numpy as np
-        lib = load_cpu()
-        table = np.zeros(1 << 16, dtype=np.uint32)
-        bits = ctypes.c_int(-1)
-        if lib is not None:
-            _check(lib.fav_cpu_rcp_table(16, table.ctypes.data, ctypes.byref(bits)),
-                   "fav_cpu_rcp_table")
-        k = bits.value
-        hit = (table[:1 << k].copy() if k > 0 else table[:1].copy(), k)
-        _RCP_TABLES["host"] = hit
+        with _load_lock:
+            hit = _RCP_TABLES.get("host")
+            if hit is None:
+                hit = _RCP_TABLES["host"] = _build_rcp_table()
     return hit
+
+
+def _build_rcp_table():
+    import platform
+
+    import numpy as np
+    lib = load_cpu()
+    # up to the full 23 mantissa bits: a CPU whose estimate depends on more
+    # bits than usual (11 on recent Intel) still gets a table, at worst
+    # 32 MiB here and on the device
+    table = np.zeros(1 << 23, dtype=np.uint32)
+    bits = ctypes.c_int(-1)
+    if lib is not None:
+        _check(lib.fav_cpu_rcp_table(23, table.ctypes.data, ctypes.byref(bits)),
+               "fav_cpu_rcp_table")
+    k = bits.value
+    if k < 0 and lib is not None and platform.machine().lower() in (
+            "x86_64", "amd64", "i386", "i686", "x86"):
+        warnings.warn(
+            "VMAF: this CPU's reciprocal estimate could not be reproduced on the "
+            "GPU; CUDA ADM divides exactly instead, so its scores can differ from "
+            "libvmaf (and from this library's CPU path) by ~1e-7", RuntimeWarning,
+            stacklevel=4)
+    return (table[:1 << k].copy() if k > 0 else table[:1].copy(), k)
 
 
 def powf(x, y: float):

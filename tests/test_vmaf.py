@@ -413,3 +413,41 @@ def test_pairs_mode_scores_each_pair_as_its_own_clip():
     assert torch.count_nonzero(f["motion"]) == 0 and torch.count_nonzero(f["motion2"]) == 0
     m = fa.VMAF(data_range=255.0, pairs=True, reduction="none")
     assert torch.equal(m(r, d), batched)
+
+
+def test_integer_rgb_with_luma_is_not_scaled_twice():
+    g = torch.Generator().manual_seed(3)
+    rgb = (torch.rand(2, 3, 64, 64, generator=g) * 255).round()
+    noisy = (rgb + torch.randn(rgb.shape, generator=g) * 5).clamp(0, 255).round()
+    want = fa.vmaf(fa.rgb_to_luma(rgb, "bt709", data_range=255.0),
+                   fa.rgb_to_luma(noisy, "bt709", data_range=255.0), data_range=255.0)
+    got = fa.vmaf(rgb.byte(), noisy.byte(), luma="bt709")
+    assert abs(float(got) - float(want)) < 1e-9
+
+
+def test_integer_range_checked_and_int16_16bit_read_unsigned():
+    g = torch.Generator().manual_seed(4)
+    r = torch.randint(0, 65536, (1, 1, 48, 48), generator=g, dtype=torch.int32)
+    d = (r + torch.randint(-300, 300, r.shape, generator=g)).clamp(0, 65535)
+    want = fa.vmaf(r, d, bit_depth=16)
+    as_i16 = fa.vmaf(r.to(torch.int16), d.to(torch.int16), bit_depth=16)  # wraps to the same bits
+    assert float(as_i16) == float(want)
+    with pytest.raises(ValueError):
+        fa.vmaf(r, d, bit_depth=10)              # samples above 1023
+    with pytest.raises(ValueError):
+        fa.vmaf(r - 40000, d, bit_depth=16)      # negative samples
+    with pytest.raises(ValueError):
+        fa.vmaf(r[:0], d[:0], bit_depth=16)      # no frames
+
+
+def test_flush_ends_the_clip():
+    g = torch.Generator().manual_seed(5)
+    a = (torch.rand(3, 1, 64, 64, generator=g) * 255).round()
+    b = (torch.rand(4, 1, 64, 64, generator=g) * 255).round()
+    m = fa.VMAF(data_range=255.0)
+    m.update(a, a + 1); m.flush()
+    m.update(b, b + 1); m.flush()
+    want = torch.cat([fa.vmaf(a, a + 1, data_range=255.0, reduction="none"),
+                      fa.vmaf(b, b + 1, data_range=255.0, reduction="none")])
+    assert torch.equal(m.compute(), want)
+    assert m.update(a[:0], a[:0]).numel() == 0

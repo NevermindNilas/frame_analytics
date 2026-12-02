@@ -1044,7 +1044,8 @@ class VMAF(nn.Module):
     as scoring the concatenated clip in one go. ``motion2`` of a frame needs
     the *next* frame, so each call returns the scores of the frames that
     became final (all but the last frame seen so far); ``flush()`` returns
-    the last one at the end of the clip. ``compute()`` is every final score
+    the last one and ends the clip (a later ``update()`` starts a new clip,
+    whose scores ``compute()`` appends). ``compute()`` is every final score
     so far, ``(N,)`` float64; ``reset()`` starts a new clip.
 
     >>> m = fa.VMAF(bit_depth=10).cuda()
@@ -1097,6 +1098,8 @@ class VMAF(nn.Module):
 
     @torch.no_grad()
     def update(self, ref, dist) -> torch.Tensor:
+        if ref.ndim == 4 and ref.shape[0] == 0 and dist.shape == ref.shape:
+            return torch.zeros(0, dtype=torch.float64)   # an empty chunk: nothing final
         r, d = _vmaf_mod._prep_pair(ref, dist, **self._kw())
         if self._prev_blur is not None and (
                 self._prev_blur.shape[-2:] != r.shape[-2:]
@@ -1129,6 +1132,7 @@ class VMAF(nn.Module):
         s = self._predict(last)
         self._scores.append(s)
         self._pending = None
+        self._prev_blur = None      # the clip has ended: a later update() starts a new one
         return s
 
     def compute(self) -> torch.Tensor:

@@ -62,6 +62,7 @@ extern "C" {
 #define FA_E_ARG       5
 #define FA_E_INTERNAL  6
 #define FA_E_NOCUDA    7
+#define FA_E_NOMEM     8   /* host allocation failed */
 
 // "not an MSE reduction, skip the dB conversion"
 #define FA_PSNR_NONE (-1.0e300)

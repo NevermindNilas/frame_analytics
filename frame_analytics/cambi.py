@@ -485,12 +485,24 @@ def _resolve_dims(w: int, h: int, enc_width, enc_height):
     return ew, eh
 
 
+#: Frames per internal chunk = this many pixels / frame size (8 frames of 1080p).
+_CHUNK_PIXELS = 8 * 1920 * 1080
+
+
 def _score_frames(x: torch.Tensor, name: str, *, bit_depth, width, height,
                   enc_bitdepth, window_size, P, speedup_opt, backend) -> torch.Tensor:
     frames = _as_frames(x, name)
     bd = _resolve_bit_depth(frames, bit_depth)
     ebd = int(enc_bitdepth) if enc_bitdepth else bd
     n, h, w = frames.shape
+    step = max(1, _CHUNK_PIXELS // max(h * w, width * height))
+    if n > step:
+        # frames are independent: score a long clip in chunks of ~8 1080p
+        # frames so memory stays bounded
+        kw = dict(bit_depth=bd, width=width, height=height, enc_bitdepth=enc_bitdepth,
+                  window_size=window_size, P=P, speedup_opt=speedup_opt, backend=backend)
+        return torch.cat([_score_frames(frames[i:i + step, None], name, **kw)
+                          for i in range(0, n, step)])
     if width < _MIN_WIDTH_HEIGHT and height < _MIN_WIDTH_HEIGHT:
         raise ValueError(f"{name}: CAMBI needs a {_MIN_WIDTH_HEIGHT}-pixel side; "
                          f"working size is {width}x{height}")
@@ -614,6 +626,9 @@ def cambi_full_reference(
         sw, sh = w, h
     if (sw > ew and sh < eh) or (sw < ew and sh > eh):
         raise ValueError("src and enc resolutions must be ordered the same way in both axes")
+    if sw < ew or sh < eh:
+        raise ValueError(f"src {sw}x{sh} is smaller than the encode size {ew}x{eh}; "
+                         "libvmaf refuses that too")
     common = dict(bit_depth=bit_depth, enc_bitdepth=enc_bitdepth,
                   window_size=window_size, P=P, speedup_opt=high_res_speedup,
                   backend=backend)

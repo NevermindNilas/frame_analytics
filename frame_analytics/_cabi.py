@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -54,6 +55,7 @@ _STATUS_TEXT = {
     5: "invalid argument",
     6: "internal error",
     7: "no CUDA device",
+    8: "out of memory",
 }
 
 
@@ -407,6 +409,16 @@ def _build_cached(stem: str, sources: Sequence[Path],
     The stamp file holds a hash of the sources *and* the command line, so an
     edited kernel or a changed flag rebuilds and an unchanged one does not.
     """
+    # one build of a stem at a time per process: two threads building the
+    # same library would share its object directory (and its temp names)
+    with _BUILD_LOCKS.setdefault(stem, threading.Lock()):
+        return _build_cached_locked(stem, sources, make_cmd)
+
+
+_BUILD_LOCKS: dict = {}
+
+
+def _build_cached_locked(stem: str, sources: Sequence[Path], make_cmd) -> Path:
     root = build_root() / stem
     root.mkdir(parents=True, exist_ok=True)
     out = root / library_filename(stem)
@@ -422,14 +434,14 @@ def _build_cached(stem: str, sources: Sequence[Path],
 
     # build to a unique name and rename, so two interpreters racing on the same
     # cache cannot hand each other a half-written library
-    tmp = root / f".{os.getpid()}{library_filename(stem)}"
+    tmp = root / f".{os.getpid()}-{threading.get_ident()}{library_filename(stem)}"
     tmp_cmd = make_cmd(tmp, root)
     try:
         _run_build(tmp_cmd, root)
         os.replace(tmp, out)
         stamp_file.write_text(stamp_want)
     finally:
-        for junk in root.glob(f".{os.getpid()}*"):
+        for junk in root.glob(f".{os.getpid()}-{threading.get_ident()}*"):
             try:
                 junk.unlink()
             except OSError:

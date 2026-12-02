@@ -326,3 +326,34 @@ def test_vapoursynth_vmaf_with_video_features():
             assert a[k] == b[k]
         assert "xpsnr_y" in b and "cambi" in b
     assert any(p["motion2"] > 0 for p in mixed[1:])
+
+
+def test_xpsnr_stream_does_not_alias_a_reused_int32_buffer():
+    g = torch.Generator().manual_seed(11)
+    ref = torch.randint(0, 1024, (4, 1, 48, 64), generator=g, dtype=torch.int32)
+    dist = (ref + torch.randint(-8, 9, ref.shape, generator=g)).clamp(0, 1023)
+    want = fa.xpsnr(ref, dist, bit_depth=10, fps=50)["xpsnr_y"]
+    m = fa.XPSNR(bit_depth=10, fps=50)
+    rb, db = torch.empty_like(ref[:1]), torch.empty_like(dist[:1])
+    got = []
+    for i in range(4):
+        rb.copy_(ref[i:i + 1]); db.copy_(dist[i:i + 1])      # one reused decode buffer
+        got.append(m(rb, db)["xpsnr_y"])
+    assert torch.equal(torch.cat(got), want)
+
+
+def test_long_clips_are_chunked_with_identical_results(monkeypatch):
+    xmod = sys.modules["frame_analytics.xpsnr"]
+    cmod = sys.modules["frame_analytics.cambi"]
+    g = torch.Generator().manual_seed(12)
+    ref = torch.randint(0, 256, (5, 1, 240, 320), generator=g, dtype=torch.uint8)
+    dist = (ref.int() + torch.randint(-3, 4, ref.shape, generator=g)).clamp(0, 255).byte()
+    x1 = fa.xpsnr(ref, dist, fps=60, return_pooled=True)
+    c1 = fa.cambi(dist, reduction="none")
+    monkeypatch.setattr(xmod, "_CHUNK_PIXELS", 2 * 240 * 320)
+    monkeypatch.setattr(cmod, "_CHUNK_PIXELS", 2 * 240 * 320)
+    x2 = fa.xpsnr(ref, dist, fps=60, return_pooled=True)
+    assert x1.keys() == x2.keys()
+    for k in x1:
+        assert torch.equal(torch.as_tensor(x1[k]), torch.as_tensor(x2[k])), k
+    assert torch.equal(c1, fa.cambi(dist, reduction="none"))

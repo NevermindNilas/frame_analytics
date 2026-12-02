@@ -29,7 +29,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
+#include <new>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -39,6 +41,9 @@
 #endif
 
 #define FAV_ABI_VERSION 2
+#ifndef FA_E_NOMEM
+#define FA_E_NOMEM 8   // out of host memory (bad_alloc)
+#endif
 #define CAMBI_NUM_SCALES 5
 #define CAMBI_LUT_SIZE 4226
 #define CAMBI_MASK_FILTER 7
@@ -81,9 +86,19 @@ class Pool {
     }
     cv_.notify_all();
     work();
-    std::unique_lock<std::mutex> lk(m_);
-    done_.wait(lk, [&] { return pending_ == 0; });
-    job_ = nullptr;
+    std::exception_ptr err;
+    {
+      std::unique_lock<std::mutex> lk(m_);
+      done_.wait(lk, [&] { return pending_ == 0; });
+      job_ = nullptr;
+      err = err_;
+      err_ = nullptr;
+    }
+    // a task that threw (bad_alloc on a huge clip) must not reach a worker
+    // thread's top level -- that is std::terminate -- so it is carried here
+    // and rethrown on the calling thread, where the entry point turns it
+    // into a status code
+    if (err) std::rethrow_exception(err);
   }
 
  private:
@@ -91,7 +106,13 @@ class Pool {
     for (;;) {
       int i = next_.fetch_add(1);
       if (i >= njobs_) break;
-      (*job_)(i);
+      try {
+        (*job_)(i);
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (!err_) err_ = std::current_exception();
+        next_.store(njobs_);   // skip the rest of the job
+      }
     }
   }
   void start() {
@@ -125,6 +146,7 @@ class Pool {
   }
 
   std::mutex cfg_, m_;
+  std::exception_ptr err_;
   std::condition_variable cv_, done_;
   std::vector<std::thread> workers_;
   const std::function<void(int)>* job_ = nullptr;
@@ -458,97 +480,103 @@ FA_API int fav_cpu_cambi(const void* src, int dtype, int n, int in_h, int in_w,
                          int anti_dither, int window_size, int mask_index, int speedup,
                          int num_diffs, const int* tvi_adj, int vlt, const int* diff_weights,
                          int band_base, int band_size, double topk, double* scores) {
-  if (!src || !scores || !tvi_adj || !diff_weights) return FA_E_ARG;
-  if (n <= 0 || h <= 0 || w <= 0 || in_h <= 0 || in_w <= 0) return FA_E_SHAPE;
-  if (num_diffs < 1 || num_diffs > 32 || dtype < 0 || dtype > 2) return FA_E_ARG;
-  if (bit_depth < 1 || bit_depth > 16) return FA_E_ARG;
-  if (window_size < 1 || window_size * window_size >= CAMBI_LUT_SIZE) return FA_E_WINDOW;
-  if (band_size <= 0) return FA_E_ARG;
-  CambiParams P;
-  P.ws = window_size;
-  P.pad = window_size >> 1;
-  P.num_diffs = num_diffs;
-  P.vlt = vlt;
-  for (int d = 0; d < num_diffs; d++) {
-    P.tvi[d] = tvi_adj[d];
-    P.weights[d] = diff_weights[d];
-  }
-  P.band_base = band_base;
-  P.band_size = band_size;
-  P.topk = topk;
-
-  const size_t hw = (size_t)h * w;
-  const size_t in_hw = (size_t)in_h * in_w;
-  std::vector<uint16_t> im(hw * n);
-  std::vector<uint8_t> mk(hw * n);
-  std::vector<float> cv(hw * n);
-
-  Pool& pl = pool();
-  const int T = std::max(1, pl.threads());
-  std::atomic<int> bad{0};
-
-  pl.run(n, [&](int f) {
-    bool ok;
-    if (dtype == 0)
-      ok = preprocess((const uint8_t*)src + f * in_hw, in_h, in_w, bit_depth, &im[f * hw], h, w,
-                      iy, ix, anti_dither != 0);
-    else if (dtype == 1)
-      ok = preprocess((const uint16_t*)src + f * in_hw, in_h, in_w, bit_depth, &im[f * hw], h,
-                      w, iy, ix, anti_dither != 0);
-    else
-      ok = preprocess((const uint32_t*)src + f * in_hw, in_h, in_w, bit_depth, &im[f * hw], h,
-                      w, iy, ix, anti_dither != 0);
-    if (!ok) {
-      bad.store(1);
-      return;
+  try {
+    if (!src || !scores || !tvi_adj || !diff_weights) return FA_E_ARG;
+    if (n <= 0 || h <= 0 || w <= 0 || in_h <= 0 || in_w <= 0) return FA_E_SHAPE;
+    if (num_diffs < 1 || num_diffs > 32 || dtype < 0 || dtype > 2) return FA_E_ARG;
+    if (bit_depth < 1 || bit_depth > 16) return FA_E_ARG;
+    if (window_size < 1 || window_size * window_size >= CAMBI_LUT_SIZE) return FA_E_WINDOW;
+    if (band_size <= 0) return FA_E_ARG;
+    CambiParams P;
+    P.ws = window_size;
+    P.pad = window_size >> 1;
+    P.num_diffs = num_diffs;
+    P.vlt = vlt;
+    for (int d = 0; d < num_diffs; d++) {
+      P.tvi[d] = tvi_adj[d];
+      P.weights[d] = diff_weights[d];
     }
-    std::vector<uint32_t> sat;
-    spatial_mask(&im[f * hw], &mk[f * hw], h, w, mask_index, sat);
-  });
-  if (bad.load()) return FA_E_ARG;
-
-  // column tiles with ~256 KiB of histogram each, so it stays in L2
-  const int tile_w = std::max(64, std::min(w, (int)(131072 / std::max(1, P.band_size))));
-  int sw = w, sh = h;
-  for (int scale = 0; scale < CAMBI_NUM_SCALES; scale++) {
-    const bool dec = scale > 0 || speedup;
-    if (dec) {
-      sw = (sw + 1) >> 1;
-      sh = (sh + 1) >> 1;
-    }
+    P.band_base = band_base;
+    P.band_size = band_size;
+    P.topk = topk;
+  
+    const size_t hw = (size_t)h * w;
+    const size_t in_hw = (size_t)in_h * in_w;
+    std::vector<uint16_t> im(hw * n);
+    std::vector<uint8_t> mk(hw * n);
+    std::vector<float> cv(hw * n);
+  
+    Pool& pl = pool();
+    const int T = std::max(1, pl.threads());
+    std::atomic<int> bad{0};
+  
     pl.run(n, [&](int f) {
-      if (dec) {
-        decimate(&im[f * hw], w, sw, sh);
-        decimate(&mk[f * hw], w, sw, sh);
+      bool ok;
+      if (dtype == 0)
+        ok = preprocess((const uint8_t*)src + f * in_hw, in_h, in_w, bit_depth, &im[f * hw], h, w,
+                        iy, ix, anti_dither != 0);
+      else if (dtype == 1)
+        ok = preprocess((const uint16_t*)src + f * in_hw, in_h, in_w, bit_depth, &im[f * hw], h,
+                        w, iy, ix, anti_dither != 0);
+      else
+        ok = preprocess((const uint32_t*)src + f * in_hw, in_h, in_w, bit_depth, &im[f * hw], h,
+                        w, iy, ix, anti_dither != 0);
+      if (!ok) {
+        bad.store(1);
+        return;
       }
-      std::vector<uint16_t> buf;
-      filter_mode(&im[f * hw], w, sw, sh, buf);
+      std::vector<uint32_t> sat;
+      spatial_mask(&im[f * hw], &mk[f * hw], h, w, mask_index, sat);
     });
-    const int tiles = (sw + tile_w - 1) / tile_w;
-    const int tw = (sw + tiles - 1) / tiles;
-    // row bands only when frames x tiles cannot fill the pool; each band
-    // re-seeds a window's worth of rows, so none shorter than ~2 windows
-    int bands = std::max(1, (2 * T + n * tiles - 1) / (n * tiles));
-    bands = std::min(bands, std::max(1, sh / std::max(16, 2 * P.ws)));
-    const int rows = (sh + bands - 1) / bands;
-    pl.run(n * tiles * bands, [&](int task) {
-      const int f = task / (tiles * bands);
-      const int rem = task % (tiles * bands);
-      const int ti = rem / bands, bi = rem % bands;
-      const int r0 = bi * rows, r1 = std::min(sh, r0 + rows);
-      const int c0 = ti * tw, c1 = std::min(sw, c0 + tw);
-      if (r0 >= r1 || c0 >= c1) return;
-      thread_local std::vector<uint16_t> hist;
-      c_values_tile(&cv[f * hw], &im[f * hw], &mk[f * hw], w, sw, sh, r0, r1, c0, c1, P, hist);
-    });
-    pl.run(n, [&](int f) {
-      thread_local std::vector<uint32_t> cnt;
-      thread_local std::vector<float> cand;
-      scores[(size_t)f * CAMBI_NUM_SCALES + scale] =
-          pool_topk(&cv[f * hw], sw * sh, P.topk, cnt, cand);
-    });
+    if (bad.load()) return FA_E_ARG;
+  
+    // column tiles with ~256 KiB of histogram each, so it stays in L2
+    const int tile_w = std::max(64, std::min(w, (int)(131072 / std::max(1, P.band_size))));
+    int sw = w, sh = h;
+    for (int scale = 0; scale < CAMBI_NUM_SCALES; scale++) {
+      const bool dec = scale > 0 || speedup;
+      if (dec) {
+        sw = (sw + 1) >> 1;
+        sh = (sh + 1) >> 1;
+      }
+      pl.run(n, [&](int f) {
+        if (dec) {
+          decimate(&im[f * hw], w, sw, sh);
+          decimate(&mk[f * hw], w, sw, sh);
+        }
+        std::vector<uint16_t> buf;
+        filter_mode(&im[f * hw], w, sw, sh, buf);
+      });
+      const int tiles = (sw + tile_w - 1) / tile_w;
+      const int tw = (sw + tiles - 1) / tiles;
+      // row bands only when frames x tiles cannot fill the pool; each band
+      // re-seeds a window's worth of rows, so none shorter than ~2 windows
+      int bands = std::max(1, (2 * T + n * tiles - 1) / (n * tiles));
+      bands = std::min(bands, std::max(1, sh / std::max(16, 2 * P.ws)));
+      const int rows = (sh + bands - 1) / bands;
+      pl.run(n * tiles * bands, [&](int task) {
+        const int f = task / (tiles * bands);
+        const int rem = task % (tiles * bands);
+        const int ti = rem / bands, bi = rem % bands;
+        const int r0 = bi * rows, r1 = std::min(sh, r0 + rows);
+        const int c0 = ti * tw, c1 = std::min(sw, c0 + tw);
+        if (r0 >= r1 || c0 >= c1) return;
+        thread_local std::vector<uint16_t> hist;
+        c_values_tile(&cv[f * hw], &im[f * hw], &mk[f * hw], w, sw, sh, r0, r1, c0, c1, P, hist);
+      });
+      pl.run(n, [&](int f) {
+        thread_local std::vector<uint32_t> cnt;
+        thread_local std::vector<float> cand;
+        scores[(size_t)f * CAMBI_NUM_SCALES + scale] =
+            pool_topk(&cv[f * hw], sw * sh, P.topk, cnt, cand);
+      });
+    }
+    return FA_OK;
+  } catch (const std::bad_alloc&) {
+    return FA_E_NOMEM;
+  } catch (...) {
+    return FA_E_INTERNAL;
   }
-  return FA_OK;
 }
 
 }  // extern "C"
@@ -700,46 +728,58 @@ extern "C" {
 FA_API int fav_cpu_xpsnr_luma(const void* seq, const void* rec, int dtype, int n, int h, int w,
                               int b, int ds, int order, int temporal, int64_t* sa, int64_t* ta,
                               int64_t* sse) {
-  if (!seq || !rec || !sa || !ta || !sse) return FA_E_ARG;
-  if (n <= 0 || h <= 0 || w <= 0 || b < 4) return FA_E_SHAPE;
-  const int nby = (h + b - 1) / b;
-  const size_t nblk = (size_t)((w + b - 1) / b) * nby;
-  // one task per (frame, block row)
-  pool().run(n * nby, [&](int t) {
-    const int f = t / nby, j = t % nby;
-    if (dtype == 0)
-      xpsnr_block_row((const uint8_t*)seq, (const uint8_t*)rec, f, j, h, w, b, ds, order,
-                      temporal, sa + f * nblk, ta + f * nblk, sse + f * nblk);
-    else
-      xpsnr_block_row((const uint16_t*)seq, (const uint16_t*)rec, f, j, h, w, b, ds, order,
-                      temporal, sa + f * nblk, ta + f * nblk, sse + f * nblk);
-  });
-  return FA_OK;
+  try {
+    if (!seq || !rec || !sa || !ta || !sse) return FA_E_ARG;
+    if (n <= 0 || h <= 0 || w <= 0 || b < 4) return FA_E_SHAPE;
+    const int nby = (h + b - 1) / b;
+    const size_t nblk = (size_t)((w + b - 1) / b) * nby;
+    // one task per (frame, block row)
+    pool().run(n * nby, [&](int t) {
+      const int f = t / nby, j = t % nby;
+      if (dtype == 0)
+        xpsnr_block_row((const uint8_t*)seq, (const uint8_t*)rec, f, j, h, w, b, ds, order,
+                        temporal, sa + f * nblk, ta + f * nblk, sse + f * nblk);
+      else
+        xpsnr_block_row((const uint16_t*)seq, (const uint16_t*)rec, f, j, h, w, b, ds, order,
+                        temporal, sa + f * nblk, ta + f * nblk, sse + f * nblk);
+    });
+    return FA_OK;
+  } catch (const std::bad_alloc&) {
+    return FA_E_NOMEM;
+  } catch (...) {
+    return FA_E_INTERNAL;
+  }
 }
 
 // One chroma plane: org / rec (n, h, w); bx x by blocks in raster order ->
 // sse (n, nby * nbx) int64.
 FA_API int fav_cpu_xpsnr_sse(const void* org, const void* rec, int dtype, int n, int h, int w,
                              int bx, int by, int64_t* sse) {
-  if (!org || !rec || !sse) return FA_E_ARG;
-  if (n <= 0 || h <= 0 || w <= 0 || bx <= 0 || by <= 0) return FA_E_SHAPE;
-  const int nbx = (w + bx - 1) / bx, nby = (h + by - 1) / by;
-  const size_t hw = (size_t)h * w;
-  pool().run(n * nby, [&](int t) {
-    const int f = t / nby, j = t % nby;
-    for (int i = 0; i < nbx; i++) {
-        const int x = i * bx, y = j * by;
-        const int bw = std::min(bx, w - x), bh = std::min(by, h - y);
-        int64_t s;
-        if (dtype == 0)
-          s = sse_block((const uint8_t*)org + f * hw, (const uint8_t*)rec + f * hw, w, x, y, bw, bh);
-        else
-          s = sse_block((const uint16_t*)org + f * hw, (const uint16_t*)rec + f * hw, w, x, y,
-                        bw, bh);
-        sse[(size_t)f * nbx * nby + (size_t)j * nbx + i] = s;
-      }
-  });
-  return FA_OK;
+  try {
+    if (!org || !rec || !sse) return FA_E_ARG;
+    if (n <= 0 || h <= 0 || w <= 0 || bx <= 0 || by <= 0) return FA_E_SHAPE;
+    const int nbx = (w + bx - 1) / bx, nby = (h + by - 1) / by;
+    const size_t hw = (size_t)h * w;
+    pool().run(n * nby, [&](int t) {
+      const int f = t / nby, j = t % nby;
+      for (int i = 0; i < nbx; i++) {
+          const int x = i * bx, y = j * by;
+          const int bw = std::min(bx, w - x), bh = std::min(by, h - y);
+          int64_t s;
+          if (dtype == 0)
+            s = sse_block((const uint8_t*)org + f * hw, (const uint8_t*)rec + f * hw, w, x, y, bw, bh);
+          else
+            s = sse_block((const uint16_t*)org + f * hw, (const uint16_t*)rec + f * hw, w, x, y,
+                          bw, bh);
+          sse[(size_t)f * nbx * nby + (size_t)j * nbx + i] = s;
+        }
+    });
+    return FA_OK;
+  } catch (const std::bad_alloc&) {
+    return FA_E_NOMEM;
+  } catch (...) {
+    return FA_E_INTERNAL;
+  }
 }
 
 }  // extern "C"
@@ -1651,9 +1691,15 @@ extern "C" {
 // ADM with (glibc's is not correctly rounded, so a rounded double pow differs
 // in the last bit now and then).
 FA_API int fav_cpu_powf(const float* x, int n, float y, float* out) {
-  if ((!x || !out) && n > 0) return FA_E_ARG;
-  for (int i = 0; i < n; i++) out[i] = powf(x[i], y);
-  return FA_OK;
+  try {
+    if ((!x || !out) && n > 0) return FA_E_ARG;
+    for (int i = 0; i < n; i++) out[i] = powf(x[i], y);
+    return FA_OK;
+  } catch (const std::bad_alloc&) {
+    return FA_E_NOMEM;
+  } catch (...) {
+    return FA_E_INTERNAL;
+  }
 }
 
 // Host reciprocal estimate as a table, for the CUDA kernels.  Finds the
@@ -1728,276 +1774,282 @@ FA_API int fav_cpu_vmaf(const void* ref, const void* dist, int dtype, int n, int
                         const float* params, double vif_sigma_nsq, double adm_egl,
                         const float* prev_blur, float* blur_last, double* vif_out,
                         double* adm_out, double* sad_out) {
-  using namespace vmf;
-  const bool do_vif = flags & 1, do_adm = flags & 2, do_mot = flags & 4;
-  if (!ref || !params) return FA_E_ARG;
-  if ((do_vif || do_adm) && !dist) return FA_E_ARG;
-  if ((do_vif && !vif_out) || (do_adm && !adm_out) || (do_mot && !sad_out)) return FA_E_ARG;
-  if (n <= 0 || h < 16 || w < 16) return FA_E_SHAPE;
-  if (dtype < 0 || dtype > 4) return FA_E_DTYPE;
-  Prm P;
-  {
-    int o = 0;
-    const int fws[4] = {17, 9, 5, 3};
-    for (int s = 0; s < 4; s++) {
-      P.vfw[s] = fws[s];
-      for (int k = 0; k < fws[s]; k++) P.vf[s][k] = params[o++];
-    }
-    for (int k = 0; k < 5; k++) P.mf[k] = params[o++];
-    for (int k = 0; k < 4; k++) P.lo[k] = params[o++];
-    for (int k = 0; k < 4; k++) P.hi[k] = params[o++];
-    for (int s = 0; s < 4; s++) {
-      P.rf[s][0] = params[o++];
-      P.rf[s][1] = params[o++];
-    }
-    P.cos1 = params[o++];
-    P.adm_eps = params[o++];
-    P.vif_eps = params[o++];
-    P.smi = params[o++];
-    P.vif_egl_f = params[o++];
-    for (int k = 0; k < 9; k++) P.poly[k] = params[o++];
-  }
-  P.nsq = vif_sigma_nsq;
-  P.adm_egl = adm_egl;
-  P.egl_is_float = (double)(float)adm_egl == adm_egl;
-  P.exact = (flags & 8) != 0;
-  P.rcp = FAV_X86 && !(flags & 16);
-
-  Src sr{(const unsigned char*)ref, dtype, fstride, rstride, in_div, h, w};
-  Src sd{(const unsigned char*)dist, dtype, fstride, rstride, in_div, h, w};
-
-  Pool& pl = pool();
-  const int T = std::max(1, pl.threads());
-  auto band = [&](int rows) {  // rows per task, a multiple of 8
-    int b = (int)(((int64_t)rows * n + 3 * T - 1) / (3 * T));
-    b = (b + 7) & ~7;
-    return std::max(8, std::min(64, b));
-  };
-
-  // sizes
-  int vh[4], vw[4];
-  vh[0] = h;
-  vw[0] = w;
-  for (int s = 1; s < 4; s++) {
-    vh[s] = vh[s - 1] / 2;
-    vw[s] = vw[s - 1] / 2;
-  }
-  int ah[5], aw[5];  // ADM level inputs (0 = frame), ah[l+1] = band size of level l
-  ah[0] = h;
-  aw[0] = w;
-  for (int l = 1; l < 5; l++) {
-    ah[l] = (ah[l - 1] + 1) / 2;
-    aw[l] = (aw[l - 1] + 1) / 2;
-  }
-
-  // buffers
-  Buf vimg[4], vrows[4], aband[4], arows[4], blur, srows;
-  float* vimg_p[4] = {nullptr, nullptr, nullptr, nullptr};
-  size_t vimg_sz[4] = {0, 0, 0, 0};
-  double* vrow_p[4] = {nullptr, nullptr, nullptr, nullptr};
-  if (do_vif) {
-    for (int s = 0; s < 4; s++) {
-      if (s > 0) {
-        vimg_sz[s] = (size_t)vh[s] * vw[s] + 16;
-        vimg_p[s] = vimg[s].get(vimg_sz[s] * 2 * n);
-        for (int q = 0; q < 2 * n; q++)
-          std::fill(vimg_p[s] + q * vimg_sz[s] + (vimg_sz[s] - 16), vimg_p[s] + (q + 1) * vimg_sz[s],
-                    0.0f);
+  try {
+    using namespace vmf;
+    const bool do_vif = flags & 1, do_adm = flags & 2, do_mot = flags & 4;
+    if (!ref || !params) return FA_E_ARG;
+    if ((do_vif || do_adm) && !dist) return FA_E_ARG;
+    if ((do_vif && !vif_out) || (do_adm && !adm_out) || (do_mot && !sad_out)) return FA_E_ARG;
+    if (n <= 0 || h < 16 || w < 16) return FA_E_SHAPE;
+    if (dtype < 0 || dtype > 4) return FA_E_DTYPE;
+    Prm P;
+    {
+      int o = 0;
+      const int fws[4] = {17, 9, 5, 3};
+      for (int s = 0; s < 4; s++) {
+        P.vfw[s] = fws[s];
+        for (int k = 0; k < fws[s]; k++) P.vf[s][k] = params[o++];
       }
-      vrow_p[s] = (double*)vrows[s].get((size_t)n * vh[s] * 2 * 2);
-    }
-  }
-  float* aband_p[4] = {nullptr, nullptr, nullptr, nullptr};
-  size_t aband_sz[4] = {0, 0, 0, 0};
-  double* arow_p[4] = {nullptr, nullptr, nullptr, nullptr};
-  if (do_adm) {
-    for (int l = 0; l < 4; l++) {
-      aband_sz[l] = (size_t)ah[l + 1] * aw[l + 1] + 16;
-      aband_p[l] = aband[l].get(aband_sz[l] * 8 * n);
-      for (size_t q = 0; q < (size_t)8 * n; q++)
-        std::fill(aband_p[l] + q * aband_sz[l] + (aband_sz[l] - 16),
-                  aband_p[l] + (q + 1) * aband_sz[l], 0.0f);
-      arow_p[l] = (double*)arows[l].get((size_t)n * 6 * ah[l + 1] * 2);
-    }
-  }
-  const size_t fsz = (size_t)h * w + 16;
-  float* blur_p = nullptr;
-  double* srow_p = nullptr;
-  if (do_mot) {
-    blur_p = blur.get(fsz * n);
-    srow_p = (double*)srows.get((size_t)n * h * 2);
-  }
-  auto vim = [&](int s, int f, int img) {  // VIF image of scale s >= 1
-    return Img{vimg_p[s] + (size_t)(2 * f + img) * vimg_sz[s], vh[s], vw[s]};
-  };
-  auto bandp = [&](int l, int f, int img, int b) {  // b: 0 a, 1 v, 2 h, 3 d
-    return aband_p[l] + (size_t)((f * 2 + img) * 4 + b) * aband_sz[l];
-  };
-
-  std::vector<std::function<void()>> tasks;
-  auto run = [&]() {
-    pl.run((int)tasks.size(), [&](int i) { tasks[i](); });
-    tasks.clear();
-  };
-
-  auto add_vif_stats = [&](int s) {
-    const int rows = band(vh[s]);
-    for (int f = 0; f < n; f++)
-      for (int r0 = 0; r0 < vh[s]; r0 += rows) {
-        const int r1 = std::min(vh[s], r0 + rows);
-        tasks.push_back([&, s, f, r0, r1]() {
-          const Src* a = s == 0 ? &sr : nullptr;
-          const Src* b = s == 0 ? &sd : nullptr;
-          Img ir{}, id{};
-          if (s > 0) {
-            ir = vim(s, f, 0);
-            id = vim(s, f, 1);
-          }
-          double* rn = vrow_p[s] + (size_t)f * vh[s] * 2;
-          double* rd = rn + vh[s];
-          const float* filt = P.vf[s];
-          const Img* pr = s ? &ir : nullptr;
-          const Img* pd = s ? &id : nullptr;
-          switch (P.vfw[s]) {
-            case 17: vif_stats<17>(a, b, pr, pd, f, vh[s], vw[s], r0, r1, filt, P, rn, rd); break;
-            case 9: vif_stats<9>(a, b, pr, pd, f, vh[s], vw[s], r0, r1, filt, P, rn, rd); break;
-            case 5: vif_stats<5>(a, b, pr, pd, f, vh[s], vw[s], r0, r1, filt, P, rn, rd); break;
-            default: vif_stats<3>(a, b, pr, pd, f, vh[s], vw[s], r0, r1, filt, P, rn, rd); break;
-          }
-        });
+      for (int k = 0; k < 5; k++) P.mf[k] = params[o++];
+      for (int k = 0; k < 4; k++) P.lo[k] = params[o++];
+      for (int k = 0; k < 4; k++) P.hi[k] = params[o++];
+      for (int s = 0; s < 4; s++) {
+        P.rf[s][0] = params[o++];
+        P.rf[s][1] = params[o++];
       }
-  };
-  auto add_vif_down = [&](int s) {  // scale s -> s + 1, filter of scale s + 1
-    const int oh = vh[s + 1];
-    const int rows = band(oh);
-    for (int f = 0; f < n; f++)
-      for (int img = 0; img < 2; img++)
-        for (int o0 = 0; o0 < oh; o0 += rows) {
-          const int o1 = std::min(oh, o0 + rows);
-          tasks.push_back([&, s, f, img, o0, o1]() {
-            const Src* src = s == 0 ? (img ? &sd : &sr) : nullptr;
-            Img in{};
-            if (s > 0) in = vim(s, f, img);
-            const Img* pin = s ? &in : nullptr;
-            const Img out = vim(s + 1, f, img);
-            const float* filt = P.vf[s + 1];
-            switch (P.vfw[s + 1]) {
-              case 9: vif_down<9>(src, pin, f, vh[s], vw[s], o0, o1, filt, out); break;
-              case 5: vif_down<5>(src, pin, f, vh[s], vw[s], o0, o1, filt, out); break;
-              default: vif_down<3>(src, pin, f, vh[s], vw[s], o0, o1, filt, out); break;
+      P.cos1 = params[o++];
+      P.adm_eps = params[o++];
+      P.vif_eps = params[o++];
+      P.smi = params[o++];
+      P.vif_egl_f = params[o++];
+      for (int k = 0; k < 9; k++) P.poly[k] = params[o++];
+    }
+    P.nsq = vif_sigma_nsq;
+    P.adm_egl = adm_egl;
+    P.egl_is_float = (double)(float)adm_egl == adm_egl;
+    P.exact = (flags & 8) != 0;
+    P.rcp = FAV_X86 && !(flags & 16);
+  
+    Src sr{(const unsigned char*)ref, dtype, fstride, rstride, in_div, h, w};
+    Src sd{(const unsigned char*)dist, dtype, fstride, rstride, in_div, h, w};
+  
+    Pool& pl = pool();
+    const int T = std::max(1, pl.threads());
+    auto band = [&](int rows) {  // rows per task, a multiple of 8
+      int b = (int)(((int64_t)rows * n + 3 * T - 1) / (3 * T));
+      b = (b + 7) & ~7;
+      return std::max(8, std::min(64, b));
+    };
+  
+    // sizes
+    int vh[4], vw[4];
+    vh[0] = h;
+    vw[0] = w;
+    for (int s = 1; s < 4; s++) {
+      vh[s] = vh[s - 1] / 2;
+      vw[s] = vw[s - 1] / 2;
+    }
+    int ah[5], aw[5];  // ADM level inputs (0 = frame), ah[l+1] = band size of level l
+    ah[0] = h;
+    aw[0] = w;
+    for (int l = 1; l < 5; l++) {
+      ah[l] = (ah[l - 1] + 1) / 2;
+      aw[l] = (aw[l - 1] + 1) / 2;
+    }
+  
+    // buffers
+    Buf vimg[4], vrows[4], aband[4], arows[4], blur, srows;
+    float* vimg_p[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t vimg_sz[4] = {0, 0, 0, 0};
+    double* vrow_p[4] = {nullptr, nullptr, nullptr, nullptr};
+    if (do_vif) {
+      for (int s = 0; s < 4; s++) {
+        if (s > 0) {
+          vimg_sz[s] = (size_t)vh[s] * vw[s] + 16;
+          vimg_p[s] = vimg[s].get(vimg_sz[s] * 2 * n);
+          for (int q = 0; q < 2 * n; q++)
+            std::fill(vimg_p[s] + q * vimg_sz[s] + (vimg_sz[s] - 16), vimg_p[s] + (q + 1) * vimg_sz[s],
+                      0.0f);
+        }
+        vrow_p[s] = (double*)vrows[s].get((size_t)n * vh[s] * 2 * 2);
+      }
+    }
+    float* aband_p[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t aband_sz[4] = {0, 0, 0, 0};
+    double* arow_p[4] = {nullptr, nullptr, nullptr, nullptr};
+    if (do_adm) {
+      for (int l = 0; l < 4; l++) {
+        aband_sz[l] = (size_t)ah[l + 1] * aw[l + 1] + 16;
+        aband_p[l] = aband[l].get(aband_sz[l] * 8 * n);
+        for (size_t q = 0; q < (size_t)8 * n; q++)
+          std::fill(aband_p[l] + q * aband_sz[l] + (aband_sz[l] - 16),
+                    aband_p[l] + (q + 1) * aband_sz[l], 0.0f);
+        arow_p[l] = (double*)arows[l].get((size_t)n * 6 * ah[l + 1] * 2);
+      }
+    }
+    const size_t fsz = (size_t)h * w + 16;
+    float* blur_p = nullptr;
+    double* srow_p = nullptr;
+    if (do_mot) {
+      blur_p = blur.get(fsz * n);
+      srow_p = (double*)srows.get((size_t)n * h * 2);
+    }
+    auto vim = [&](int s, int f, int img) {  // VIF image of scale s >= 1
+      return Img{vimg_p[s] + (size_t)(2 * f + img) * vimg_sz[s], vh[s], vw[s]};
+    };
+    auto bandp = [&](int l, int f, int img, int b) {  // b: 0 a, 1 v, 2 h, 3 d
+      return aband_p[l] + (size_t)((f * 2 + img) * 4 + b) * aband_sz[l];
+    };
+  
+    std::vector<std::function<void()>> tasks;
+    auto run = [&]() {
+      pl.run((int)tasks.size(), [&](int i) { tasks[i](); });
+      tasks.clear();
+    };
+  
+    auto add_vif_stats = [&](int s) {
+      const int rows = band(vh[s]);
+      for (int f = 0; f < n; f++)
+        for (int r0 = 0; r0 < vh[s]; r0 += rows) {
+          const int r1 = std::min(vh[s], r0 + rows);
+          tasks.push_back([&, s, f, r0, r1]() {
+            const Src* a = s == 0 ? &sr : nullptr;
+            const Src* b = s == 0 ? &sd : nullptr;
+            Img ir{}, id{};
+            if (s > 0) {
+              ir = vim(s, f, 0);
+              id = vim(s, f, 1);
+            }
+            double* rn = vrow_p[s] + (size_t)f * vh[s] * 2;
+            double* rd = rn + vh[s];
+            const float* filt = P.vf[s];
+            const Img* pr = s ? &ir : nullptr;
+            const Img* pd = s ? &id : nullptr;
+            switch (P.vfw[s]) {
+              case 17: vif_stats<17>(a, b, pr, pd, f, vh[s], vw[s], r0, r1, filt, P, rn, rd); break;
+              case 9: vif_stats<9>(a, b, pr, pd, f, vh[s], vw[s], r0, r1, filt, P, rn, rd); break;
+              case 5: vif_stats<5>(a, b, pr, pd, f, vh[s], vw[s], r0, r1, filt, P, rn, rd); break;
+              default: vif_stats<3>(a, b, pr, pd, f, vh[s], vw[s], r0, r1, filt, P, rn, rd); break;
             }
           });
         }
-  };
-  auto add_dwt = [&](int l) {
-    const int oh = ah[l + 1];
-    const int rows = band(oh);
-    for (int f = 0; f < n; f++)
-      for (int img = 0; img < 2; img++)
-        for (int o0 = 0; o0 < oh; o0 += rows) {
-          const int o1 = std::min(oh, o0 + rows);
-          tasks.push_back([&, l, f, img, o0, o1]() {
-            const Src* src = l == 0 ? (img ? &sd : &sr) : nullptr;
-            Img in{};
-            if (l > 0) in = Img{bandp(l - 1, f, img, 0), ah[l], aw[l]};
-            dwt_rows(src, l ? &in : nullptr, f, ah[l], aw[l], o0, o1, P, bandp(l, f, img, 0),
-                     bandp(l, f, img, 1), bandp(l, f, img, 2), bandp(l, f, img, 3));
+    };
+    auto add_vif_down = [&](int s) {  // scale s -> s + 1, filter of scale s + 1
+      const int oh = vh[s + 1];
+      const int rows = band(oh);
+      for (int f = 0; f < n; f++)
+        for (int img = 0; img < 2; img++)
+          for (int o0 = 0; o0 < oh; o0 += rows) {
+            const int o1 = std::min(oh, o0 + rows);
+            tasks.push_back([&, s, f, img, o0, o1]() {
+              const Src* src = s == 0 ? (img ? &sd : &sr) : nullptr;
+              Img in{};
+              if (s > 0) in = vim(s, f, img);
+              const Img* pin = s ? &in : nullptr;
+              const Img out = vim(s + 1, f, img);
+              const float* filt = P.vf[s + 1];
+              switch (P.vfw[s + 1]) {
+                case 9: vif_down<9>(src, pin, f, vh[s], vw[s], o0, o1, filt, out); break;
+                case 5: vif_down<5>(src, pin, f, vh[s], vw[s], o0, o1, filt, out); break;
+                default: vif_down<3>(src, pin, f, vh[s], vw[s], o0, o1, filt, out); break;
+              }
+            });
+          }
+    };
+    auto add_dwt = [&](int l) {
+      const int oh = ah[l + 1];
+      const int rows = band(oh);
+      for (int f = 0; f < n; f++)
+        for (int img = 0; img < 2; img++)
+          for (int o0 = 0; o0 < oh; o0 += rows) {
+            const int o1 = std::min(oh, o0 + rows);
+            tasks.push_back([&, l, f, img, o0, o1]() {
+              const Src* src = l == 0 ? (img ? &sd : &sr) : nullptr;
+              Img in{};
+              if (l > 0) in = Img{bandp(l - 1, f, img, 0), ah[l], aw[l]};
+              dwt_rows(src, l ? &in : nullptr, f, ah[l], aw[l], o0, o1, P, bandp(l, f, img, 0),
+                       bandp(l, f, img, 1), bandp(l, f, img, 2), bandp(l, f, img, 3));
+            });
+          }
+    };
+    auto add_cm = [&](int l) {
+      const int hb = ah[l + 1], wb = aw[l + 1];
+      const int T0 = adm_border(hb);
+      const int B0 = hb - T0;
+      const int rows = band(B0 - T0);
+      for (int f = 0; f < n; f++)
+        for (int r0 = T0; r0 < B0; r0 += rows) {
+          const int r1 = std::min(B0, r0 + rows);
+          tasks.push_back([&, l, f, r0, r1, hb, wb]() {
+            const Bands o{bandp(l, f, 0, 0), bandp(l, f, 0, 1), bandp(l, f, 0, 2), bandp(l, f, 0, 3)};
+            const Bands t{bandp(l, f, 1, 0), bandp(l, f, 1, 1), bandp(l, f, 1, 2), bandp(l, f, 1, 3)};
+            adm_cm_rows(o, t, hb, wb, l, r0, r1, P, arow_p[l] + (size_t)f * 6 * hb);
           });
         }
-  };
-  auto add_cm = [&](int l) {
-    const int hb = ah[l + 1], wb = aw[l + 1];
-    const int T0 = adm_border(hb);
-    const int B0 = hb - T0;
-    const int rows = band(B0 - T0);
-    for (int f = 0; f < n; f++)
-      for (int r0 = T0; r0 < B0; r0 += rows) {
-        const int r1 = std::min(B0, r0 + rows);
-        tasks.push_back([&, l, f, r0, r1, hb, wb]() {
-          const Bands o{bandp(l, f, 0, 0), bandp(l, f, 0, 1), bandp(l, f, 0, 2), bandp(l, f, 0, 3)};
-          const Bands t{bandp(l, f, 1, 0), bandp(l, f, 1, 1), bandp(l, f, 1, 2), bandp(l, f, 1, 3)};
-          adm_cm_rows(o, t, hb, wb, l, r0, r1, P, arow_p[l] + (size_t)f * 6 * hb);
-        });
-      }
-  };
-
-  // stage 1: everything that reads the input
-  if (do_vif) {
-    add_vif_stats(0);
-    add_vif_down(0);
-  }
-  if (do_adm) add_dwt(0);
-  if (do_mot) {
-    const int rows = band(h);
-    for (int f = 0; f < n; f++)
-      for (int i0 = 0; i0 < h; i0 += rows) {
-        const int i1 = std::min(h, i0 + rows);
-        tasks.push_back([&, f, i0, i1]() { blur_rows(&sr, f, h, w, i0, i1, P.mf, blur_p + f * fsz); });
-      }
-  }
-  run();
-  // stage 2
-  if (do_vif) {
-    add_vif_stats(1);
-    add_vif_down(1);
-  }
-  if (do_adm) {
-    add_cm(0);
-    add_dwt(1);
-  }
-  if (do_mot) {
-    const int rows = band(h);
-    for (int f = 0; f < n; f++) {
-      if (f == 0 && !prev_blur) continue;
-      for (int i0 = 0; i0 < h; i0 += rows) {
-        const int i1 = std::min(h, i0 + rows);
-        tasks.push_back([&, f, i0, i1]() {
-          const float* a = f ? blur_p + (f - 1) * fsz : prev_blur;
-          sad_rows(a, blur_p + f * fsz, w, i0, i1, P.exact, srow_p + (size_t)f * h);
-        });
-      }
-    }
-  }
-  run();
-  // stages 3 and 4
-  for (int s = 2; s < 4; s++) {
+    };
+  
+    // stage 1: everything that reads the input
     if (do_vif) {
-      add_vif_stats(s);
-      if (s < 3) add_vif_down(s);
+      add_vif_stats(0);
+      add_vif_down(0);
+    }
+    if (do_adm) add_dwt(0);
+    if (do_mot) {
+      const int rows = band(h);
+      for (int f = 0; f < n; f++)
+        for (int i0 = 0; i0 < h; i0 += rows) {
+          const int i1 = std::min(h, i0 + rows);
+          tasks.push_back([&, f, i0, i1]() { blur_rows(&sr, f, h, w, i0, i1, P.mf, blur_p + f * fsz); });
+        }
+    }
+    run();
+    // stage 2
+    if (do_vif) {
+      add_vif_stats(1);
+      add_vif_down(1);
     }
     if (do_adm) {
-      add_cm(s - 1);
-      add_dwt(s);
+      add_cm(0);
+      add_dwt(1);
+    }
+    if (do_mot) {
+      const int rows = band(h);
+      for (int f = 0; f < n; f++) {
+        if (f == 0 && !prev_blur) continue;
+        for (int i0 = 0; i0 < h; i0 += rows) {
+          const int i1 = std::min(h, i0 + rows);
+          tasks.push_back([&, f, i0, i1]() {
+            const float* a = f ? blur_p + (f - 1) * fsz : prev_blur;
+            sad_rows(a, blur_p + f * fsz, w, i0, i1, P.exact, srow_p + (size_t)f * h);
+          });
+        }
+      }
     }
     run();
-  }
-  if (do_adm) {
-    add_cm(3);
-    run();
-  }
-
-  // the per-frame sums, top to bottom
-  for (int f = 0; f < n; f++) {
-    if (do_vif)
-      for (int s = 0; s < 4; s++) {
-        const double* rn = vrow_p[s] + (size_t)f * vh[s] * 2;
-        vif_out[(f * 4 + s) * 2 + 0] = sum_rows(rn, vh[s], P.exact);
-        vif_out[(f * 4 + s) * 2 + 1] = sum_rows(rn + vh[s], vh[s], P.exact);
+    // stages 3 and 4
+    for (int s = 2; s < 4; s++) {
+      if (do_vif) {
+        add_vif_stats(s);
+        if (s < 3) add_vif_down(s);
       }
-    if (do_adm)
-      for (int l = 0; l < 4; l++) {
-        const int hb = ah[l + 1];
-        const int T0 = adm_border(hb);
-        const double* rr = arow_p[l] + (size_t)f * 6 * hb;
-        for (int k = 0; k < 6; k++)
-          adm_out[(f * 4 + l) * 6 + k] = sum_rows(rr + (size_t)k * hb + T0, hb - 2 * T0, P.exact);
+      if (do_adm) {
+        add_cm(s - 1);
+        add_dwt(s);
       }
-    if (do_mot)
-      sad_out[f] = (f == 0 && !prev_blur) ? 0.0 : sum_rows(srow_p + (size_t)f * h, h, P.exact);
+      run();
+    }
+    if (do_adm) {
+      add_cm(3);
+      run();
+    }
+  
+    // the per-frame sums, top to bottom
+    for (int f = 0; f < n; f++) {
+      if (do_vif)
+        for (int s = 0; s < 4; s++) {
+          const double* rn = vrow_p[s] + (size_t)f * vh[s] * 2;
+          vif_out[(f * 4 + s) * 2 + 0] = sum_rows(rn, vh[s], P.exact);
+          vif_out[(f * 4 + s) * 2 + 1] = sum_rows(rn + vh[s], vh[s], P.exact);
+        }
+      if (do_adm)
+        for (int l = 0; l < 4; l++) {
+          const int hb = ah[l + 1];
+          const int T0 = adm_border(hb);
+          const double* rr = arow_p[l] + (size_t)f * 6 * hb;
+          for (int k = 0; k < 6; k++)
+            adm_out[(f * 4 + l) * 6 + k] = sum_rows(rr + (size_t)k * hb + T0, hb - 2 * T0, P.exact);
+        }
+      if (do_mot)
+        sad_out[f] = (f == 0 && !prev_blur) ? 0.0 : sum_rows(srow_p + (size_t)f * h, h, P.exact);
+    }
+    if (do_mot && blur_last)
+      std::memcpy(blur_last, blur_p + (n - 1) * fsz, sizeof(float) * (size_t)h * w);
+    return FA_OK;
+  } catch (const std::bad_alloc&) {
+    return FA_E_NOMEM;
+  } catch (...) {
+    return FA_E_INTERNAL;
   }
-  if (do_mot && blur_last)
-    std::memcpy(blur_last, blur_p + (n - 1) * fsz, sizeof(float) * (size_t)h * w);
-  return FA_OK;
 }
 
 }  // extern "C"
