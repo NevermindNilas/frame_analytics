@@ -68,6 +68,35 @@ def test_identity(dev, name, size, ident, direc):
         assert abs(got - 1.0) < 1e-4
 
 
+@pytest.mark.parametrize("compiled", [True, False])
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32, torch.float16])
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("name", ["ciede2000", "flip", "scielab"])
+def test_colour_identity_is_exactly_zero(name, dev, dtype, compiled, monkeypatch):
+    # Exactly 0, not "small": the fused paths compare per-image quantities
+    # that must come out of identical arithmetic for identical images (an
+    # FMA contracted on one side of a difference once gave ~2e-6 on CUDA).
+    from frame_analytics import functional
+
+    monkeypatch.setattr(functional, "_COMPILE_ENABLED", compiled)
+    fn = getattr(fa, name)
+    for shape in ((1, 3, 17, 23), (2, 3, 64, 64), (3, 3, 97, 131), (1, 3, 256, 320)):
+        g = torch.Generator().manual_seed(shape[-1])
+        x = torch.rand(shape, generator=g)
+        x = (x * 255).round().to(torch.uint8) if dtype == torch.uint8 else x.to(dtype)
+        x = x.to(dev)
+        for kw in ({}, {"reduction": "none"}, {"return_map": True}):
+            with torch.no_grad():
+                got = fn(x, x.clone(), **kw)
+            assert torch.count_nonzero(got) == 0, (shape, kw, float(got.abs().max()))
+        if dtype != torch.uint8:
+            y = x.float().clone().requires_grad_(True)
+            got = fn(x.float(), y)
+            assert float(got) == 0.0, (shape, "autograd", float(got))
+            got.backward()
+            assert torch.isfinite(y.grad).all()
+
+
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("name,size,ident,direc", CASES)
 def test_monotonic_noise(dev, name, size, ident, direc):

@@ -213,24 +213,31 @@ def _de00_fn(device):
     return _F._maybe_compile(_de00_planes, f"ciede2000:de00:{dts}", dynamic=True)
 
 
+def _lab_pair_demap(lab1, lab2, kL: float, kC: float, kH: float):
+    """Two ``(L, a, b)`` plane triples -> ``(N, 1, H, W)`` dE00 map."""
+    return _de00_planes(*lab1, *lab2, kL, kC, kH)
+
+
 def _rgb_pair_to_demap(x4, y4, inv_l: float, cr, cg, cb,
                        kL: float, kC: float, kH: float):
-    """Single fused RGB->Lab->dE region for the image path.
+    """RGB pair -> dE00 map, in two compiled regions.
 
-    The Lab planes stay separate: concatenating them (as ``srgb_to_lab``
-    returns) made Inductor materialise each image's Lab in its own kernels --
-    three extra full-frame passes, 80% of the CUDA forward once the dE00 block
-    itself ran in float32.
+    Each image's Lab is the output of one call of the same compiled kernel,
+    materialised before dE00 compares them. Inlined into the dE00 kernel as
+    two expression trees, Triton contracted ``a*b - c`` into an fma on one
+    side of a difference and not the other, and identical images stopped
+    scoring exactly 0; one call over the concatenated pair would put the two
+    images in different parts of the CPU vector loop (its scalar remainder's
+    pow can differ by an ulp). The Lab planes come back as a tuple: a
+    concatenated output makes Inductor compute each plane in its own kernel,
+    repeating the shared power/cube-root chain.
     """
-    L1, a1, b1 = _lab_planes(x4, inv_l, cr, cg, cb)
-    L2, a2, b2 = _lab_planes(y4, inv_l, cr, cg, cb)
-    return _de00_planes(L1, a1, b1, L2, a2, b2, kL, kC, kH)
-
-
-def _rgb_demap_fn(device):
-    dts = device.type if isinstance(device, torch.device) else str(device)
-    return _F._maybe_compile(_rgb_pair_to_demap, f"ciede2000:rgb_demap:{dts}",
-                             dynamic=True)
+    dts = x4.device.type
+    conv = _F._maybe_compile(_lab_planes, f"ciede2000:lab_planes:{dts}", dynamic=True)
+    lab1 = conv(x4, inv_l, cr, cg, cb)
+    lab2 = conv(y4, inv_l, cr, cg, cb)
+    return _F._maybe_compile(_lab_pair_demap, f"ciede2000:lab_pair_demap:{dts}",
+                             dynamic=True)(lab1, lab2, kL, kC, kH)
 
 
 def delta_e_00(
@@ -284,7 +291,7 @@ def ciede2000(
     wdt = _F._work_dtype(x4, dtype)
 
     with _F._no_autocast(x4):
-        dmap = _rgb_demap_fn(x4.device)(
+        dmap = _rgb_pair_to_demap(
             x4.to(wdt), y4.to(wdt), 1.0 / L, *_xyz_cols(x4.device, wdt),
             float(kL), float(kC), float(kH),
         )

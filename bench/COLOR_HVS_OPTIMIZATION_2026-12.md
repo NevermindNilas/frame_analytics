@@ -26,6 +26,80 @@ emulator plus Gradle/C++ builds for most of this work. They are paired and
 interleaved, decisions rest on the paired ratio, and absolute milliseconds
 are inflated and not comparable with the 2026-09 reports.
 
+## Identity fix, 2026-12-02 (supersedes the CUDA numbers below)
+
+The CIEDE2000, FLIP and S-CIELAB changes broke an invariant on CUDA: the
+same image as reference and distorted no longer scored exactly 0
+(`scielab(x, x)` ≈ 2e-6 for 64×64 float RGB, failing `test_identity`).
+A sweep over 5 shapes × uint8/float32/float16 × 3 seeds × {mean, none, map,
+autograd} found 165/165 non-zero S-CIELAB cases, 165/165 FLIP, 71/165
+CIEDE2000 on CUDA; 0.8.0 and the CPU paths were exactly 0.
+
+Cause: the fused tails computed both images' per-pixel quantities (Lab,
+Hunt-Lab, feature magnitudes) inside the kernel that differences them, as
+two expression trees. Triton compiles with FP contraction on, so
+`a*b - c` became an fma on one side of a difference and not the other
+(e.g. `a1 - a2` with `a = 500*(fx - fy)`). A second, rarer source showed
+up on CPU in a first fix attempt that ran the per-image region once over the
+`[ref; dist]` stack: Inductor's CPU vector loop ends in a scalar remainder
+whose `pow` can differ from the vectorised one by an ulp, so pixels of the
+two images falling in different parts of one loop could differ (1 of 45
+S-CIELAB CPU configurations).
+
+Fix (two rules, documented at the top of each fused section): per-image
+quantities are the *output* of a compiled region (materialised) before a
+second region differences them; on CPU those regions are called once per
+image (same loop for both), on CUDA once over the stack (Triton runs the
+same instructions for every element). Multi-plane results are returned as
+tuples: a concatenated output made Inductor recompute shared work per
+plane (S-CIELAB's Lab region re-ran all seven column filters per output,
+7.5 ms per image at 1080p, until the opponent sums got their own region).
+
+`tests/test_new_metrics.py::test_colour_identity_is_exactly_zero` asserts
+`count_nonzero == 0` for all three metrics on CPU and CUDA, compiled and
+eager, uint8/float32/float16, four shapes, mean/none/map and autograd. It
+fails on the pre-fix code (6 S-CIELAB/FLIP and 2 CIEDE2000 CUDA cases) and
+passes after (36/36). After the fix: CPU suites (new_metrics,
+new_metric_regressions, perf_regressions, vapoursynth, metrics) 177 passed,
+36 skipped; CUDA `test_new_metrics -k cuda` 62 passed, and
+regressions/perf_regressions/vapoursynth 157 passed (the environment-only
+VapourSynth subprocess test deselected, as before). Accuracy against float64 and the 0.8.0 modules is
+unchanged (`truth_quantiles` identical bands; `check_perf_metrics` CPU
+ciede2000/scielab 64/0, flip as before).
+
+Cost on CUDA, paired A/B, ratio fixed/pre-fix (95% CI) and fixed/0.8.0:
+
+| CUDA | fixed vs pre-fix | fixed vs 0.8.0 | fixed ms | peak MiB (fixed) |
+| --- | --- | --- | ---: | ---: |
+| ciede2000 256² fwd | 1.093 (1.091–1.722) | 0.367 | 0.247–0.416 | 2.2 |
+| ciede2000 256² fwd+bwd | 1.363 (1.312–1.399) | 0.916 | 0.364 | 3.0 |
+| ciede2000 1080p fwd | ~1.25 (pre-fix 0.43 ms) | 0.157 (0.155–0.159) | 0.537 | 71.5 |
+| ciede2000 1080p fwd+bwd | 1.068 (1.067–1.106) | 0.099 | 1.250 | 95.8 |
+| ciede2000 4×512² fwd | 1.172 (1.171–1.214) | 0.194 | 0.393 | 36.0 |
+| ciede2000 4×512² fwd+bwd | 1.054 (1.053–1.057) | 0.125 | 0.841 | 48.0 |
+| flip 256² fwd | 1.285 (0.980–1.305) | 0.305 | 0.237 | 7.0 |
+| flip 256² fwd+bwd | 1.298 (0.964–1.312) | 0.404 | 1.097 | 15.1 |
+| flip 1080p fwd | 0.800 (0.796–0.801) | 0.259 | 2.269 | 216.5 |
+| flip 1080p fwd+bwd | 0.936 (0.935–0.943) | 0.420 | 9.902 | 475.9 |
+| flip 4×512² fwd | 0.867 (0.865–0.877) | 0.282 | 1.260 | 110.2 |
+| flip 4×512² fwd+bwd | 0.873 (0.873–0.874) | 0.432 | 5.267 | 240.2 |
+| scielab 256² fwd | 1.346 (1.008–1.370) | 0.744 | 0.260 | 5.7 |
+| scielab 256² fwd+bwd | 1.362 (1.028–1.384) | 0.614 | 0.781 | 11.5 |
+| scielab 1080p fwd | 0.989 (0.986–0.990) | 0.539 | 3.164 | 164.0 |
+| scielab 1080p fwd+bwd | 1.038 (1.037–1.040) | 0.681 | 9.375 | 327.3 |
+| scielab 4×512² fwd | 0.993 (0.988–0.995) | 0.536 | 1.671 | 86.7 |
+| scielab 4×512² fwd+bwd | 1.039 (1.038–1.042) | 0.667 | 5.022 | 173.0 |
+
+The fix costs speed where launches dominate (256², +0.05–0.1 ms: extra
+regions) and on CIEDE2000 (Lab now written and re-read: +0.1 ms at 1080p);
+FLIP at large sizes got faster (tuple outputs fuse better than the old single
+tail). Every row is still well ahead of 0.8.0. The ciede2000 1080p fwd
+fixed-vs-pre-fix pair was hit by outside GPU load in both runs (both arms
+~10 ms); the ~1.25 above is from the clean fixed-vs-0.8.0 run (0.537 ms)
+against the pre-fix final run (0.427 ms). The tables below are the pre-fix
+measurements; CPU numbers were not re-measured (the CPU tails were already
+exact; their per-image calls add two small launches).
+
 ## Kept changes
 
 ### CIEDE2000 (`62bf292`)

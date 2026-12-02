@@ -294,9 +294,11 @@ def _finish(dc: torch.Tensor, df: torch.Tensor) -> torch.Tensor:
 #   rows    7 row filters  ``[A, RG, BY1, BY2, Y*d_edge, Y*d_point, Y*g]``,
 #   cols    8 column filters ``[A, RG, BY1, BY2, rows_de*g, rows_dp*g,
 #           rows_g*d_edge, rows_g*d_point]``,
-#   tail    colour back-transform, Hunt/HyAB, feature magnitudes and remap
-#           (one compiled region, plane arithmetic: no concatenation, no 3x3
-#           GEMM, so nothing splits the fusion); the float64 pooling follows.
+#   tail    colour back-transform, Hunt-Lab and feature magnitudes of each
+#           image (one compiled region with the column stage, plane
+#           arithmetic: no 3x3 GEMM to split the fusion), then HyAB, feature
+#           difference and remap (a second region; see "Identical inputs"
+#           below for why they are two); the float64 pooling follows.
 #
 # Compiled on CUDA, the filters are shifted multiply-adds in their own
 # regions (see _filt). Otherwise -- CPU, compile off, or any eager fallback --
@@ -306,6 +308,20 @@ def _finish(dc: torch.Tensor, df: torch.Tensor) -> torch.Tensor:
 # contains every smaller one and zero taps add exact zeros, so every output is
 # the per-filter path's sum (float rounding only from summation order).
 # --------------------------------------------------------------------------- #
+
+# Identical inputs score exactly 0, which takes two rules here:
+# * every per-image quantity the two images are compared on comes out of
+#   the same compiled kernel run the same way for each image -- on CPU,
+#   Inductor's vector loop ends in a scalar remainder whose pow/cbrt can
+#   differ from the vectorised ones by an ulp, so wherever the two images
+#   would land in different parts of one loop, the region is called once per
+#   image instead of once on the ``[ref; dist]`` stack (CUDA kernels run the
+#   same instructions for every element, so one call over the stack is safe
+#   there);
+# * those quantities are materialised (a compiled region's output) before
+#   they are differenced: inlined as two expression trees into one kernel,
+#   Triton contracts ``a*b - c`` into an fma on one side of a difference and
+#   not the other (measured ~2e-6 for identical 64x64 images).
 
 #: Front planes feeding each row filter, and row outputs feeding each column
 #: filter (see the layout above).
@@ -401,12 +417,16 @@ def _rows_stage(st: torch.Tensor, krows: torch.Tensor, spans: tuple) -> torch.Te
     return _filt(st, krows, _ROW_SRC, spans, -1, True)
 
 
-def _fused_tail_planes(f, n: int, inv_mat, white, mat, inv_w, m0: float, m1: float,
-                       mtot: float, eps: float):
-    """Eight filtered planes -> ``(N, 1, H, W)`` error map, working dtype.
+def _stack_features(f, inv_mat, white, mat, inv_w, m0: float, m1: float,
+                    mtot: float):
+    """Eight filtered planes of one image batch -> five ``(B, 1, H, W)``
+    planes: Hunt-adjusted Lab and the edge / point magnitudes.
 
-    The arithmetic of ``_back_matrix_input``, ``_lab_hunt`` and the HyAB /
-    feature / remap steps of :func:`flip`, written per plane.
+    The arithmetic of ``_filter_channel``'s BY mix, ``_back_matrix_input``,
+    ``_lab_hunt`` and ``_feature_mag``'s magnitude, written per plane.
+    Returned, not differenced here (see "Identical inputs" above). The planes are returned as a tuple, not
+    concatenated: a concatenated output makes Inductor compute each plane in
+    its own kernel, repeating the shared power/cube-root chain.
     """
     by = (m0 * f[2] + m1 * f[3]) / mtot
     yv = (f[0] + 16.0) / 116.0
@@ -426,22 +446,29 @@ def _fused_tail_planes(f, n: int, inv_mat, white, mat, inv_w, m0: float, m1: flo
     hunt = 0.01 * Lv
     av = hunt * (500.0 * (fl[0] - fl[1]))
     bv = hunt * (200.0 * (fl[1] - fl[2]))
-    dL, da, db = Lv[:n] - Lv[n:], av[:n] - av[n:], bv[:n] - bv[n:]
-    hyab = dL.abs() + _F._safe_sqrt(((da ** 2) + (db ** 2)).clamp_min(eps))
-    dc = _epilogue(_F._safe_positive_power(hyab, _QC), _CMAX_QC, _PC, _PT)
     edge = _F._safe_sqrt(f[4] * f[4] + f[6] * f[6])
     point = _F._safe_sqrt(f[5] * f[5] + f[7] * f[7])
-    df = torch.maximum((edge[:n] - edge[n:]).abs(), (point[n:] - point[:n]).abs())
+    return Lv, av, bv, edge, point
+
+
+def _pair_error(s1, s2, eps: float) -> torch.Tensor:
+    """Two five-plane feature tuples -> ``(N, 1, H, W)`` error map: the
+    HyAB / feature / remap steps of :func:`flip`; exactly 0 where they are
+    equal."""
+    hyab = (s1[0] - s2[0]).abs() + _F._safe_sqrt(
+        (((s1[1] - s2[1]) ** 2) + ((s1[2] - s2[2]) ** 2)).clamp_min(eps))
+    dc = _epilogue(_F._safe_positive_power(hyab, _QC), _CMAX_QC, _PC, _PT)
+    df = torch.maximum((s1[3] - s2[3]).abs(), (s2[4] - s1[4]).abs())
     if eps:
         df = df.clamp_min(eps)
     df = _F._safe_positive_power(0.7071067811865476 * df, _QF)
     return _finish(dc, df)
 
 
-def _cols_tail(rows_out, kcols, spans: tuple, n: int, inv_mat, white, mat, inv_w,
-               m0: float, m1: float, mtot: float, eps: float):
-    return _fused_tail_planes(_filt(rows_out, kcols, _COL_SRC, spans, -2, False), n,
-                              inv_mat, white, mat, inv_w, m0, m1, mtot, eps)
+def _cols_features(rows_out, kcols, spans: tuple, inv_mat, white, mat, inv_w,
+                   m0: float, m1: float, mtot: float):
+    return _stack_features(_filt(rows_out, kcols, _COL_SRC, spans, -2, False),
+                           inv_mat, white, mat, inv_w, m0, m1, mtot)
 
 
 def _dw(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -479,7 +506,7 @@ def _flip_fused(x4, y4, L: float, ppdv: float, wdt, gain: float, eps: float,
     mat, inv_mat, iw, wht = _mats(dev, wdt)
     n = x4.shape[0]
     eps = float(eps)
-    both = torch.cat([x4.to(wdt), y4.to(wdt)], dim=0)
+    xw, yw = x4.to(wdt), y4.to(wdt)
     shifts = _FUSE_SHIFTS.get(dts, False)
     front = _dyn(_fused_front, "fused_front", dts)
     # With shifts, three compiled regions rather than one: inside a single
@@ -488,20 +515,27 @@ def _flip_fused(x4, y4, L: float, ppdv: float, wdt, gain: float, eps: float,
     # CUDA forward). The boundaries materialise each stage once. Without
     # shifts the filters are convolutions and stay outside compiled regions.
     rstage = _dyn(_rows_stage, "rows", dts) if shifts else _rows_stage
-    with _F._no_autocast(both):
+    with _F._no_autocast(xw):
         # Each stage is dropped as soon as the next exists (peak memory).
-        st = front(both, L, mat, iw, gain, R)
-        del both
+        if dts == "cuda":
+            st = front(torch.cat([xw, yw], dim=0), L, mat, iw, gain, R)
+        else:   # one call per image: see "Identical inputs" above
+            st = torch.cat([front(xw, L, mat, iw, gain, R),
+                            front(yw, L, mat, iw, gain, R)], dim=0)
+        del xw, yw
         r = rstage(st, rows, rsp)
         del st
-        if shifts:
-            err = _dyn(_cols_tail, "cols_tail", dts)(
-                r, cols, csp, n, inv_mat, wht, mat, iw, m0, m1, mtot, eps)
+        if shifts:   # CUDA: one call over the stack is uniform (see above)
+            fs = _dyn(_cols_features, "cols_features", dts)(
+                r, cols, csp, inv_mat, wht, mat, iw, m0, m1, mtot)
+            f1, f2 = [p[:n] for p in fs], [p[n:] for p in fs]
         else:
             f = _filt(r, cols, _COL_SRC, csp, -2, False)
             del r
-            err = _dyn(_fused_tail_planes, "tail", dts)(
-                f, n, inv_mat, wht, mat, iw, m0, m1, mtot, eps)
+            sf = _dyn(_stack_features, "features", dts)
+            f1 = sf([p[:n] for p in f], inv_mat, wht, mat, iw, m0, m1, mtot)
+            f2 = sf([p[n:] for p in f], inv_mat, wht, mat, iw, m0, m1, mtot)
+        err = _dyn(_pair_error, "pair_error", dts)(f1, f2, eps)
     if return_map:
         return err.to(torch.float64)
     return err.mean(dim=(1, 2, 3), dtype=torch.float64)
