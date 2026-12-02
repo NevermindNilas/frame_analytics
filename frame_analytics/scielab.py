@@ -244,10 +244,12 @@ def _epi_lab_mean(f1, f2, Minv, white):
 # row stage and one column stage apply the seven 1-D kernels (one per
 # component: three for the achromatic channel, two each for RG and BY at the
 # default table), each zero-extended to the widest support (a width-1 delta
-# becomes a centred unit tap); one compiled epilogue forms the weighted
-# component sums, XYZ, Lab and delta-E (the float64 pooling follows, eager).
-# The reflect pad of the
-# larger radius starts with every smaller one and zero taps add exact zeros,
+# becomes a centred unit tap); one compiled region forms the weighted
+# component sums, XYZ and Lab of each image, a second the delta-E (see
+# "Identical inputs" below for why they are two), and the float64 pooling
+# follows, eager.
+# The reflect pad of the larger radius starts with every smaller one and zero
+# taps add exact zeros,
 # so each component is the per-component ``_separable_crop`` sum (float
 # rounding only from summation order).
 #
@@ -255,6 +257,20 @@ def _epi_lab_mean(f1, f2, Minv, white):
 # regions (see _filt). Otherwise -- CPU, compile off, or any eager fallback --
 # they are depthwise convolutions over a component-expanded stack (oneDNN
 # channels-last on CPU), and only the pointwise front and tail are compiled.
+#
+# Identical inputs score exactly 0, which takes two rules here:
+# * every per-image quantity the two images are compared on comes out of
+#   the same compiled kernel run the same way for each image -- on CPU,
+#   Inductor's vector loop ends in a scalar remainder whose pow/cbrt can
+#   differ from the vectorised ones by an ulp, so wherever the two images
+#   would land in different parts of one loop, the region is called once per
+#   image instead of once on the ``[ref; dist]`` stack (CUDA kernels run the
+#   same instructions for every element, so one call over the stack is safe
+#   there);
+# * those quantities are materialised (a compiled region's output) before
+#   they are differenced: inlined as two expression trees into one kernel,
+#   Triton contracts ``a*b - c`` into an fma on one side of a difference and
+#   not the other (measured ~2e-6 for identical 64x64 images).
 # --------------------------------------------------------------------------- #
 
 @torch.inference_mode(False)
@@ -348,12 +364,9 @@ def _rows_stage(st: torch.Tensor, bank: torch.Tensor, src: tuple,
     return _filt(st, bank, src, spans, -1, True)
 
 
-def _tail_planes(comps, n: int, src: tuple, wts: tuple, Minv, white):
-    """Filtered component planes -> ``(N, 1, H, W)`` delta-E map.
-
-    The arithmetic of ``_filter_stacked``'s accumulation, ``_labs_of_pair``,
-    ``_to_lab`` and ``_delta_map``, written per plane.
-    """
+def _opp_sum(comps, src: tuple, wts: tuple):
+    """Filtered component planes -> the three CSF-filtered opponent planes
+    (``_filter_stacked``'s weighted accumulation, same order)."""
     opp = []
     for c in range(3):
         acc = None
@@ -363,24 +376,37 @@ def _tail_planes(comps, n: int, src: tuple, wts: tuple, Minv, white):
             term = wt * comps[i]
             acc = term if acc is None else acc + term
         opp.append(acc)
+    return tuple(opp)
+
+
+def _opp_lab(opp, Minv, white):
+    """Filtered opponent planes of one image batch -> CIELab ``(L, a, b)``
+    planes (``_labs_of_pair`` and ``_to_lab``, per plane). Returned, not
+    differenced here (see "Identical inputs" above).
+
+    Its own region, apart from the column filters: in one region, each of
+    the three Lab outputs re-ran all seven 29-tap column filters (7.5 ms per
+    image at 1080p instead of ~0.3).
+    """
     thr = 0.008856
-    labs = []
-    for h in (slice(0, n), slice(n, None)):
-        o = [p[h] for p in opp]
-        t = [((Minv[i, 0] * o[0] + Minv[i, 1] * o[1] + Minv[i, 2] * o[2])
-              / white[i]).clamp_min(0.0) for i in range(3)]
-        f = [torch.where(ti > thr, ti.clamp_min(thr).pow(1.0 / 3.0),
-                         7.787 * ti + 16.0 / 116.0) for ti in t]
-        Lv = torch.where(t[1] > thr, 116.0 * f[1] - 16.0, 903.3 * t[1])
-        labs.append((Lv, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])))
-    (L1, a1, b1), (L2, a2, b2) = labs
-    return _F._safe_sqrt((L1 - L2).pow(2) + (a1 - a2).pow(2) + (b1 - b2).pow(2))
+    t = [((Minv[i, 0] * opp[0] + Minv[i, 1] * opp[1] + Minv[i, 2] * opp[2])
+          / white[i]).clamp_min(0.0) for i in range(3)]
+    f = [torch.where(ti > thr, ti.clamp_min(thr).pow(1.0 / 3.0),
+                     7.787 * ti + 16.0 / 116.0) for ti in t]
+    Lv = torch.where(t[1] > thr, 116.0 * f[1] - 16.0, 903.3 * t[1])
+    return Lv, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])
 
 
-def _cols_tail(rows_out, bank, spans: tuple, n: int, src: tuple, wts: tuple, Minv,
-               white):
+def _lab_delta(lab1, lab2) -> torch.Tensor:
+    """Two ``(L, a, b)`` plane triples -> ``(N, 1, H, W)`` CIE76 delta-E map
+    (``_delta_map``'s sum order); exactly 0 where they are equal."""
+    return _F._safe_sqrt((lab1[0] - lab2[0]).pow(2) + (lab1[1] - lab2[1]).pow(2)
+                         + (lab1[2] - lab2[2]).pow(2))
+
+
+def _cols_opp(rows_out, bank, spans: tuple, src: tuple, wts: tuple):
     comps = _filt(rows_out, bank, tuple(range(bank.shape[0])), spans, -2, False)
-    return _tail_planes(comps, n, src, wts, Minv, white)
+    return _opp_sum(comps, src, wts)
 
 
 def _dw(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -411,26 +437,36 @@ def _scielab_fused(x4, y4, L: float, ppd: float, wdt, S, O, Minv, white, mode: i
     dts = dev.type
     n, _, h, w = x4.shape
     bank, P, src, wts, spans = _fused_banks(ppd, h, w, wdt, dev)
-    both = torch.cat([x4, y4], dim=0).to(wdt)
     shifts = _FUSE_SHIFTS.get(dts, False)
     front = _dyn(_fused_front, "fused_front", dts)
+    xw, yw = x4.to(wdt), y4.to(wdt)
     # With shifts, the row stage is its own compiled region: inside one graph
     # Inductor would inline the front into every tap. Without, the filters
     # are convolutions and stay outside compiled regions.
     rstage = _dyn(_rows_stage, "rows", dts) if shifts else _rows_stage
-    with _F._no_autocast(both):
+    with _F._no_autocast(xw):
         # Each stage is dropped as soon as the next exists (peak memory).
-        st = front(both, L, S, O, P)
-        del both
+        if dts == "cuda":
+            st = front(torch.cat([xw, yw], dim=0), L, S, O, P)
+        else:   # one call per image: see "Identical inputs" above
+            st = torch.cat([front(xw, L, S, O, P), front(yw, L, S, O, P)], dim=0)
+        del xw, yw
         r = rstage(st, bank, src, spans)
         del st
+        lab = _dyn(_opp_lab, "lab", dts)
         if shifts:
-            d = _dyn(_cols_tail, "cols_tail", dts)(r, bank, spans, n, src, wts, Minv,
-                                                   white)
-        else:
+            # CUDA: one call over the stack is uniform (see above)
+            opp = _dyn(_cols_opp, "cols_opp", dts)(r, bank, spans, src, wts)
+            del r
+            labs = lab(opp, Minv, white)
+            lab1, lab2 = [p[:n] for p in labs], [p[n:] for p in labs]
+        else:   # per image from here on (CPU: see "Identical inputs" above)
             comps = _filt(r, bank, tuple(range(bank.shape[0])), spans, -2, False)
             del r
-            d = _dyn(_tail_planes, "tail", dts)(comps, n, src, wts, Minv, white)
+            osum = _dyn(_opp_sum, "opp", dts)
+            lab1 = lab(osum([c[:n] for c in comps], src, wts), Minv, white)
+            lab2 = lab(osum([c[n:] for c in comps], src, wts), Minv, white)
+        d = _dyn(_lab_delta, "delta", dts)(lab1, lab2)
     if mode == 0:
         return d
     if mode == 1:
