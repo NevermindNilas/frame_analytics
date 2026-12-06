@@ -1,8 +1,11 @@
 # frame_analytics
 
-Image and video quality metrics for PyTorch — CPU and CUDA — at float64-reference
-accuracy. Fused kernels for forward and backward, so the same code works as an
-evaluation metric and as a training loss.
+Thirty image and video quality metrics for PyTorch — CPU and CUDA — at
+float64-reference accuracy: the pixel and structural classics, the perceptual
+and colour metrics the IQA literature reports, LPIPS and SSIMULACRA 2, and
+libvmaf's VMAF and CAMBI and ffmpeg's XPSNR reproduced bit for bit. Fused
+kernels for forward and backward, so the same code works as an evaluation
+metric and as a training loss. [The full list is below](#metrics).
 
 ```bash
 pip install frame-analytics        # uses the torch you already have
@@ -27,16 +30,85 @@ fa.gmsd(a, b, data_range=255.0)      # Xue et al. 2014
 fa.lpips(a, b, data_range=255.0)     # Zhang et al. 2018, weights included
 fa.ssimulacra2(a, b, data_range=255.0)   # Sneyers 2022/2023, libjxl's metric
 fa.l1(a, b); fa.charbonnier(a, b); fa.huber(a, b)
+fa.vifp(a, b); fa.fsim(a, b); fa.haarpsi(a, b); fa.ciede2000(a, b)   # ...and the rest of the table
 
 fa.ssim(a, b, reduction="none")      # per-image, (8,)
 fa.ssim(a, b, return_map=True)       # (8, 3, 1070, 1910)
 
 # the convention the super-resolution literature reports
 fa.psnr(a, b, data_range=255.0, luma="matlab", crop_border=4)
+
+# video metrics take a clip, N = time
+fa.vmaf(ref_y, dist_y)                       # libvmaf float VMAF, luma planes
+fa.cambi(dist_y, bit_depth=10)               # libvmaf banding index, no reference
+fa.xpsnr(ref_yuv, dist_yuv, fps=24)          # ffmpeg's XPSNR, per plane
 ```
 
 Accepts `(H,W)` / `(C,H,W)` / `(N,C,H,W)`, uint8 through float64. uint8 stays
 uint8 into the kernel — 2 bytes/pixel of bandwidth instead of 8.
+
+## Metrics
+
+Every image metric is `fa.<name>(x, y, ...)`, with the reference (original)
+first, on CPU and CUDA, from uint8 through float64, and differentiable. Each has
+a module form too (`fa.SSIM(...)`), most with a `.loss()`. ↑ higher is better,
+↓ lower is better.
+
+| metric | function | module | score | notes |
+|---|---|---|---|---|
+| **Pixel** | | | | |
+| MSE | `mse` | `MSE` | ↓ 0 = identical | float64 accumulation; exact for uint8 |
+| PSNR | `psnr` | `PSNR` | ↑ dB, ∞ = identical | `eps=` for a finite value on identical pairs |
+| L1 | `l1` | `L1` | ↓ 0 | |
+| Charbonnier | `charbonnier` | `Charbonnier` | ↓ `eps` | mean √(d² + ε²) |
+| Huber | `huber` | `Huber` | ↓ 0 | matches `torch.nn.HuberLoss` |
+| **Structural** | | | | |
+| SSIM | `ssim` | `SSIM` | ↑ 1 | Wang et al. 2004, `ssim_index.m` exactly; fused kernel + backward |
+| MS-SSIM | `ms_ssim` | `MSSSIM` | ↑ 1 | Wang et al. 2003; fused kernel + backward |
+| IW-SSIM | `iw_ssim` | `IWSSIM` | ↑ 1 | Wang & Li 2011, full GSM information weighting; ≥ 176 px a side |
+| DSS | `dss` | `DSS` | ↑ 0–1 | Balanov et al. 2015, 8×8 DCT subbands |
+| **Gradient and feature** | | | | |
+| GMSD | `gmsd` | `GMSD` | ↓ 0 | Xue et al. 2014; fused kernel + backward |
+| GMS | `gms` | — | ↑ 1 | mean of GMSD's similarity map |
+| MS-GMSD | `ms_gmsd` | `MS_GMSD` | ↓ 0 | Zhang et al. 2017 |
+| MDSI | `mdsi` | `MDSI` | ↓ 0 | Nafchi et al. 2016, gradient + chromaticity |
+| FSIM / FSIMc | `fsim`, `fsimc` | `FSIM` | ↑ 1 | Zhang et al. 2011, phase congruency; `chromatic=True` is FSIMc |
+| SR-SIM / SR-SIMc | `srsim`, `srsimc` | `SRSIM` | ↑ 1 | Zhang & Li 2012, spectral-residual saliency |
+| VSI | `vsi` | `VSI` | ↑ 1 | Zhang, Shen & Li 2014, SDSP saliency (`sdsp_saliency`) |
+| HaarPSI | `haarpsi` | `HAARPSI` | ↑ 1 | Reisenhofer et al. 2018 |
+| **Information and pyramid** | | | | |
+| VIFp | `vifp` | `VIFP` | ↑ 1 = identical | Sheikh & Bovik 2006, pixel domain (LIVE `vifp_mscale.m`) |
+| NLPD | `nlpd` | `NLPD` | ↓ 0 | Laparra et al. 2016, Hepburn et al. 2020 weights |
+| ADM-like | `adm_like` | `ADM_LIKE` | ↑ 1 | ADM-*inspired* detail loss, **not** VMAF's ADM — that is `vmaf_adm` |
+| **DCT / HVS** | | | | |
+| PSNR-HVS | `psnr_hvs` | `PSNR_HVS` | ↑ dB | Egiazarian et al. 2006, CSF-weighted 8×8 DCT (`mse_hvs`) |
+| PSNR-HVS-M | `psnr_hvs_m` | `PSNR_HVS_M` | ↑ dB | Ponomarenko et al. 2007, adds contrast masking (`mse_hvs_m`) |
+| **Colour** — sRGB, 3 channels | | | | |
+| CIEDE2000 | `ciede2000` | `CIEDE2000` | ↓ ΔE₀₀, ~1 = just noticeable | Sharma et al. 2005; `srgb_to_lab`, `delta_e_00` |
+| S-CIELAB | `scielab` | `SCIELAB` | ↓ ΔE | Zhang & Wandell 1996, spatial CSF; `ppd=30` |
+| FLIP | `flip` | `FLIP` | ↓ 0–1 | Andersson et al. 2020 (NVIDIA, LDR); `ppd=67` |
+| **Learned and perceptual** | | | | |
+| LPIPS | `lpips` | `LPIPS` | ↓ 0 | Zhang et al. 2018, AlexNet weights bundled — see [LPIPS](#lpips) |
+| SSIMULACRA 2 | `ssimulacra2` | `SSIMULACRA2` | ↑ ≤ 100 | Sneyers 2022/2023, libjxl's metric; sRGB in, not symmetric — see [SSIMULACRA 2](#ssimulacra-2) |
+| **Video** — clips, `N` = time | | | | |
+| VMAF | `vmaf` | `VMAF` | ↑ 0–100 | libvmaf float VMAF, features bit-identical; `vmaf_vif`, `vmaf_adm`, `vmaf_motion`, `vmaf_features` — see [VMAF](#vmaf) |
+| CAMBI | `cambi`, `cambi_full_reference` | `CAMBI` | ↓ 0 = no banding | libvmaf's banding index, no-reference; luma — see [CAMBI and XPSNR](#cambi-and-xpsnr--video-coding-metrics) |
+| XPSNR | `xpsnr` | `XPSNR` | ↑ dB, per plane | ffmpeg's `xpsnr` filter, bit-identical; streaming module |
+
+Where they run:
+
+- **Native fused kernels** (C ABI, CPU and CUDA): MSE, PSNR, L1, Charbonnier,
+  Huber, SSIM, MS-SSIM, GMSD/GMS — and the video kernels behind VMAF, CAMBI
+  and XPSNR. Every one has a portable PyTorch fallback that returns the same
+  numbers.
+- **`torch.compile`d PyTorch**: everything else. That is where their speed
+  comes from, at a one-off compile cost per input shape — see the last caveat
+  under [Training](#training), and `fa.set_compile_enabled(False)` for quick
+  one-off scoring.
+- **Gradients**: every image metric. VMAF, CAMBI and XPSNR are scoring-only.
+- **`StreamingMetrics`** (one CUDA-graph replay per frame) takes any of the 27
+  image metrics; **VapourSynth** exposes all thirty — see the
+  [feature table](#vapoursynth).
 
 ## Speed
 
@@ -352,6 +424,11 @@ Caveats:
   whatever cuDNN setting is live when `.backward()` is called — deliberate, in
   that the reported number is what has to survive to four decimals and a loss
   gradient does not.
+- 3-channel RGB is the calibrated case. 1-channel input is replicated to three,
+  which is what the field does with grayscale but is not something the human
+  judgements behind the weights ever covered.
+- Minimum 32×32 after cropping; the stride-4 conv and two max-pools leave
+  nothing behind below that.
 
 ## SSIMULACRA 2
 
@@ -395,8 +472,8 @@ Memory is the weak spot, and honestly so: **452 MiB above the input pair at
 1080p**, against SSIM's 0.02. The metric wants five blurred moment planes per
 scale over three channels, and the portable path materialises the 15-plane
 pack and its blurred copy. That is what a fused kernel would remove, and there
-isn't one yet — `ssimulacra2` is the only metric here with no C-ABI backend, so
-it has no `backend_hint` either.
+isn't one yet: on CUDA float32 the blur is a single native pass and the rest is
+`torch.compile`d, so there is no `backend_hint` either.
 
 `dtype=torch.float64` costs 5.1× (23.6 ms at 1080p) and buys ~2e-4 of a score
 point; it exists for the accuracy gate, not for reporting.
@@ -409,16 +486,11 @@ process that scores a second resolution finishes it in eager — still correct,
 the length of the run, is the case this is tuned for.
 
 Full tables: `python bench/bench_ssimulacra2.py`.
-- 3-channel RGB is the calibrated case. 1-channel input is replicated to three,
-  which is what the field does with grayscale but is not something the human
-  judgements behind the weights ever covered.
-- Minimum 32×32 after cropping; the stride-4 conv and two max-pools leave
-  nothing behind below that.
 
 ## Training
 
-Every metric is differentiable, and the SSIM family has a fused CUDA backward
-rather than autograd over the portable path — which is where the memory goes:
+Every image metric is differentiable, and the SSIM family has a fused CUDA
+backward rather than autograd over the portable path — which is where the memory goes:
 
 ```python
 crit_ms = fa.MSSSIM(data_range=1.0)
@@ -487,7 +559,9 @@ Caveats:
 
 ## Reporting conventions
 
-`luma=` and `crop_border=` are on every metric. Nearly every super-resolution
+`luma=` and `crop_border=` are on every image metric where they mean something
+— all but the sRGB colour metrics (CIEDE2000, S-CIELAB, FLIP), PSNR-HVS(-M) and
+`adm_like`; SSIMULACRA 2 takes `crop_border` only. Nearly every super-resolution
 and restoration paper reports PSNR/SSIM on the luma plane of a border-cropped
 frame, so a library without them produces right-looking numbers that quietly
 disagree with the literature.
@@ -551,9 +625,8 @@ Every score lands in a frame property, so `vspipe`, `vspreview`, an
 | 28 | `cambi` | `cambi` (+ `cambi_source`, `cambi_full_reference` with `full_ref`) — GRAY/YUV |
 | 29 | `xpsnr` | `xpsnr_y`, `xpsnr_u`, `xpsnr_v` — GRAY/YUV integer; reads the two previous reference frames |
 
-Ids 0–4 are libvmaf's own numbering; everything from 5 up is an extension
-(ids 5–12 predate this release, 13–26 are new here), and every feature can be
-named instead —
+Ids 0–4 are libvmaf's own numbering; everything from 5 up is an extension,
+and every feature can be named instead —
 `fa_vs.Metric(ref, enc, ["psnr", "ssim"])` — which is the form worth writing.
 `fa_vs.SSIM(ref, enc)`, `fa_vs.SSIMULACRA2(ref, enc)` and the rest are the
 one-metric spellings.
@@ -628,6 +701,157 @@ takes a torch device for what a word cannot express and wins over
 `backend_hint`, and an `options` dict that forwards per-metric keywords —
 `options={"ssim": {"win_size": 7}}`, or `{"psnr": {"eps": 1e-10}}` if a finite
 number for an identical pair suits you better than `inf`.
+
+## VMAF
+
+`fa.vmaf` is libvmaf's **float** VMAF (`vmaf_float_v0.6.1` and friends),
+transcribed from libvmaf 3.2 rather than approximated: the same filters and
+mirror rules, the same float32 arithmetic in the same order, the same
+`log2f` approximation, the same ADM border regions, the same float32
+row-by-row accumulation, and the libsvm nu-SVR on top. It is not `adm_like`
+(which is ADM-*inspired*); this one is the real thing. Every feature comes
+out **bit-identical** to libvmaf's, on CPU and on CUDA (below).
+
+The feature extraction runs in native kernels — the `fa_video_cpu` /
+`fa_video_cuda` libraries CAMBI and XPSNR use, built without fast-math or
+FMA contraction — one call per chunk of frames, multi-threaded (torch's
+thread count) on the CPU. Wheels ship them prebuilt; a source install
+compiles them once on first use (~4 s for the CPU library, ~8 s with the
+CUDA one) and caches them under `FA_BUILD_DIR`. There is no `torch.compile`
+and no per-frame-size compilation. Without a native library (`FA_NATIVE=0`,
+or no compiler and no prebuilt binary) a plain PyTorch path computes the
+same features, much more slowly (~4 fps at 1080p on the CPU).
+
+```python
+import frame_analytics as fa
+
+# (N, 1, H, W) Y planes, N = time (frame 0 first) -- VMAF is a video metric:
+# motion2 compares each reference frame with its neighbours.
+score = fa.vmaf(ref_y, dist_y)                          # clip mean, like libvmaf's pooled mean
+per_frame = fa.vmaf(ref_y, dist_y, reduction="none")    # (N,) float64
+s, feats = fa.vmaf(ref_y, dist_y, return_features=True) # adm2, motion2, vif_scale0..3, ...
+
+fa.vmaf(ref10, dist10, bit_depth=10)                    # uint16/int32 10-bit code values
+fa.vmaf(ref_yuv444, dist_yuv444, yuv=True)              # (N, 3, H, W): channel 0 is Y
+fa.vmaf(r, d, model="vmaf_float_4k_v0.6.1")             # or "vmaf_float_v0.6.1neg", or a .json path
+
+# a batch of *unrelated* pairs (e.g. deduplication): score each pair as a
+# one-frame clip of its own -- motion 0, nothing computed across the batch
+fa.vmaf(refs, dists, data_range=255.0, pairs=True, reduction="none")
+
+m = fa.VMAF(bit_depth=10)                               # streaming: carries the motion state
+for r, d in chunks:                                     # any chunk length, incl. 1 frame
+    m.update(r, d)                                      # scores of the frames that became final
+m.flush(); m.compute()                                  # == fa.vmaf(all_r, all_d, reduction="none")
+```
+
+The features are public too: `fa.vmaf_vif` (`float_vif`, `vif_scale0..3`),
+`fa.vmaf_adm` (`float_adm`: `adm2`, `adm_scale0..3`), `fa.vmaf_motion`
+(`float_motion`: `motion2`, or raw `motion`), `fa.vmaf_features` (all of
+them). In VapourSynth it is feature **27**:
+`fa_vs.Metric(ref, dist, "vmaf")` writes `vmaf`, `adm2`, `motion2` and
+`vif_scale0`…`3` to each frame, requesting the neighbouring reference frames
+itself, so frame *n* gets exactly the score the whole clip would give it.
+
+Input is the luma plane, read the way libvmaf's `picture_copy` reads it:
+`Y / 2**(bit_depth-8) - 128` in float32, so 10-bit is scored in 8-bit units
+as the `vmaf` CLI does. `bit_depth` defaults to 8 for `uint8` and is
+required for wider integer types; float input is code values when
+`bit_depth` is given, `0..data_range` (default 1.0) otherwise. RGB input
+needs `luma="bt709"` (or `"bt601"`) and is then *not* what libvmaf scores
+for a YUV encode. Frames must be at least 32×32. Long clips are processed in
+chunks of ~8 1080p frames, so memory stays bounded.
+
+The three libvmaf float models ship in the wheel
+(`frame_analytics/weights/vmaf/`, BSD+Patent, Netflix — see
+`weights/LICENSE.vmaf`); any other libvmaf `LIBSVMNUSVR` JSON model loads by
+path. `enable_transform=` / `disable_clip=` are the CLI's model switches.
+
+### Accuracy against libvmaf
+
+Reference: libvmaf 3.2.1 built with `-Denable_float=true` (distribution
+builds, including the `vmaf` CLI and ffmpeg's `libvmaf`, usually leave the
+float extractors out), through its C API for full double precision, plus the
+`vmaf` CLI on the same y4m files. `bench/validate_vmaf.py`: gradients+noise,
+natural content (+noise, blur, JPEG-like 8×8 DCT blocking, sharpening),
+white noise, flat frames, identical pairs; 97×131 (odd), 144×176, 240×352,
+720×1280, 1080p and 2160p; 8 and 10 bit; all three models. Max |error| over
+every frame of every clip (62 clips × 3 models), CPU and CUDA alike:
+
+| | vif s0..s3 | adm2 | adm s0..s3 | motion, motion2 | VMAF (3 models) | vs the CLI |
+|---|---|---|---|---|---|---|
+| 0.9 (`torch.compile` path) | 0 | 7.4e-08 | 1.7e-07 | 0 | 1.6e-05 | 1.6e-05 |
+| **now (native kernels)** | **0** | **0** | **0** | **0** | **7.1e-12** | 5.0e-07 |
+
+Every feature of every frame is the same float as libvmaf's. The VMAF score
+differs by ~1e-11 only because the SVM's double-precision sums are added in a
+different order; the CLI column is the CLI's 6-decimal printing.
+
+What it takes, besides libvmaf's own operation order and float32 row-by-row
+sums: no FMA anywhere (`-ffp-contract=off`, `-fmad=false`, and the CUDA code
+spells out every rounding with `__fmul_rn`-style intrinsics); double
+precision exactly where libvmaf's C promotes to double (VIF's log arguments,
+ADM's gain limit, and its `0.0333333351` / `0.0666666701` masking constants,
+which are double literals); ADM's pooling through the C library's `powf`,
+which in glibc is not correctly rounded; and ADM's `DIVS`, which on x86 is
+`n * rcp_s(d)` — the SSE reciprocal *estimate* plus one Newton step. The CPU
+kernels use that same instruction. The CUDA kernels use a copy of the host
+CPU's estimate table (it depends on the top 11 mantissa bits on Intel; the
+library checks the emulation against the instruction over a sweep of all
+floats at first use and divides if it does not hold). Since the estimate is
+vendor-specific, libvmaf's own ADM differs between Intel and AMD machines in
+the last bit; the kernels match libvmaf run on the same machine. (On non-x86
+hosts libvmaf divides, and so do the kernels.)
+
+GA102-class GPUs run FP64 at 1/64 rate, so the CUDA kernels evaluate those
+double expressions as float-float pairs and fall back to real doubles only
+when the result lies within 2^-40 of a float rounding midpoint — checked
+bit-exact against the double expressions on 4.3 billion inputs.
+
+The torch fallback reproduces everything except `rcp_s` (it multiplies by an
+exact `1/d`) and glibc's `powf` when the CPU library is missing: VIF and
+motion stay exact, `adm*` within ~2e-7, VMAF within ~2e-5. `exact=False` sums
+in float64 instead: closer to the true value, further from libvmaf (up to
+~2e-5 on `vif_scale0` of large flat frames).
+
+### Speed
+
+1080p and 2160p, 8-bit, natural content with DCT blocking, input already
+decoded and resident; `bench/bench_vmaf.py`. RTX 3090; i7-13700K (8P+8E,
+24 threads). The libvmaf numbers are the same 3.2.1 float build as above
+(meson defaults, `--threads 24`); the integer model is a different, cheaper
+computation, listed for scale.
+
+| | 1080p fps | 2160p fps |
+|---|---:|---:|
+| **frame_analytics CUDA**, 8 frames per call | **1980** | **470** |
+| frame_analytics CUDA, 1 frame per call (`VMAF.update`) | 790 | |
+| **frame_analytics CPU**, 16 threads † | **233** | **55** |
+| frame_analytics CPU, 1 frame per call † | 217 | |
+| `vmaf` CLI, float model, 24 threads † | 66 | 12.3 |
+| ffmpeg `libvmaf`, float model, 24 threads † | 46 | |
+| `vmaf` CLI, *integer* model (default), 24 threads † | 147 | |
+| *0.9 (`torch.compile` path): CUDA, 8 frames per call* | *586* | *143* |
+| *0.9: CPU, 16 threads †* | *30* | |
+
+† measured while another session's build loaded the CPU (load average 4–8);
+ours and the CLI alternated within one run, medians of 3, so the ratios hold
+better than the absolute numbers: **3.5× the 24-thread CLI at 1080p and 4.5×
+at 2160p on the CPU, 30–38× on CUDA** (3.4× / 3.3× the 0.9 CUDA path). torch's
+default 16 threads beat 24 on this hybrid CPU (193 fps at 24: E-core
+stragglers). On CUDA, 2160p runs in chunks of two frames (to bound memory), each
+pooled on the host: ADM's `powf` has to be the C library's.
+
+First-call latency, 8 frames of 1080p in a new process:
+
+| | fresh caches | warm caches | another frame size |
+|---|---:|---:|---:|
+| **now, CPU** | 4.1 s (library build, once) | 0.05 s | no extra cost |
+| **now, CUDA** | 8.3 s (both libraries, once) | 0.07 s | no extra cost |
+| 0.9, CPU (`torch.compile`) | 48.5 s | 13.2 s | recompiles |
+| 0.9, CUDA (`torch.compile`) | 41 s | 13.6 s | +39 s per size |
+
+With a prebuilt wheel the "fresh" column is the "warm" one.
 
 ## CAMBI and XPSNR — video-coding metrics
 
@@ -783,6 +1007,11 @@ python bench/bench_fused_ssim.py   # head-to-head vs fused-ssim
 python bench/bench_lpips.py        # LPIPS vs lpips / torchmetrics / piq
 python bench/bench_ssimulacra2.py  # SSIMULACRA 2, one fresh process per case
 python bench/bench_vapoursynth.py  # end-to-end fps through the VapourSynth filter
+python bench/bench_vmaf.py         # VMAF vs the vmaf CLI / ffmpeg libvmaf
+python bench/bench_cambi_xpsnr.py  # CAMBI vs libvmaf, XPSNR vs ffmpeg
+python bench/validate_vmaf.py      # VMAF features against libvmaf (needs a float build)
+python bench/validate_cambi_xpsnr.py  # CAMBI / XPSNR against vmaf and ffmpeg output
+python -m pytest tests             # unit tests
 ```
 
 The LPIPS weight blob is checked in, not generated at install time — building
@@ -795,8 +1024,10 @@ python tools/build_lpips_weights.py
 
 ## API
 
-Every metric takes `reduction` (`"mean"` → scalar, `"none"` → per-image `(N,)`),
-`dtype`, `luma`, `crop_border` and — where there is a kernel — `backend_hint`.
+Every metric takes `reduction` (`"mean"` → scalar, `"none"` → per-image `(N,)`)
+and `data_range`; most take `dtype`, `luma` and `crop_border` (see
+[Reporting conventions](#reporting-conventions)), and those with a kernel
+`backend_hint`.
 
 ```python
 mse        (x, y, *, reduction="mean", dtype=None, out_dtype=torch.float64,
@@ -821,17 +1052,41 @@ vifp       (x, y, ...)                      # visual information fidelity, pixel
 iw_ssim    (x, y, ...)                      # information-weighted SSIM (Wang & Li 2011)
 dss        (x, y, ...)                      # DCT subband similarity (Balanov et al. 2015)
 nlpd       (x, y, ...)                      # normalized Laplacian pyramid distance
-fsim       (x, y, *, chromatic=False, ...)  # feature similarity (Zhang et al. 2011)
-srsim      (x, y, ...)                      # spectral-residual similarity
+fsim       (x, y, *, chromatic=False, return_map=False, ...)  # feature similarity (Zhang et al. 2011)
+fsimc      (x, y, ...)                      # fsim(..., chromatic=True)
+srsim      (x, y, *, downsample=True, ...)  # spectral-residual similarity, luma
+srsimc     (x, y, *, chroma_weight=..., ...)  # SR-SIM with a YIQ chroma term
 vsi        (x, y, ...)                      # visual saliency-induced index
 mdsi       (x, y, ...)                      # mean deviation similarity (lower is better)
 haarpsi    (x, y, ...)                      # Haar wavelet similarity
 adm_like   (x, y, *, wavelet="haar", ...)   # detail-loss style score (not VMAF)
-psnr_hvs   (x, y, ...)                      # PSNR-HVS / PSNR-HVS-M (Egiazarian et al.)
-ciede2000  (x, y, ...)                      # CIEDE2000 colour difference (sRGB in)
+psnr_hvs   (x, y, *, data_range=None, eps=0.0, reduction="mean")  # PSNR-HVS (Egiazarian et al.)
+psnr_hvs_m (x, y, ...)                      # PSNR-HVS-M (Ponomarenko et al.)
+mse_hvs, mse_hvs_m (x, y, ...)              # the CSF-weighted MSE inside each
+ciede2000  (x, y, *, kL=1, kC=1, kH=1, return_map=False, ...)  # CIEDE2000 (sRGB in)
 flip       (x, y, *, ppd=67.0, ...)         # FLIP difference evaluator (sRGB in)
 scielab    (x, y, *, ppd=30.0, ...)         # spatial CIELAB difference (sRGB in)
 rgb_to_luma(t, mode="bt601", *, data_range=None, dtype=None)
+
+# video: (N, C, H, W) with N = time
+vmaf       (ref, dist, *, model="vmaf_float_v0.6.1", bit_depth=None, yuv=False,
+            luma=None, data_range=None, reduction="mean", enable_transform=False,
+            disable_clip=False, return_features=False, exact=True, pairs=False)
+vmaf_features(ref, dist, ...)               # every float VMAF feature, {name: (N,)}
+vmaf_vif   (ref, dist, ...)                 # (N, 4) vif_scale0..3
+vmaf_adm   (ref, dist, *, return_scales=False, ...)   # adm2 (+ adm_scale0..3)
+vmaf_motion(ref, *, motion2=True, ...)      # motion of the reference alone
+cambi      (x, *, bit_depth=None, enc_width=None, enc_height=None,
+            enc_bitdepth=None, window_size=65, eotf="bt1886", ...)  # no-reference
+cambi_full_reference(ref, dist, *, src_width=None, src_height=None,
+            return_components=False, ...)
+xpsnr      (ref, dist, *, bit_depth=None, fps=None, temporal=True,
+            state=None, return_pooled=False)   # {"xpsnr_y": (N,), ...}
+
+# helpers
+srgb_to_lab, delta_e_00, sdsp_saliency, gcs_map, effective_depth,
+available_nets, lpips_weights_path, available_vmaf_models, load_vmaf_model,
+set_compile_enabled, backend_status
 ```
 
 `lpips` has no `backend_hint`: it is cuDNN convolutions plus a `torch.compile`d
@@ -850,10 +1105,12 @@ original, because two of its three error maps distinguish "the distortion added
 an edge" from "the distortion removed one". No `luma` (it needs all three
 channels) and no `backend_hint` yet.
 
-Module forms `MSE`, `PSNR`, `SSIM`, `MSSSIM`, `GMSD`, `L1`, `Charbonnier`,
-`Huber`, `LPIPS`, `SSIMULACRA2` cache what they can and expose `.loss()`
-(except `SSIMULACRA2`, whose final power law has an unbounded derivative at
-the perfect-match point):
+Every metric has a module form (the table in [Metrics](#metrics) names them)
+that caches what it can. All of them expose `.loss()` except `MSE` and `PSNR`
+(use `L1`, or `MSE` itself), `PSNR_HVS`/`PSNR_HVS_M`, `SSIMULACRA2`, whose final
+power law has an unbounded derivative at the perfect-match point, and the
+scoring-only `VMAF`, `CAMBI` and `XPSNR`, which instead carry state across
+calls so a clip can be fed in chunks:
 
 ```python
 crit = fa.SSIM(data_range=1.0)
@@ -866,14 +1123,16 @@ for ref, dist in frames:
     out = sm.update(ref, dist)     # one graph replay, all four metrics
 ```
 
-`StreamingMetrics` accepts any of `mse`, `psnr`, `ssim`, `ms_ssim`, `gmsd`,
-`gms`, `l1`, `charbonnier`, `huber`, `lpips`; they all capture into the same
-CUDA graph, so scoring a frame on ten metrics is still one replay. LPIPS is
+`StreamingMetrics` accepts any of the image metrics — `mse`, `psnr`, `ssim`,
+`ms_ssim`, `gmsd`, `gms`, `l1`, `charbonnier`, `huber`, `lpips`,
+`ssimulacra2`, `ms_gmsd`, `vifp`, `iw_ssim`, `dss`, `nlpd`, `fsim`, `srsim`,
+`vsi`, `mdsi`, `haarpsi`, `adm_like`, `psnr_hvs`, `psnr_hvs_m`, `ciede2000`,
+`flip`, `scielab`; they all capture into the same CUDA graph, so scoring a
+frame on ten metrics is still one replay. LPIPS is
 capturable because the trunk is loaded and moved to the device during the
 pre-capture warm-up, leaving convolutions and nothing else inside the captured
 region.
 
-The metrics added in 0.7.0 are also accepted by `StreamingMetrics`.
 When `iw_ssim` is selected, scoring uses eager CUDA operations because its
 eigenvalue calculation cannot be captured safely; `graph_captured` is `False`.
 
@@ -889,156 +1148,3 @@ Visibility to Structural Similarity.* IEEE TIP 13(4), 2004.
 Zhang, Isola, Efros, Shechtman, Wang. *The Unreasonable Effectiveness of Deep
 Features as a Perceptual Metric.* CVPR 2018.
 
-<!-- VMAF section (frame_analytics.vmaf) -->
-## VMAF
-
-`fa.vmaf` is libvmaf's **float** VMAF (`vmaf_float_v0.6.1` and friends),
-transcribed from libvmaf 3.2 rather than approximated: the same filters and
-mirror rules, the same float32 arithmetic in the same order, the same
-`log2f` approximation, the same ADM border regions, the same float32
-row-by-row accumulation, and the libsvm nu-SVR on top. It is not `adm_like`
-(which is ADM-*inspired*); this one is the real thing. Every feature comes
-out **bit-identical** to libvmaf's, on CPU and on CUDA (below).
-
-The feature extraction runs in native kernels — the `fa_video_cpu` /
-`fa_video_cuda` libraries CAMBI and XPSNR use, built without fast-math or
-FMA contraction — one call per chunk of frames, multi-threaded (torch's
-thread count) on the CPU. Wheels ship them prebuilt; a source install
-compiles them once on first use (~4 s for the CPU library, ~8 s with the
-CUDA one) and caches them under `FA_BUILD_DIR`. There is no `torch.compile`
-and no per-frame-size compilation. Without a native library (`FA_NATIVE=0`,
-or no compiler and no prebuilt binary) a plain PyTorch path computes the
-same features, much more slowly (~4 fps at 1080p on the CPU).
-
-```python
-import frame_analytics as fa
-
-# (N, 1, H, W) Y planes, N = time (frame 0 first) -- VMAF is a video metric:
-# motion2 compares each reference frame with its neighbours.
-score = fa.vmaf(ref_y, dist_y)                          # clip mean, like libvmaf's pooled mean
-per_frame = fa.vmaf(ref_y, dist_y, reduction="none")    # (N,) float64
-s, feats = fa.vmaf(ref_y, dist_y, return_features=True) # adm2, motion2, vif_scale0..3, ...
-
-fa.vmaf(ref10, dist10, bit_depth=10)                    # uint16/int32 10-bit code values
-fa.vmaf(ref_yuv444, dist_yuv444, yuv=True)              # (N, 3, H, W): channel 0 is Y
-fa.vmaf(r, d, model="vmaf_float_4k_v0.6.1")             # or "vmaf_float_v0.6.1neg", or a .json path
-
-# a batch of *unrelated* pairs (e.g. deduplication): score each pair as a
-# one-frame clip of its own -- motion 0, nothing computed across the batch
-fa.vmaf(refs, dists, data_range=255.0, pairs=True, reduction="none")
-
-m = fa.VMAF(bit_depth=10)                               # streaming: carries the motion state
-for r, d in chunks:                                     # any chunk length, incl. 1 frame
-    m.update(r, d)                                      # scores of the frames that became final
-m.flush(); m.compute()                                  # == fa.vmaf(all_r, all_d, reduction="none")
-```
-
-The features are public too: `fa.vmaf_vif` (`float_vif`, `vif_scale0..3`),
-`fa.vmaf_adm` (`float_adm`: `adm2`, `adm_scale0..3`), `fa.vmaf_motion`
-(`float_motion`: `motion2`, or raw `motion`), `fa.vmaf_features` (all of
-them). In VapourSynth it is feature **27**:
-`fa_vs.Metric(ref, dist, "vmaf")` writes `vmaf`, `adm2`, `motion2` and
-`vif_scale0`…`3` to each frame, requesting the neighbouring reference frames
-itself, so frame *n* gets exactly the score the whole clip would give it.
-
-Input is the luma plane, read the way libvmaf's `picture_copy` reads it:
-`Y / 2**(bit_depth-8) - 128` in float32, so 10-bit is scored in 8-bit units
-as the `vmaf` CLI does. `bit_depth` defaults to 8 for `uint8` and is
-required for wider integer types; float input is code values when
-`bit_depth` is given, `0..data_range` (default 1.0) otherwise. RGB input
-needs `luma="bt709"` (or `"bt601"`) and is then *not* what libvmaf scores
-for a YUV encode. Frames must be at least 32×32. Long clips are processed in
-chunks of ~8 1080p frames, so memory stays bounded.
-
-The three libvmaf float models ship in the wheel
-(`frame_analytics/weights/vmaf/`, BSD+Patent, Netflix — see
-`weights/LICENSE.vmaf`); any other libvmaf `LIBSVMNUSVR` JSON model loads by
-path. `enable_transform=` / `disable_clip=` are the CLI's model switches.
-
-### Accuracy against libvmaf
-
-Reference: libvmaf 3.2.1 built with `-Denable_float=true` (distribution
-builds, including the `vmaf` CLI and ffmpeg's `libvmaf`, usually leave the
-float extractors out), through its C API for full double precision, plus the
-`vmaf` CLI on the same y4m files. `bench/validate_vmaf.py`: gradients+noise,
-natural content (+noise, blur, JPEG-like 8×8 DCT blocking, sharpening),
-white noise, flat frames, identical pairs; 97×131 (odd), 144×176, 240×352,
-720×1280, 1080p and 2160p; 8 and 10 bit; all three models. Max |error| over
-every frame of every clip (62 clips × 3 models), CPU and CUDA alike:
-
-| | vif s0..s3 | adm2 | adm s0..s3 | motion, motion2 | VMAF (3 models) | vs the CLI |
-|---|---|---|---|---|---|---|
-| 0.9 (`torch.compile` path) | 0 | 7.4e-08 | 1.7e-07 | 0 | 1.6e-05 | 1.6e-05 |
-| **now (native kernels)** | **0** | **0** | **0** | **0** | **7.1e-12** | 5.0e-07 |
-
-Every feature of every frame is the same float as libvmaf's. The VMAF score
-differs by ~1e-11 only because the SVM's double-precision sums are added in a
-different order; the CLI column is the CLI's 6-decimal printing.
-
-What it takes, besides libvmaf's own operation order and float32 row-by-row
-sums: no FMA anywhere (`-ffp-contract=off`, `-fmad=false`, and the CUDA code
-spells out every rounding with `__fmul_rn`-style intrinsics); double
-precision exactly where libvmaf's C promotes to double (VIF's log arguments,
-ADM's gain limit, and its `0.0333333351` / `0.0666666701` masking constants,
-which are double literals); ADM's pooling through the C library's `powf`,
-which in glibc is not correctly rounded; and ADM's `DIVS`, which on x86 is
-`n * rcp_s(d)` — the SSE reciprocal *estimate* plus one Newton step. The CPU
-kernels use that same instruction. The CUDA kernels use a copy of the host
-CPU's estimate table (it depends on the top 11 mantissa bits on Intel; the
-library checks the emulation against the instruction over a sweep of all
-floats at first use and divides if it does not hold). Since the estimate is
-vendor-specific, libvmaf's own ADM differs between Intel and AMD machines in
-the last bit; the kernels match libvmaf run on the same machine. (On non-x86
-hosts libvmaf divides, and so do the kernels.)
-
-GA102-class GPUs run FP64 at 1/64 rate, so the CUDA kernels evaluate those
-double expressions as float-float pairs and fall back to real doubles only
-when the result lies within 2^-40 of a float rounding midpoint — checked
-bit-exact against the double expressions on 4.3 billion inputs.
-
-The torch fallback reproduces everything except `rcp_s` (it multiplies by an
-exact `1/d`) and glibc's `powf` when the CPU library is missing: VIF and
-motion stay exact, `adm*` within ~2e-7, VMAF within ~2e-5. `exact=False` sums
-in float64 instead: closer to the true value, further from libvmaf (up to
-~2e-5 on `vif_scale0` of large flat frames).
-
-### Speed
-
-1080p and 2160p, 8-bit, natural content with DCT blocking, input already
-decoded and resident; `bench/bench_vmaf.py`. RTX 3090; i7-13700K (8P+8E,
-24 threads). The libvmaf numbers are the same 3.2.1 float build as above
-(meson defaults, `--threads 24`); the integer model is a different, cheaper
-computation, listed for scale.
-
-| | 1080p fps | 2160p fps |
-|---|---:|---:|
-| **frame_analytics CUDA**, 8 frames per call | **1980** | **470** |
-| frame_analytics CUDA, 1 frame per call (`VMAF.update`) | 790 | |
-| **frame_analytics CPU**, 16 threads † | **233** | **55** |
-| frame_analytics CPU, 1 frame per call † | 217 | |
-| `vmaf` CLI, float model, 24 threads † | 66 | 12.3 |
-| ffmpeg `libvmaf`, float model, 24 threads † | 46 | |
-| `vmaf` CLI, *integer* model (default), 24 threads † | 147 | |
-| *0.9 (`torch.compile` path): CUDA, 8 frames per call* | *586* | *143* |
-| *0.9: CPU, 16 threads †* | *30* | |
-
-† measured while another session's build loaded the CPU (load average 4–8);
-ours and the CLI alternated within one run, medians of 3, so the ratios hold
-better than the absolute numbers: **3.5× the 24-thread CLI at 1080p and 4.5×
-at 2160p on the CPU, 30–38× on CUDA** (3.4× / 3.3× the 0.9 CUDA path). torch's
-default 16 threads beat 24 on this hybrid CPU (193 fps at 24: E-core
-stragglers). On CUDA, 2160p runs in chunks of two frames (to bound memory), each
-pooled on the host: ADM's `powf` has to be the C library's.
-
-First-call latency, 8 frames of 1080p in a new process:
-
-| | fresh caches | warm caches | another frame size |
-|---|---:|---:|---:|
-| **now, CPU** | 4.1 s (library build, once) | 0.05 s | no extra cost |
-| **now, CUDA** | 8.3 s (both libraries, once) | 0.07 s | no extra cost |
-| 0.9, CPU (`torch.compile`) | 48.5 s | 13.2 s | recompiles |
-| 0.9, CUDA (`torch.compile`) | 41 s | 13.6 s | +39 s per size |
-
-With a prebuilt wheel the "fresh" column is the "warm" one.
-
-<!-- end VMAF section -->
