@@ -104,7 +104,7 @@ from .srsim import srsim, srsimc  # noqa: F401
 from .vifp import vifp  # noqa: F401
 from .vsi import sdsp_saliency, vsi  # noqa: F401
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 __all__ = [
     "mse",
