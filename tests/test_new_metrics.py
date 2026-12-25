@@ -51,6 +51,8 @@ CASES = [
     ("ciede2000", 64, 0.0, -1),
     ("flip", 64, 0.0, -1),
     ("scielab", 64, 0.0, -1),
+    ("butteraugli", 64, 0.0, -1),
+    ("cvvdp", 64, 10.0, 1),
 ]
 
 
@@ -65,7 +67,7 @@ def test_identity(dev, name, size, ident, direc):
     elif ident == 0.0:
         assert abs(got) < 1e-6
     else:
-        assert abs(got - 1.0) < 1e-4
+        assert abs(got - ident) < 1e-4
 
 
 @pytest.mark.parametrize("compiled", [True, False])
@@ -130,7 +132,8 @@ def test_monotonic_noise(dev, name, size, ident, direc):
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("name", ["ms_gmsd", "vifp", "dss", "nlpd", "fsim",
                                   "srsim", "vsi", "mdsi", "haarpsi",
-                                  "adm_like", "ciede2000", "flip", "scielab"])
+                                  "adm_like", "ciede2000", "flip", "scielab",
+                                  "butteraugli", "cvvdp"])
 def test_data_range_invariance(dev, name):
     size = 256 if name in ("vifp",) else 64
     fn = getattr(fa, name)
@@ -148,7 +151,8 @@ def test_reduction_none_shapes(dev):
     xb = torch.cat([_rgb(64, 64), _rgb(64, 64)]).to(dev)
     yb = torch.cat([_rgb(64, 64, seed=9), _rgb(64, 64, seed=9)]).to(dev)
     for name in ["ms_gmsd", "dss", "nlpd", "fsim", "srsim", "vsi", "mdsi",
-                 "haarpsi", "adm_like", "ciede2000", "flip", "scielab"]:
+                 "haarpsi", "adm_like", "ciede2000", "flip", "scielab",
+                 "butteraugli", "cvvdp"]:
         out = getattr(fa, name)(xb, yb, reduction="none")
         assert out.shape == (2,), (name, out.shape)
 
@@ -160,7 +164,8 @@ def test_module_wrappers_agree():
              ("NLPD", "nlpd"), ("FSIM", "fsim"), ("SRSIM", "srsim"),
              ("VSI", "vsi"), ("MDSI", "mdsi"), ("HAARPSI", "haarpsi"),
              ("ADM_LIKE", "adm_like"), ("CIEDE2000", "ciede2000"),
-             ("FLIP", "flip"), ("SCIELAB", "scielab")]
+             ("FLIP", "flip"), ("SCIELAB", "scielab"),
+             ("BUTTERAUGLI", "butteraugli"), ("CVVDP", "cvvdp")]
     for cls_name, fn_name in pairs:
         mod = getattr(fa, cls_name)()
         assert abs(float(mod(x, y)) - float(getattr(fa, fn_name)(x, y))) < 1e-9
@@ -173,12 +178,14 @@ def test_vapoursynth_registry_closed():
     feats = fa_vs.available_features()
     for name in ["psnr_hvs", "ciede2000", "ms_gmsd", "vifp", "iw_ssim",
                  "dss", "nlpd", "fsim", "srsim", "vsi", "mdsi",
-                 "haarpsi", "adm_like", "psnr_hvs_m", "flip", "scielab"]:
+                 "haarpsi", "adm_like", "psnr_hvs_m", "flip", "scielab",
+                 "butteraugli", "cvvdp"]:
         assert name in feats, name
 
 
 @pytest.mark.parametrize("dev", DEVICES)
-@pytest.mark.parametrize("name", ["ciede2000", "flip", "scielab", "dss"])
+@pytest.mark.parametrize("name", ["ciede2000", "flip", "scielab", "dss",
+                                  "butteraugli", "cvvdp"])
 def test_loss_against_an_inference_mode_target(name, dev):
     """A target made under torch.inference_mode (a dataloader, VapourSynth
     frames) with a prediction that requires grad."""

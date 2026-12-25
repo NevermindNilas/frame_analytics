@@ -42,6 +42,8 @@ id    feature        frame properties
 27    vmaf           ``vmaf`` + features *(GRAY/YUV, temporal)*
 28    cambi          ``cambi`` (+ ``cambi_source``, ``cambi_full_reference``)
 29    xpsnr          ``xpsnr_y``, ``xpsnr_u``, ``xpsnr_v``
+30    butteraugli    ``butteraugli``, ``butteraugli_3norm`` *(RGB clips only)*
+31    cvvdp          ``cvvdp``          *(RGB clips only)*
 ====  =============  ==============================================
 
 Ids 0–4 follow libvmaf's own numbering; everything from 5 up is an
@@ -64,13 +66,17 @@ Differences from the plugin, all of them widenings:
   as libvmaf does.  The single-value metrics (SSIM, MS-SSIM, GMSD, GMS) run on
   the luma plane of a GRAY/YUV clip -- again matching libvmaf, whose
   ``float_ssim`` is luma-only -- and on all three channels of an RGB clip.
-* **LPIPS and SSIMULACRA 2** need real RGB, so they reject YUV input rather
+* **LPIPS, SSIMULACRA 2, Butteraugli and cvvdp** need real RGB, so they reject YUV input rather
   than guess a matrix.  Convert first::
 
       rgb = clip.resize.Bicubic(format=vs.RGBS, matrix_in_s="709")
 
   SSIMULACRA 2 additionally wants **sRGB-encoded** values, which is what a
-  normal ``matrix_in_s`` conversion of normal video gives you.
+  normal ``matrix_in_s`` conversion of normal video gives you.  So does
+  Butteraugli, and cvvdp for an SDR display.
+* **cvvdp scores each frame as a still image** here, for the display named in
+  ``options={"cvvdp": {"display": "standard_fhd"}}``.  Its video mode gives one
+  number per clip, not per frame: that is :class:`frame_analytics.CVVDP`.
 * **Logging** is available on ``Metric`` itself (the plugin only logs from
   ``vmaf.VMAF``), in the same four formats.
 
@@ -130,6 +136,8 @@ from .vsi import vsi as _vsi
 from .mdsi import mdsi as _mdsi
 from .haarpsi import haarpsi as _haarpsi
 from .flip import flip as _flip
+from .butteraugli import _max_and_3norm as _butteraugli_both
+from .cvvdp import cvvdp as _cvvdp
 from .scielab import scielab as _scielab
 
 
@@ -169,6 +177,20 @@ def _flip_vs(x, y, dtype=None, data_range=None, crop_border=0, **options):
 def _scielab_vs(x, y, dtype=None, data_range=None, crop_border=0, **options):
     x, y = _crop_apply(x, y, crop_border)
     return _scielab(x, y, data_range=data_range, dtype=dtype, **options)
+
+
+#: Frame properties written by feature 30: libjxl's max-norm and 3-norm.
+_BUTTERAUGLI_PROPS = ("butteraugli", "butteraugli_3norm")
+
+
+def _butteraugli_vs(x, y, dtype=None, data_range=None, crop_border=0, **options):
+    """``{prop: value}``; both norms come off the same difference map."""
+    bad = {"pnorm", "return_map", "reduction"} & set(options)
+    if bad:
+        raise ValueError(f"butteraugli always reports its max-norm and 3-norm; "
+                         f"option(s) {sorted(bad)} do not apply")
+    return dict(zip(_BUTTERAUGLI_PROPS, _butteraugli_both(
+        x, y, data_range=data_range, dtype=dtype, crop_border=crop_border, **options)))
 
 
 # --- VMAF (feature 27) --------------------------------------------------- #
@@ -224,6 +246,8 @@ __all__ = [
     "FLIP",
     "SCIELAB",
     "VMAF",
+    "BUTTERAUGLI",
+    "CVVDP",
     "available_features",
     "resolve_device",
     "pooled_scores",
@@ -260,6 +284,8 @@ class _Feature:
         luma of a GRAY/YUV clip, all three channels of an RGB clip.
     ``rgb``
         all three channels, RGB clips only.
+
+    A tuple ``prop`` means ``fn`` returns a ``{property: value}`` dict.
     """
 
     __slots__ = ("id", "name", "kind", "prop", "fn", "data_range", "backend_hint")
@@ -313,6 +339,12 @@ _FEATURE_LIST = _FEATURE_LIST + (
     _Feature(27, "vmaf", "temporal", _VMAF_PROPS, _vmaf_vs),
 )
 # --- end VMAF ------------------------------------------------------------ #
+
+# 28 and 29 are added by the video-coding section at the end of the module.
+_FEATURE_LIST = _FEATURE_LIST + (
+    _Feature(30, "butteraugli", "rgb", _BUTTERAUGLI_PROPS, _butteraugli_vs),
+    _Feature(31, "cvvdp", "rgb", "cvvdp", _cvvdp),
+)
 
 _BY_NAME = {f.name: f for f in _FEATURE_LIST}
 _BY_ID = {f.id: f for f in _FEATURE_LIST}
@@ -544,7 +576,7 @@ class _Runner:
         for f in self.feats:
             if f.kind == "per_plane":
                 names.extend(f.prop + s for s in self.suffix[:self.n_planes])
-            elif f.kind == "temporal":          # VMAF: several properties
+            elif isinstance(f.prop, tuple):     # VMAF, Butteraugli: several
                 names.extend(f.prop)
             else:
                 names.append(f.prop)
@@ -592,8 +624,11 @@ class _Runner:
                                      yw if yw is not None else torch.cat(ys, 1))
                         else:
                             image = planes[0]
-                    names.append(f.prop)
-                    vals.append(f.fn(image[0], image[1], **kw))
+                    got = f.fn(image[0], image[1], **kw)
+                    if not isinstance(f.prop, tuple):
+                        got = {f.prop: got}
+                    names.extend(got)
+                    vals.extend(got.values())
             return dict(zip(names, _to_floats(vals)))
 
 
@@ -853,7 +888,7 @@ def Metric(
     reference, distorted
         Same format, same dimensions, same length.  GRAY/YUV/RGB, 8-16 bit
         integer or 32-bit float.  Argument order matters for SSIMULACRA 2,
-        which is not symmetric.
+        Butteraugli and cvvdp, which are not symmetric.
     feature
         Ids or names, one or a list; see the table at the top of the module and
         :func:`available_features`.
@@ -966,6 +1001,8 @@ HAARPSI = _wrapper("haarpsi")
 FLIP = _wrapper("flip")
 SCIELAB = _wrapper("scielab")
 VMAF = _wrapper("vmaf")   # feature 27
+BUTTERAUGLI = _wrapper("butteraugli")
+CVVDP = _wrapper("cvvdp")
 
 
 def pooled_scores(clip: vs.VideoNode,

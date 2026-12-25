@@ -42,3 +42,18 @@ unmodified from libvmaf's `model/` directory (Netflix/vmaf 3.2.1; also what
 distributions install to `/usr/share/model`). They are read by
 `fa.vmaf()`. License: BSD+Patent (BSD-2-Clause-Patent), Netflix, Inc. --
 `LICENSE.vmaf`, which ships with them in the wheel and the sdist.
+
+## ColorVideoVDP
+
+`cvvdp/cvvdp_parameters.json`, `cvvdp/csf_lut_weber_fixed_size.json`,
+`cvvdp/display_models.json` and `cvvdp/color_spaces.json` are the fitted
+parameters, castleCSF sensitivity table and display descriptions of
+ColorVideoVDP 0.5.8, copied unmodified from `pycvvdp/vvdp_data/`
+(gfxdisp/ColorVideoVDP). They are read by `fa.cvvdp()`. License: MIT --
+`LICENSE.cvvdp`, which ships with them in the wheel and the sdist.
+
+## Butteraugli
+
+No data, only a notice: `frame_analytics/butteraugli.py` is ported from
+libjxl's `lib/jxl/butteraugli/butteraugli.cc`. License: BSD-3-Clause --
+`LICENSE.libjxl`.

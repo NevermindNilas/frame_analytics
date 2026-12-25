@@ -1,9 +1,10 @@
 # frame_analytics
 
-Thirty image and video quality metrics for PyTorch — CPU and CUDA — at
+Thirty-two image and video quality metrics for PyTorch — CPU and CUDA — at
 float64-reference accuracy: the pixel and structural classics, the perceptual
-and colour metrics the IQA literature reports, LPIPS and SSIMULACRA 2, and
-libvmaf's VMAF and CAMBI and ffmpeg's XPSNR reproduced bit for bit. Fused
+and colour metrics the IQA literature reports, LPIPS, SSIMULACRA 2, Butteraugli
+and ColorVideoVDP, and libvmaf's VMAF and CAMBI and ffmpeg's XPSNR reproduced
+bit for bit. Fused
 kernels for forward and backward, so the same code works as an evaluation
 metric and as a training loss. [The full list is below](#metrics).
 
@@ -29,6 +30,8 @@ fa.ms_ssim(a, b, data_range=255.0)   # Wang et al. 2003
 fa.gmsd(a, b, data_range=255.0)      # Xue et al. 2014
 fa.lpips(a, b, data_range=255.0)     # Zhang et al. 2018, weights included
 fa.ssimulacra2(a, b, data_range=255.0)   # Sneyers 2022/2023, libjxl's metric
+fa.butteraugli(a, b)                 # libjxl's distance; pnorm=3 for its 3-norm
+fa.cvvdp(a, b)                       # ColorVideoVDP in JOD, on a 4K monitor
 fa.l1(a, b); fa.charbonnier(a, b); fa.huber(a, b)
 fa.vifp(a, b); fa.fsim(a, b); fa.haarpsi(a, b); fa.ciede2000(a, b)   # ...and the rest of the table
 
@@ -42,6 +45,7 @@ fa.psnr(a, b, data_range=255.0, luma="matlab", crop_border=4)
 fa.vmaf(ref_y, dist_y)                       # libvmaf float VMAF, luma planes
 fa.cambi(dist_y, bit_depth=10)               # libvmaf banding index, no reference
 fa.xpsnr(ref_yuv, dist_yuv, fps=24)          # ffmpeg's XPSNR, per plane
+fa.cvvdp(ref_rgb, dist_rgb, fps=24)          # ColorVideoVDP, one JOD for the clip
 ```
 
 Accepts `(H,W)` / `(C,H,W)` / `(N,C,H,W)`, uint8 through float64. uint8 stays
@@ -90,6 +94,8 @@ a module form too (`fa.SSIM(...)`), most with a `.loss()`. ↑ higher is better,
 | **Learned and perceptual** | | | | |
 | LPIPS | `lpips` | `LPIPS` | ↓ 0 | Zhang et al. 2018, AlexNet weights bundled — see [LPIPS](#lpips) |
 | SSIMULACRA 2 | `ssimulacra2` | `SSIMULACRA2` | ↑ ≤ 100 | Sneyers 2022/2023, libjxl's metric; sRGB in, not symmetric — see [SSIMULACRA 2](#ssimulacra-2) |
+| Butteraugli | `butteraugli` | `BUTTERAUGLI` | ↓ 0, ~1 = just noticeable | libjxl's distance (max-norm; `pnorm=3` for its 3-norm); sRGB in, not symmetric — see [Butteraugli and ColorVideoVDP](#butteraugli-and-colorvideovdp) |
+| ColorVideoVDP | `cvvdp` | `CVVDP` | ↑ JOD, 10 = identical | Mantiuk et al. 2024; models a named display, images or clips (`fps=`) — see [Butteraugli and ColorVideoVDP](#butteraugli-and-colorvideovdp) |
 | **Video** — clips, `N` = time | | | | |
 | VMAF | `vmaf` | `VMAF` | ↑ 0–100 | libvmaf float VMAF, features bit-identical; `vmaf_vif`, `vmaf_adm`, `vmaf_motion`, `vmaf_features` — see [VMAF](#vmaf) |
 | CAMBI | `cambi`, `cambi_full_reference` | `CAMBI` | ↓ 0 = no banding | libvmaf's banding index, no-reference; luma — see [CAMBI and XPSNR](#cambi-and-xpsnr--video-coding-metrics) |
@@ -106,8 +112,8 @@ Where they run:
   under [Training](#training), and `fa.set_compile_enabled(False)` for quick
   one-off scoring.
 - **Gradients**: every image metric. VMAF, CAMBI and XPSNR are scoring-only.
-- **`StreamingMetrics`** (one CUDA-graph replay per frame) takes any of the 27
-  image metrics; **VapourSynth** exposes all thirty — see the
+- **`StreamingMetrics`** (one CUDA-graph replay per frame) takes any of the 29
+  image metrics; **VapourSynth** exposes all thirty-two — see the
   [feature table](#vapoursynth).
 
 ## Speed
@@ -487,6 +493,74 @@ the length of the run, is the case this is tuned for.
 
 Full tables: `python bench/bench_ssimulacra2.py`.
 
+## Butteraugli and ColorVideoVDP
+
+```python
+fa.butteraugli(orig, dist)               # libjxl's "distance": the map's maximum
+fa.butteraugli(orig, dist, pnorm=3)      # its 3-norm, the other number butteraugli_main prints
+fa.butteraugli(orig, dist, return_map=True)          # (N, 1, H, W)
+
+fa.cvvdp(ref, dist)                                  # N images, on a 30" 4K monitor
+fa.cvvdp(ref, dist, display="standard_fhd", fps=24)  # one clip, N = time
+```
+
+**Butteraugli** is the distance `cjxl --distance` is specified in: 0 is
+identical, about 1 is just noticeable. Its default is the *worst pixel* of a
+difference map; as a loss use the 3-norm, which is what `BUTTERAUGLI().loss()`
+does. `intensity_target` is the brightness of white in nits, 80 by default as in
+`butteraugli_main`; scores rise with it.
+
+**ColorVideoVDP** scores what a viewer would see on a particular screen, in JOD:
+10 is identical, and one unit down is a difference 75% of viewers would pick
+out. The display is part of the result, so quote it. `available_cvvdp_displays()`
+lists upstream's; `cvvdp_display()` also takes your own as a dict, HDR (PQ, HLG,
+linear) included, and `ppd=` overrides the viewing geometry. With `fps=` the
+batch is one clip and flicker counts too. Long clips go in chunks:
+
+```python
+m = fa.CVVDP(display="standard_fhd", fps=24)
+for ref, dist in chunks:          # (n, 3, H, W), any n
+    m.update(ref, dist)
+m.compute()                       # the same number as scoring the clip whole
+```
+
+Two differences from calling `pycvvdp`: the **reference comes first** here
+(upstream's `predict` takes the test image first), and a 1-channel image is
+scored as R = G = B, where upstream copies the plane into its colour-difference
+channels too and reports something else.
+
+Both are checked against the originals, not only against our own reading of them:
+
+| largest difference in the score | images | vs upstream |
+|---|---|---:|
+| Butteraugli reference (float64) vs libjxl's C++ | 12 pairs × 3 settings | 3e-4, 1e-3 at 250 nits |
+| cvvdp reference (float64) vs `pycvvdp` 0.5.8 | 12 pairs × 6 displays, 4 clips | 1e-6, 2e-5 on the PQ display |
+
+The PyTorch code then matches those references to 1e-10 in float64. In float32,
+the default, it is within 2e-4 (Butteraugli) and 5e-6 (cvvdp; 3e-5 on PQ
+displays) — `python tests/validate.py`.
+
+RTX 3090, one uint8 pair, ms/call:
+
+| CUDA | 512² | 720p | 1080p | 4K | peak memory, 1080p |
+|---|---:|---:|---:|---:|---:|
+| **`butteraugli`** | **1.2** | **3.7** | **8.8** | **35.3** | 415 MiB |
+| without `torch.compile` | 5.4 | — | 42.5 | 158 | 572 MiB |
+| **`cvvdp`**, images | **5.1** | **5.1** | **6.2** | **16.2** | 163 MiB |
+| without `torch.compile` | 5.8 | — | 13.6 | 50.2 | 292 MiB |
+| `pycvvdp` 0.5.8 | 10.3 | 14.3 | 21.3 | 59.6 | 397 MiB |
+
+On 30-frame clips `cvvdp` is about 2× faster per frame than `pycvvdp` at 512² and
+6× at 1080p, timed alternately on a GPU that was also busy with other work.
+
+On the CPU, Butteraugli is not a speed-up: 375 ms at 1080p on 16 threads, where
+libjxl's hand-vectorised C++ takes about 405 ms on one. `cvvdp` takes 76 ms.
+
+As with the other compiled metrics, the first call at a new resolution takes
+15–25 s to compile; inputs under about 60,000 pixels skip that and run eagerly.
+A clip's temporal filters keep the last ~250 ms of both videos on the device,
+0.85 GB at 1080p60. `python bench/bench_perceptual_vdp.py` regenerates the table.
+
 ## Training
 
 Every image metric is differentiable, and the SSIM family has a fused CUDA
@@ -561,7 +635,8 @@ Caveats:
 
 `luma=` and `crop_border=` are on every image metric where they mean something
 — all but the sRGB colour metrics (CIEDE2000, S-CIELAB, FLIP), PSNR-HVS(-M) and
-`adm_like`; SSIMULACRA 2 takes `crop_border` only. Nearly every super-resolution
+`adm_like`; SSIMULACRA 2, Butteraugli and ColorVideoVDP take
+`crop_border` only. Nearly every super-resolution
 and restoration paper reports PSNR/SSIM on the luma plane of a border-cropped
 frame, so a library without them produces right-looking numbers that quietly
 disagree with the literature.
@@ -624,6 +699,8 @@ Every score lands in a frame property, so `vspipe`, `vspreview`, an
 | 27 | `vmaf` | `vmaf`, `adm2`, `motion2`, `vif_scale0`…`3` — GRAY/YUV; see [VMAF](#vmaf) |
 | 28 | `cambi` | `cambi` (+ `cambi_source`, `cambi_full_reference` with `full_ref`) — GRAY/YUV |
 | 29 | `xpsnr` | `xpsnr_y`, `xpsnr_u`, `xpsnr_v` — GRAY/YUV integer; reads the two previous reference frames |
+| 30 | `butteraugli` | `butteraugli`, `butteraugli_3norm` — RGB clips |
+| 31 | `cvvdp` | `cvvdp`, each frame as a still — RGB clips; `options={"cvvdp": {"display": "standard_fhd"}}` |
 
 Ids 0–4 are libvmaf's own numbering; everything from 5 up is an extension,
 and every feature can be named instead —
@@ -1006,6 +1083,7 @@ python bench/bench_memory.py       # peak memory, forward and loss step
 python bench/bench_fused_ssim.py   # head-to-head vs fused-ssim
 python bench/bench_lpips.py        # LPIPS vs lpips / torchmetrics / piq
 python bench/bench_ssimulacra2.py  # SSIMULACRA 2, one fresh process per case
+python bench/bench_perceptual_vdp.py  # Butteraugli, ColorVideoVDP (--pycvvdp: vs upstream)
 python bench/bench_vapoursynth.py  # end-to-end fps through the VapourSynth filter
 python bench/bench_vmaf.py         # VMAF vs the vmaf CLI / ffmpeg libvmaf
 python bench/bench_cambi_xpsnr.py  # CAMBI vs libvmaf, XPSNR vs ffmpeg
@@ -1044,6 +1122,10 @@ lpips      (x, y, *, net="alex", data_range=None, return_map=False,
             allow_tf32=False, ...)
 ssimulacra2(orig, dist, *, data_range=None, reduction="mean", dtype=None,
             crop_border=0)               # sRGB in, 0..100 out, higher is better
+butteraugli(orig, dist, *, data_range=None, pnorm=None, intensity_target=80.0,
+            hf_asymmetry=1.0, xmul=1.0, linear=False, return_map=False, ...)
+cvvdp      (ref, dist, *, display="standard_4k", ppd=None, fps=None,
+            data_range=None, ...)        # fps=None: N images; fps: one clip
 l1         (x, y, ...)
 charbonnier(x, y, *, eps=1e-3, ...)         # mean sqrt(d^2 + eps^2)
 huber      (x, y, *, delta=1.0, ...)        # matches torch.nn.HuberLoss
@@ -1085,6 +1167,7 @@ xpsnr      (ref, dist, *, bit_depth=None, fps=None, temporal=True,
 
 # helpers
 srgb_to_lab, delta_e_00, sdsp_saliency, gcs_map, effective_depth,
+available_cvvdp_displays, cvvdp_display,
 available_nets, lpips_weights_path, available_vmaf_models, load_vmaf_model,
 set_compile_enabled, backend_status
 ```
@@ -1127,7 +1210,7 @@ for ref, dist in frames:
 `ms_ssim`, `gmsd`, `gms`, `l1`, `charbonnier`, `huber`, `lpips`,
 `ssimulacra2`, `ms_gmsd`, `vifp`, `iw_ssim`, `dss`, `nlpd`, `fsim`, `srsim`,
 `vsi`, `mdsi`, `haarpsi`, `adm_like`, `psnr_hvs`, `psnr_hvs_m`, `ciede2000`,
-`flip`, `scielab`; they all capture into the same CUDA graph, so scoring a
+`flip`, `scielab`, `butteraugli`, `butteraugli_3norm`, `cvvdp` (per frame); they all capture into the same CUDA graph, so scoring a
 frame on ten metrics is still one replay. LPIPS is
 capturable because the trunk is loaded and moved to the device during the
 pre-capture warm-up, leaving convolutions and nothing else inside the captured
@@ -1140,7 +1223,12 @@ eigenvalue calculation cannot be captured safely; `graph_captured` is `False`.
 
 Apache 2.0 — except the bundled LPIPS weights, which carry their upstream BSD
 terms; see [`frame_analytics/weights/`](frame_analytics/weights/). The bundled
-libvmaf VMAF models are BSD+Patent (Netflix), `weights/LICENSE.vmaf`.
+libvmaf VMAF models are BSD+Patent (Netflix), `weights/LICENSE.vmaf`; the
+ColorVideoVDP parameters and display models are MIT, `weights/LICENSE.cvvdp`;
+`butteraugli.py` is ported from libjxl, BSD-3-Clause, `weights/LICENSE.libjxl`.
+
+Mantiuk, Hanji, Ashraf, Asano, Chapiro. *ColorVideoVDP: A visual difference
+predictor for image, video and display distortions.* ACM TOG 43(4), 2024.
 
 Wang, Bovik, Sheikh, Simoncelli. *Image Quality Assessment: From Error
 Visibility to Structural Similarity.* IEEE TIP 13(4), 2004.

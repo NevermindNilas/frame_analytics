@@ -13,3 +13,5 @@ prune frame_analytics/lib
 global-exclude __pycache__/* *.py[cod] *.so *.pyd *.dll *.dylib
 # VMAF: the libvmaf float models (BSD+Patent, Netflix; LICENSE.vmaf)
 recursive-include frame_analytics/weights/vmaf *.json
+# ColorVideoVDP: parameters, sensitivity table and display models (MIT; LICENSE.cvvdp)
+recursive-include frame_analytics/weights/cvvdp *.json

@@ -69,6 +69,7 @@ frame_analytics = [
     "lib/*.dll", "lib/*.so", "lib/*.dylib",
     "weights/*.pt", "weights/*.md", "weights/LICENSE.*",
     "weights/vmaf/*.json",  # libvmaf float VMAF models (LICENSE.vmaf)
+    "weights/cvvdp/*.json",  # ColorVideoVDP parameters, CSF, displays (LICENSE.cvvdp)
 ]
 
 [tool.pytest.ini_options]

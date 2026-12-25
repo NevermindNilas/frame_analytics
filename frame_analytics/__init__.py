@@ -50,7 +50,9 @@ from .functional import (  # noqa: F401
 )
 from .modules import (  # noqa: F401
     ADM_LIKE,
+    BUTTERAUGLI,
     CIEDE2000,
+    CVVDP,
     DSS,
     FLIP,
     FSIM,
@@ -80,6 +82,13 @@ from .modules import (  # noqa: F401
 from .perceptual import available_nets, lpips, lpips_weights_path  # noqa: F401
 from .ssimulacra2 import ssimulacra2  # noqa: F401
 from .adm import adm_like  # noqa: F401
+from .butteraugli import butteraugli  # noqa: F401
+from .cvvdp import (  # noqa: F401
+    CVVDPDisplay,
+    available_cvvdp_displays,
+    cvvdp,
+    cvvdp_display,
+)
 from .ciede2000 import ciede2000, delta_e_00, srgb_to_lab  # noqa: F401
 from .dss import dss  # noqa: F401
 from .flip import flip  # noqa: F401
@@ -136,6 +145,11 @@ __all__ = [
     "delta_e_00",
     "flip",
     "scielab",
+    "butteraugli",
+    "cvvdp",
+    "cvvdp_display",
+    "available_cvvdp_displays",
+    "CVVDPDisplay",
     "rgb_to_luma",
     "MSE",
     "PSNR",
@@ -158,6 +172,8 @@ __all__ = [
     "CIEDE2000",
     "FLIP",
     "SCIELAB",
+    "BUTTERAUGLI",
+    "CVVDP",
     "L1",
     "Charbonnier",
     "Huber",

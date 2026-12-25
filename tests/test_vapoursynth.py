@@ -328,11 +328,29 @@ def test_new_metric_options_reach_the_metric(name, options):
     assert props[name] == pytest.approx(expected, rel=1e-6, abs=1e-7)
 
 
+def test_butteraugli_and_cvvdp():
+    """Butteraugli writes two properties; cvvdp's display is an option."""
+    ref, dist = _pair(h=64, w=64)
+    r, d = _clip(ref, vs.RGB24), _clip(dist, vs.RGB24)
+    props = _props(fa_vs.Metric(r, d, [30, "psnr", 31], accelerator="cpu",
+                               options={"cvvdp": {"display": "standard_fhd"}}))
+    x, y = (torch.from_numpy(t.astype(np.uint8)).unsqueeze(0) for t in (ref, dist))
+    assert props["butteraugli"] == pytest.approx(float(fa.butteraugli(x, y)), rel=1e-5)
+    assert props["butteraugli_3norm"] == pytest.approx(
+        float(fa.butteraugli(x, y, pnorm=3)), rel=1e-5)
+    assert props["cvvdp"] == pytest.approx(
+        float(fa.cvvdp(x, y, display="standard_fhd")), rel=1e-6)
+    assert set(_props(fa_vs.BUTTERAUGLI(r, d, accelerator="cpu"))) == {
+        "butteraugli", "butteraugli_3norm"}
+    assert set(_props(fa_vs.CVVDP(r, d, accelerator="cpu"))) == {"cvvdp"}
+
+
 def test_rgb_only_features_reject_yuv():
     ref, dist = _pair()
     r = _clip(_sub(ref, vs.YUV420P8), vs.YUV420P8)
     d = _clip(_sub(dist, vs.YUV420P8), vs.YUV420P8)
-    for feat in ("lpips", "ssimulacra2", "ciede2000", "flip", "scielab"):
+    for feat in ("lpips", "ssimulacra2", "ciede2000", "flip", "scielab",
+                 "butteraugli", "cvvdp"):
         with pytest.raises(vs.Error, match="needs RGB"):
             fa_vs.Metric(r, d, feat)
 

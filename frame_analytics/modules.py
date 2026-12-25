@@ -49,12 +49,15 @@ from .psnrhvs import psnr_hvs as _psnr_hvs, psnr_hvs_m as _psnr_hvs_m
 from .ciede2000 import ciede2000 as _ciede2000
 from .flip import flip as _flip
 from .scielab import scielab as _scielab
+from .butteraugli import _max_and_3norm as _butteraugli_both, butteraugli as _butteraugli
+from .cvvdp import (CVVDPState as _CVVDPState, _push_clip as _cvvdp_push,
+                    cvvdp as _cvvdp, cvvdp_display as _cvvdp_display)
 
 __all__ = ["MSE", "PSNR", "SSIM", "MSSSIM", "GMSD", "L1", "Charbonnier",
            "Huber", "LPIPS", "SSIMULACRA2", "MS_GMSD", "VIFP", "IWSSIM",
            "DSS", "NLPD", "FSIM", "SRSIM", "VSI", "MDSI", "HAARPSI",
            "ADM_LIKE", "PSNR_HVS", "PSNR_HVS_M", "CIEDE2000", "FLIP",
-           "SCIELAB", "StreamingMetrics"]
+           "SCIELAB", "BUTTERAUGLI", "CVVDP", "StreamingMetrics"]
 
 
 class MSE(nn.Module):
@@ -727,6 +730,103 @@ class SCIELAB(nn.Module):
         return self.forward(x, y)
 
 
+class BUTTERAUGLI(nn.Module):
+    """Butteraugli distance (libjxl). Lower is better, 0 is identical.
+
+    ``forward(orig, dist)`` -- not symmetric. ``pnorm=None`` is the maximum of
+    the difference map, ``pnorm=3`` libjxl's 3-norm; ``.loss()`` is the p-norm
+    either way (3 unless given), since the maximum has a gradient at one pixel
+    only. Takes sRGB-encoded RGB; see :func:`frame_analytics.butteraugli`.
+    """
+
+    def __init__(self, data_range: Optional[float] = None,
+                 pnorm: Optional[float] = None, intensity_target: float = 80.0,
+                 hf_asymmetry: float = 1.0, xmul: float = 1.0, linear: bool = False,
+                 reduction: str = "mean", dtype: Optional[torch.dtype] = None,
+                 crop_border: int = 0):
+        super().__init__()
+        self.data_range = data_range
+        self.pnorm = pnorm
+        self.intensity_target = intensity_target
+        self.hf_asymmetry = hf_asymmetry
+        self.xmul = xmul
+        self.linear = linear
+        self.reduction = reduction
+        self.dtype_ = dtype
+        self.crop_border = crop_border
+
+    def _run(self, x, y, pnorm):
+        return _butteraugli(x, y, data_range=self.data_range, pnorm=pnorm,
+                            intensity_target=self.intensity_target,
+                            hf_asymmetry=self.hf_asymmetry, xmul=self.xmul,
+                            linear=self.linear, reduction=self.reduction,
+                            dtype=self.dtype_, crop_border=self.crop_border)
+
+    def forward(self, x, y):
+        return self._run(x, y, self.pnorm)
+
+    def loss(self, x, y):
+        return self._run(x, y, 3.0 if self.pnorm is None else self.pnorm)
+
+
+class CVVDP(nn.Module):
+    """ColorVideoVDP, as a module and as a stream. JOD, 10 is identical.
+
+    ``forward(ref, dist)`` is :func:`frame_analytics.cvvdp` with the
+    constructor's arguments: independent images, or one clip when ``fps`` is
+    set. ``.loss()`` is ``10 - JOD``.
+
+    With ``fps``, ``update(ref, dist)`` scores a clip chunk by chunk, carrying
+    the temporal filters' history across calls; ``compute()`` is the JOD of
+    everything since ``reset()`` and equals scoring the clip in one go.
+
+    >>> m = fa.CVVDP(display="standard_fhd", fps=24)
+    >>> for r, d in chunks:            # (n, 3, H, W), any n >= 1
+    ...     m.update(r, d)
+    >>> m.compute()                    # == fa.cvvdp(all_ref, all_dist, fps=24, ...)
+    """
+
+    def __init__(self, display="standard_4k", ppd: Optional[float] = None,
+                 fps: Optional[float] = None, data_range: Optional[float] = None,
+                 reduction: str = "mean", dtype: Optional[torch.dtype] = None,
+                 crop_border: int = 0):
+        super().__init__()
+        self.display = _cvvdp_display(display, ppd=ppd)
+        self.fps = fps
+        self.data_range = data_range
+        self.reduction = reduction
+        self.dtype_ = dtype
+        self.crop_border = crop_border
+        self._state = None if fps is None else _CVVDPState(fps, self.display.ppd)
+
+    def forward(self, x, y):
+        return _cvvdp(x, y, display=self.display, fps=self.fps,
+                      data_range=self.data_range, reduction=self.reduction,
+                      dtype=self.dtype_, crop_border=self.crop_border)
+
+    def loss(self, x, y):
+        return 10.0 - self.forward(x, y)
+
+    def _stream(self):
+        if self._state is None:
+            raise RuntimeError("streaming a clip needs fps: CVVDP(fps=...)")
+        return self._state
+
+    def reset(self) -> None:
+        self._stream().reset()
+
+    @torch.no_grad()
+    def update(self, ref, dist) -> None:
+        st = self._stream()
+        if ref.ndim == 3 and dist.ndim == 3:
+            ref, dist = ref.unsqueeze(0), dist.unsqueeze(0)
+        _cvvdp_push(st, ref, dist, self.display, self.data_range, self.dtype_,
+                    self.crop_border)
+
+    def compute(self) -> torch.Tensor:
+        return self._stream().score()
+
+
 class StreamingMetrics:
     """Fixed-shape video scorer with CUDA-graph replay and pinned staging.
 
@@ -741,7 +841,9 @@ class StreamingMetrics:
     ``gmsd``, ``gms``, ``l1``, ``charbonnier``, ``huber``, ``lpips``,
     ``ssimulacra2``, ``ms_gmsd``, ``vifp``, ``iw_ssim``, ``dss``, ``nlpd``,
     ``fsim``, ``srsim``, ``vsi``, ``mdsi``, ``haarpsi``, ``adm_like``,
-    ``psnr_hvs``, ``psnr_hvs_m``, ``ciede2000``, ``flip``, ``scielab``. They all
+    ``psnr_hvs``, ``psnr_hvs_m``, ``ciede2000``, ``flip``, ``scielab``,
+    ``butteraugli`` (max-norm), ``butteraugli_3norm``, ``cvvdp`` (each frame as
+    an image; :class:`CVVDP` scores a clip). They all
     share one CUDA graph when capturable, so scoring a frame on ten metrics
     can still be one replay. IW-SSIM uses eager scoring because its eigenvalue
     calculation synchronizes with the host.
@@ -755,7 +857,8 @@ class StreamingMetrics:
               "charbonnier", "huber", "lpips", "ssimulacra2",
               "ms_gmsd", "vifp", "iw_ssim", "dss", "nlpd", "fsim",
               "srsim", "vsi", "mdsi", "haarpsi", "adm_like",
-              "psnr_hvs", "psnr_hvs_m", "ciede2000", "flip", "scielab")
+              "psnr_hvs", "psnr_hvs_m", "ciede2000", "flip", "scielab",
+              "butteraugli", "butteraugli_3norm", "cvvdp")
 
     def __init__(self, shape, device="cuda", dtype=torch.uint8,
                  data_range: Optional[float] = None, metrics=("mse", "psnr", "ssim"),
@@ -858,6 +961,13 @@ class StreamingMetrics:
             out["flip"] = _flip(self.ref, self.dist, data_range=self._L)
         if "scielab" in self.metrics:
             out["scielab"] = _scielab(self.ref, self.dist, data_range=self._L)
+        if "butteraugli" in self.metrics or "butteraugli_3norm" in self.metrics:
+            both = _butteraugli_both(self.ref, self.dist, data_range=self._L)
+            for name, v in zip(("butteraugli", "butteraugli_3norm"), both):
+                if name in self.metrics:
+                    out[name] = v
+        if "cvvdp" in self.metrics:
+            out["cvvdp"] = _cvvdp(self.ref, self.dist, data_range=self._L)
         for name, fn in (("l1", l1), ("charbonnier", charbonnier),
                          ("huber", huber)):
             if name in self.metrics:

@@ -38,6 +38,13 @@ TOL_LPIPS64 = 1e-8
 TOL_SSIMULACRA2 = 5e-3
 TOL_SSIMULACRA2_64 = 1e-8
 
+# Butteraugli's max-norm is one pixel of an unbounded map, hence the looser
+# float32 figure; cvvdp is a 0..10 JOD score.
+TOL_BUTTERAUGLI = 2e-4
+TOL_BUTTERAUGLI64 = 1e-10
+TOL_CVVDP = 5e-6
+TOL_CVVDP64 = 1e-11
+
 RNG = np.random.default_rng(0xC0FFEE)
 
 
@@ -246,6 +253,34 @@ def main():
                          float(fa.ssimulacra2(ta, tb, data_range=255.0,
                                               dtype=torch.float64)),
                          want, TOL_SSIMULACRA2_64)
+
+    print("\n  -- Butteraugli and ColorVideoVDP (vs the float64 references) --")
+    p_rng = np.random.default_rng(0xBAC0)
+    for h, w in ((64, 64), (81, 97)):
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+        base = 128 + 60 * np.sin(xx / 9.0) * np.cos(yy / 7.0)
+        a5 = np.stack([np.clip(base + 30 * np.sin(xx / 23.0), 0, 255),
+                       np.clip(base * 0.8 + 40, 0, 255),
+                       np.clip(base * 1.1 - 10, 0, 255)]).round()
+        b5 = np.clip(a5 + 6.0 * p_rng.standard_normal(a5.shape), 0, 255).round()
+        clip = [np.stack([np.roll(t, 2 * i, axis=2) for i in range(7)]) for t in (a5, b5)]
+        dmap = ref.butteraugli_reference(a5, b5)
+        want = {"butteraugli": dmap.max(),
+                "butteraugli p3": ref.butteraugli_pnorm_reference(dmap),
+                "cvvdp": ref.cvvdp_reference(a5, b5),
+                "cvvdp clip": ref.cvvdp_reference(*clip, fps=24)}
+        for dev in devices:
+            ta, tb, ca, cb = (torch.as_tensor(t, dtype=torch.uint8, device=dev)
+                              for t in (a5, b5, *clip))
+            for bits, dt in ((32, torch.float32), (64, torch.float64)):
+                got = {"butteraugli": fa.butteraugli(ta, tb, dtype=dt),
+                       "butteraugli p3": fa.butteraugli(ta, tb, pnorm=3, dtype=dt),
+                       "cvvdp": fa.cvvdp(ta, tb, dtype=dt),
+                       "cvvdp clip": fa.cvvdp(ca, cb, fps=24, dtype=dt)}
+                for k, v in got.items():
+                    tol = ((TOL_BUTTERAUGLI, TOL_BUTTERAUGLI64) if k[0] == "b"
+                           else (TOL_CVVDP, TOL_CVVDP64))[bits == 64]
+                    ok &= report(f"{dev} {k} {h}x{w} fp{bits}", float(v), float(want[k]), tol)
 
     # identity
     print("\n  -- degenerate cases --")

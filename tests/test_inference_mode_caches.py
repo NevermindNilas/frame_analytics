@@ -25,7 +25,7 @@ METRICS = [
     ("ssimulacra2", 64), ("ms_gmsd", 64), ("vifp", 64), ("iw_ssim", 256),
     ("dss", 64), ("nlpd", 64), ("fsim", 64), ("srsim", 64), ("vsi", 64),
     ("mdsi", 64), ("haarpsi", 64), ("adm_like", 64), ("ciede2000", 64), ("gms", 64),
-    ("flip", 64), ("scielab", 64),
+    ("flip", 64), ("scielab", 64), ("butteraugli", 64), ("cvvdp", 64),
 ]
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 

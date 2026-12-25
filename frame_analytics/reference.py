@@ -23,6 +23,15 @@ so the transcription below follows the C++ statement for statement, including
 its recursive Gaussian, its zero-padded borders and its weight-indexing quirk
 on images too small for six scales.
 
+Alakuijala et al., "Butteraugli".  Canonical implementation:
+``lib/jxl/butteraugli/butteraugli.cc`` in libjxl; transcribed the same way, and
+checked against that file compiled (see the Butteraugli section below).
+
+Mantiuk, Hanji, Ashraf, Asano, Chapiro, "ColorVideoVDP: A visual difference
+predictor for image, video and display distortions", ACM TOG 43(4), 2024.
+Canonical implementation: ``pycvvdp`` 0.5.8, whose fitted parameters, contrast
+sensitivity table and display models are bundled in ``weights/cvvdp``.
+
 Zhang, Isola, Efros, Shechtman, Wang, "The Unreasonable Effectiveness of Deep
 Features as a Perceptual Metric", CVPR 2018.  Canonical implementation:
 ``richzhang/PerceptualSimilarity``.  LPIPS is the one metric here whose
@@ -60,6 +69,9 @@ __all__ = [
     "rgb_to_luma_reference",
     "lpips_reference",
     "ssimulacra2_reference",
+    "butteraugli_reference",
+    "butteraugli_pnorm_reference",
+    "cvvdp_reference",
     "load_lpips_weights",
     "LUMA_COEFFS",
     "MS_SSIM_WEIGHTS",
@@ -688,3 +700,546 @@ def ssimulacra2_reference(x: np.ndarray, y: np.ndarray,
     if s > 0:
         return float(100.0 - 10.0 * s ** 0.6276336467831387)
     return 100.0
+
+
+# --------------------------------------------------------------------------- #
+# Butteraugli
+# --------------------------------------------------------------------------- #
+#
+# lib/jxl/butteraugli/butteraugli.cc (libjxl), statement for statement, in
+# float64.  ``ButteraugliComparator`` path: ``OpsinDynamicsImage`` ->
+# ``SeparateFrequencies`` -> ``DiffmapPsychoImage``, once at full and once at
+# half resolution.  The only deliberate differences from the C++ are the
+# precision and ``log`` where it calls ``FastLog2f`` (a rational approximation
+# good to ~3e-7).
+
+_BA_MIX = np.array([
+    [0.29956550340058319, 0.63373087833825936, 0.077705617820981968],
+    [0.22158691104574774, 0.69391388044116142, 0.0987313588422],
+    [0.02, 0.02, 0.20480129041026129],
+])
+_BA_BIAS = np.array([1.7557483643287353, 1.7557483643287353, 12.226454707163354])
+_BA_WMUL = (400.0, 1.50815703118, 0.0,
+            2150.0, 10.6195433239, 16.2176043152,
+            29.2353797994, 0.844626970982, 0.703646627719)
+_BA_GLOBAL_SCALE = 1.0 / (17.83 * 0.79079917404)
+
+# (dy, dx) of every tap of the 16 line kernels, MaltaUnit(MaltaTag) ...
+_BA_MALTA_HF = (
+    ((0, -4), (0, -3), (0, -2), (0, -1), (0, 0), (0, 1), (0, 2), (0, 3), (0, 4)),
+    ((-4, 0), (-3, 0), (-2, 0), (-1, 0), (0, 0), (1, 0), (2, 0), (3, 0), (4, 0)),
+    ((-3, -3), (-2, -2), (-1, -1), (0, 0), (1, 1), (2, 2), (3, 3)),
+    ((-3, 3), (-2, 2), (-1, 1), (0, 0), (1, -1), (2, -2), (3, -3)),
+    ((-4, 1), (-3, 1), (-2, 1), (-1, 0), (0, 0), (1, 0), (2, -1), (3, -1), (4, -1)),
+    ((-4, -1), (-3, -1), (-2, -1), (-1, 0), (0, 0), (1, 0), (2, 1), (3, 1), (4, 1)),
+    ((-1, -4), (-1, -3), (-1, -2), (0, -1), (0, 0), (0, 1), (1, 2), (1, 3), (1, 4)),
+    ((1, -4), (1, -3), (1, -2), (0, -1), (0, 0), (0, 1), (-1, 2), (-1, 3), (-1, 4)),
+    ((-3, -2), (-2, -1), (-1, -1), (0, 0), (1, 1), (2, 1), (3, 2)),
+    ((-3, 2), (-2, 1), (-1, 1), (0, 0), (1, -1), (2, -1), (3, -2)),
+    ((-2, -3), (-1, -2), (-1, -1), (0, 0), (1, 1), (1, 2), (2, 3)),
+    ((-2, 3), (-1, 2), (-1, 1), (0, 0), (1, -1), (1, -2), (2, -3)),
+    ((1, -4), (1, -3), (1, -2), (0, -1), (0, 0), (0, 1), (-1, 2), (-1, 3), (-1, 4)),
+    ((-1, -4), (-1, -3), (-1, -2), (0, -1), (0, 0), (0, 1), (1, 2), (1, 3), (1, 4)),
+    ((-4, -1), (-3, -1), (-2, -1), (-1, 0), (0, 0), (1, 0), (2, 1), (3, 1), (4, 1)),
+    ((-4, 1), (-3, 1), (-2, 1), (-1, 0), (0, 0), (1, 0), (2, -1), (3, -1), (4, -1)),
+)
+# ... and MaltaUnit(MaltaTagLF), five taps each.
+_BA_MALTA_LF = (
+    ((0, -4), (0, -2), (0, 0), (0, 2), (0, 4)),
+    ((-4, 0), (-2, 0), (0, 0), (2, 0), (4, 0)),
+    ((-3, -3), (-2, -2), (0, 0), (2, 2), (3, 3)),
+    ((-3, 3), (-2, 2), (0, 0), (2, -2), (3, -3)),
+    ((-4, 1), (-2, 1), (0, 0), (2, -1), (4, -1)),
+    ((-4, -1), (-2, -1), (0, 0), (2, 1), (4, 1)),
+    ((-1, -4), (-1, -2), (0, 0), (1, 2), (1, 4)),
+    ((1, -4), (1, -2), (0, 0), (-1, 2), (-1, 4)),
+    ((-3, -2), (-2, -1), (0, 0), (2, 1), (3, 2)),
+    ((-3, 2), (-2, 1), (0, 0), (2, -1), (3, -2)),
+    ((-2, -3), (-1, -2), (0, 0), (1, 2), (2, 3)),
+    ((-2, 3), (-1, 2), (0, 0), (1, -2), (2, -3)),
+    ((2, -4), (1, -2), (0, 0), (-1, 2), (-2, 4)),
+    ((-2, -4), (-1, -2), (0, 0), (1, 2), (2, 4)),
+    ((-4, -2), (-2, -1), (0, 0), (2, 1), (4, 2)),
+    ((-4, 2), (-2, 1), (0, 0), (2, -1), (4, -2)),
+)
+
+
+def _ba_kernel(sigma: float) -> np.ndarray:
+    """``ComputeKernel``: a Gaussian truncated at ``int(2.25 * sigma)``."""
+    r = max(1, int(2.25 * abs(sigma)))
+    t = np.arange(-r, r + 1, dtype=np.float64)
+    return np.exp(-t * t / (2.0 * sigma * sigma))
+
+
+def _ba_blur_axis(img: np.ndarray, k: np.ndarray, axis: int) -> np.ndarray:
+    v = np.moveaxis(img, axis, 0)
+    n, r = v.shape[0], len(k) // 2
+    out = np.zeros_like(v)
+    if len(k) == 5:                       # Separable5: mirrored border
+        k = k / k.sum()
+        for t in range(-r, r + 1):
+            i = np.arange(n) + t
+            i = np.where(i < 0, -i - 1, i)
+            i = np.where(i >= n, 2 * n - 1 - i, i)
+            out += k[t + r] * v[i]
+    else:                                 # truncated and renormalised border
+        for i in range(n):
+            lo, hi = max(0, i - r), min(n - 1, i + r)
+            w = k[lo - i + r:hi - i + r + 1]
+            out[i] = np.tensordot(w, v[lo:hi + 1], axes=(0, 0)) / w.sum()
+    return np.moveaxis(out, 0, axis)
+
+
+def _ba_blur(img: np.ndarray, sigma: float) -> np.ndarray:
+    k = _ba_kernel(sigma)
+    return _ba_blur_axis(_ba_blur_axis(img, k, -1), k, -2)
+
+
+def _ba_opsin(rgb: np.ndarray, intensity_target: float) -> np.ndarray:
+    """``OpsinDynamicsImage``: linear RGB -> Butteraugli's XYB."""
+    def absorb(v):
+        return np.einsum("ji,ihw->jhw", _BA_MIX, v) + _BA_BIAS[:, None, None]
+
+    def gamma(v):
+        return 19.245013259874995 * np.log(np.maximum(v, 0.0) + 9.9710635769299145) \
+            - 23.16046239805755
+
+    pre = np.maximum(absorb(_ba_blur(rgb, 1.2) * intensity_target),
+                     _BA_BIAS[:, None, None])
+    pre = np.maximum(pre, 1e-4)
+    sens = np.maximum(gamma(pre) / pre, 1e-4)
+    cur = np.maximum(absorb(rgb * intensity_target) * sens, _BA_BIAS[:, None, None])
+    return np.stack([cur[0] - cur[1], cur[0] + cur[1], cur[2]])
+
+
+def _ba_remove_around_zero(x, w):
+    return np.where(x > w, x - w, np.where(x < -w, x + w, 0.0))
+
+
+def _ba_amplify_around_zero(x, w):
+    return np.where(x > w, x + w, np.where(x < -w, x - w, x + x))
+
+
+def _ba_maximum_clamp(v, m):
+    mul = 0.724216145665
+    return np.where(v >= m, (v - m) * mul + m,
+                    np.where(v < -m, (v + m) * mul - m, v))
+
+
+def _ba_separate(xyb: np.ndarray):
+    """``SeparateFrequencies``: ``(lf[3], mf[3], hf[2], uhf[2])``."""
+    lf = _ba_blur(xyb, 7.15593339443)
+    mf = xyb - lf
+    lf = np.stack([lf[0] * 33.832837186260, lf[1] * 14.458268100570,
+                   (lf[2] - 0.362267051518 * lf[1]) * 49.87984651440])
+
+    low = _ba_blur(mf, 3.22489901262)
+    hf = mf[:2] - low[:2]
+    mf = np.stack([_ba_remove_around_zero(low[0], 0.29),
+                   _ba_amplify_around_zero(low[1], 0.1), low[2]])
+    s = 0.653020556257                                     # SuppressXByY
+    hf[0] = hf[0] * (46.0 / (hf[1] * hf[1] + 46.0) * (1.0 - s) + s)
+
+    low = _ba_blur(hf, 1.56416327805)
+    uhf_x = _ba_remove_around_zero(hf[0] - low[0], 0.04)
+    hf_x = _ba_remove_around_zero(low[0], 1.5)
+    hf_y = _ba_maximum_clamp(low[1], 28.4691806922)
+    uhf_y = _ba_maximum_clamp(hf[1] - hf_y, 5.19175294647) * 2.69313763794
+    hf_y = _ba_amplify_around_zero(hf_y * 2.155, 0.132)
+    return lf, mf, np.stack([hf_x, hf_y]), np.stack([uhf_x, uhf_y])
+
+
+def _ba_half_open(r0, r1, small, big):
+    """Signed distance of ``r1`` outside ``[small, big] * |r0|``, on r0's side."""
+    a = np.abs(r0)
+    s = np.where(r0 < 0, -1.0, 1.0)
+    t = s * r1
+    return s * (np.maximum(small * a - t, 0.0) - np.maximum(t - big * a, 0.0))
+
+
+def _ba_malta(r0, r1, w_0gt1, w_0lt1, norm1, lf: bool) -> np.ndarray:
+    """``MaltaDiffMap`` / ``MaltaDiffMapLF``."""
+    mulli = 0.611612573796 if lf else 0.39905817637
+    length = 3.75
+    w0 = mulli * np.sqrt(0.5 * w_0gt1) / (length * 2 + 1) * norm1
+    w1 = mulli * np.sqrt(0.33 * w_0lt1) / (length * 2 + 1) * norm1
+    den = norm1 + 0.5 * (np.abs(r0) + np.abs(r1))
+    diffs = w0 / den * (r0 - r1) + w1 / den * _ba_half_open(r0, r1, 0.55, 1.05)
+
+    h, w = diffs.shape
+    p = np.pad(diffs, 4)
+    out = np.zeros_like(diffs)
+    for line in (_BA_MALTA_LF if lf else _BA_MALTA_HF):
+        acc = np.zeros_like(diffs)
+        for dy, dx in line:
+            acc += p[4 + dy:4 + dy + h, 4 + dx:4 + dx + w]
+        out += acc * acc
+    return out
+
+
+def _ba_l2_asymmetric(r0, r1, w_0gt1, w_0lt1):
+    d = r0 - r1
+    v = _ba_half_open(r0, r1, 0.4, 1.0)
+    return 0.8 * w_0gt1 * d * d + 0.8 * w_0lt1 * v * v
+
+
+def _ba_fuzzy_erosion(v: np.ndarray) -> np.ndarray:
+    h, w = v.shape
+    p = np.pad(v, 3, constant_values=np.inf)
+    cand = [v, 2 * v, 2 * v]
+    for dy in (-3, 0, 3):
+        for dx in (-3, 0, 3):
+            if dy or dx:
+                cand.append(p[3 + dy:3 + dy + h, 3 + dx:3 + dx + w])
+    m = np.sort(np.stack(cand), axis=0)
+    return 0.45 * m[0] + 0.3 * m[1] + 0.25 * m[2]
+
+
+def _ba_diffmap(rgb0, rgb1, intensity_target, hf_asymmetry, xmul) -> np.ndarray:
+    lf0, mf0, hf0, uhf0 = _ba_separate(_ba_opsin(rgb0, intensity_target))
+    lf1, mf1, hf1, uhf1 = _ba_separate(_ba_opsin(rgb1, intensity_target))
+    a = hf_asymmetry
+    ra = np.sqrt(a)
+    w = _BA_WMUL
+
+    ac_x = (_ba_malta(uhf0[0], uhf1[0], 173.5 * a, 173.5 / a, 5.0, False)
+            + _ba_malta(hf0[0], hf1[0], 6923.99476109 * ra, 6923.99476109 / ra,
+                        8051.15833247, True)
+            + _ba_malta(mf0[0], mf1[0], 8246.75321353, 8246.75321353,
+                        1009002.70582, True)
+            + _ba_l2_asymmetric(hf0[0], hf1[0], w[0] * a, w[0] / a)
+            + w[3] * (mf0[0] - mf1[0]) ** 2)
+    ac_y = (_ba_malta(uhf0[1], uhf1[1], 1.10039032555 * a, 1.10039032555 / a,
+                      71.7800275169, False)
+            + _ba_malta(hf0[1], hf1[1], 18.7237414387 * ra, 18.7237414387 / ra,
+                        4498534.45232, True)
+            + _ba_malta(mf0[1], mf1[1], 37.0819870399, 37.0819870399,
+                        130262059.556, True)
+            + _ba_l2_asymmetric(hf0[1], hf1[1], w[1] * a, w[1] / a)
+            + w[4] * (mf0[1] - mf1[1]) ** 2)
+    ac_b = w[5] * (mf0[2] - mf1[2]) ** 2
+    dc = [w[6 + c] * (lf0[c] - lf1[c]) ** 2 for c in range(3)]
+
+    def activity(hf, uhf):
+        xd = (uhf[0] + hf[0]) * 2.5
+        yd = uhf[1] * 0.4 + hf[1] * 0.4
+        m = np.sqrt(xd * xd + yd * yd)
+        mul = 6.19424080439
+        bias = mul * 12.61050594197
+        return _ba_blur(np.sqrt(mul * m + bias) - np.sqrt(bias), 2.7)
+
+    act0, act1 = activity(hf0, uhf0), activity(hf1, uhf1)
+    ac_y = ac_y + 10.0 * (act0 - act1) ** 2
+    mask = _ba_fuzzy_erosion(act0)
+
+    def curve(v, offset, scaler, mul):
+        return (_BA_GLOBAL_SCALE * (1.0 + mul / (scaler * v + offset))) ** 2
+
+    m_ac = curve(mask, 0.829591754942, 0.451936922203, 2.5485944793)
+    m_dc = curve(mask, 0.20025578522, 3.87449418804, 0.505054525019)
+    return np.sqrt((dc[0] * xmul + dc[1] + dc[2]) * m_dc
+                   + (ac_x * xmul + ac_y + ac_b) * m_ac)
+
+
+def butteraugli_reference(x: np.ndarray, y: np.ndarray, data_range: float = 255.0,
+                          *, intensity_target: float = 80.0,
+                          hf_asymmetry: float = 1.0, xmul: float = 1.0,
+                          linear: bool = False) -> np.ndarray:
+    """Butteraugli's ``(H, W)`` difference map of one sRGB pair, ``(3, H, W)``.
+
+    ``x`` is the original.  The score libjxl calls *the* Butteraugli distance
+    is ``map.max()``; :func:`butteraugli_pnorm_reference` is the other number
+    ``butteraugli_main`` prints.  ``linear=True`` skips the sRGB decoding.
+    """
+    x = np.asarray(x, dtype=np.float64) / float(data_range)
+    y = np.asarray(y, dtype=np.float64) / float(data_range)
+    if x.shape != y.shape or x.ndim != 3 or x.shape[0] != 3:
+        raise ValueError(f"expected two (3,H,W) images, got {x.shape} / {y.shape}")
+    if not linear:
+        x, y = _s2_srgb_to_linear(x), _s2_srgb_to_linear(y)
+
+    h, w = x.shape[1:]
+    if h < 8 or w < 8:                    # ButteraugliDiffmapSmall<8>
+        bh, bw = max(8 - h, 0), max(8 - w, 0)
+        pad = ((0, 0), (bh // 2, bh - bh // 2), (bw // 2, bw - bw // 2))
+        d = butteraugli_reference(
+            np.pad(x, pad, "edge"), np.pad(y, pad, "edge"), 1.0,
+            intensity_target=intensity_target, hf_asymmetry=hf_asymmetry,
+            xmul=xmul, linear=True)
+        return d[bh // 2:bh // 2 + h, bw // 2:bw // 2 + w]
+
+    args = (intensity_target, hf_asymmetry, xmul)
+    d = _ba_diffmap(x, y, *args)
+    if (h + 1) // 2 >= 8 and (w + 1) // 2 >= 8:
+        sub = _ba_diffmap(_s2_downsample(x), _s2_downsample(y), *args)
+        up = np.repeat(np.repeat(sub, 2, 0), 2, 1)[:h, :w]
+        d = d * (1.0 - 0.3 * 0.5) + 0.5 * up               # AddSupersampled2x
+    return d
+
+
+def butteraugli_pnorm_reference(diffmap: np.ndarray, p: float = 3.0) -> float:
+    """``ComputeDistanceP``: the mean of the p-, 2p- and 4p-norms."""
+    d = np.asarray(diffmap, dtype=np.float64)
+    return float(np.mean([np.mean(d ** (p * k)) ** (1.0 / (p * k)) for k in (1, 2, 4)]))
+
+
+# --------------------------------------------------------------------------- #
+# ColorVideoVDP
+# --------------------------------------------------------------------------- #
+#
+# pycvvdp 0.5.8 (gfxdisp/ColorVideoVDP), the base ``cvvdp`` model with its
+# shipped parameter file, in float64 numpy: display model -> DKL opponent
+# colour -> temporal channels -> Weber-contrast Laplacian pyramid ->
+# castleCSF sensitivity -> mutual masking -> pooling -> JOD.  Function names
+# follow upstream's.
+
+_CV_XYZ_TO_LMS2006 = np.array([
+    [0.187596268556126, 0.585168649077728, -0.026384263306304],
+    [-0.133397430663221, 0.405505777260049, 0.034502127690364],
+    [0.000244379021663, -0.000542995890619, 0.019406849066323]])
+_CV_LMS2006_TO_DKLD65 = np.array([
+    [1.0, 1.0, 0.0],
+    [1.0, -2.311130179947035, 0.0],
+    [-1.0, -1.0, 50.977571328718781]])
+
+
+def _cv_json(name: str) -> dict:
+    import json
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parent / "weights" / "cvvdp" / (name + ".json")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _cv_display(name: str):
+    """``(v01 -> absolute linear RGB, RGB -> DKL matrix, pixels per degree)``."""
+    m = _cv_json("display_models")[name]
+    cs = _cv_json("color_spaces")[m.get("colorspace", "sRGB")]
+    peak = float(m["max_luminance"])
+    contrast = (peak / m["min_luminance"] if "min_luminance" in m
+                else m.get("contrast", 500))
+    amb, expo = m.get("E_ambient", 0), m.get("exposure", 1)
+    black = peak / contrast
+    refl = amb / np.pi * m.get("k_refl", 0.005)
+    eotf = cs["EOTF"]
+
+    def pq(v):
+        t = v ** (1.0 / 78.84375)
+        return 10000.0 * (np.maximum(t - 0.8359375, 0.0)
+                          / (18.8515625 - 18.6875 * t)) ** (1.0 / 0.1593017578125)
+
+    def hlg(v):
+        g = 1.2
+        if peak > 1000:
+            g = (1.2 + 0.42 * np.log10(peak / 1000)
+                 - 0.07623 * np.log10(max(amb, 0.001) / 5))
+        a = 0.17883277
+        b, c = 1 - 4 * a, 0.5 - a * np.log(4 * a)
+        s = np.where(v <= 0.5, v * v / 3.0, (np.exp((v - c) / a) + b) / 12.0)
+        ys = 0.2627 * s[:, 0] + 0.6780 * s[:, 1] + 0.0593 * s[:, 2]
+        return ys[:, None] ** (g - 1.0) * s
+
+    def forward(v):
+        if eotf == "linear":
+            return np.clip(v * expo, max(0.005, black), peak) + refl
+        v = np.clip(v, 0.0, 1.0)
+        if eotf == "PQ":
+            return np.clip(pq(v) * expo, 0.005, peak) + black + refl
+        rel = (_s2_srgb_to_linear(v) if eotf == "sRGB"
+               else hlg(v) if eotf == "HLG" else v ** float(eotf))
+        if expo != 1 or eotf not in ("sRGB", "HLG"):
+            rel = np.clip(rel * expo, 0.0, 1.0)
+        return (peak - black) * rel + black + refl
+
+    if "pixels_per_degree" in m:
+        ppd = m["pixels_per_degree"]
+    else:
+        w, h = m["resolution"]
+        ar = w / h
+        dist = m.get("viewing_distance_meters",
+                     m.get("viewing_distance_inches", 0) * 0.0254)
+        if "fov_diagonal" in m:
+            px = np.hypot(w, h) / (2.0 * np.tan(np.radians(m["fov_diagonal"] * 0.5)))
+            height = 2 * (h / 2 / px) * dist
+        else:
+            diag = (m["diagonal_size_meters"] / 0.0254 if "diagonal_size_meters" in m
+                    else m["diagonal_size_inches"])
+            height = np.sqrt((diag * 25.4) ** 2 / (1 + ar ** 2)) / 1000
+        ppd = 1.0 / (2 * np.degrees(np.arctan(0.5 * (ar * height) / w / dist)))
+
+    rgb2xyz = np.array([cs["RGB2X"], cs["RGB2Y"], cs["RGB2Z"]], dtype=np.float64)
+    return forward, _CV_LMS2006_TO_DKLD65 @ _CV_XYZ_TO_LMS2006 @ rgb2xyz, float(ppd)
+
+
+def _cv_safe_pow(x, p):
+    return (x + 1e-5) ** p - 1e-5 ** p
+
+
+def _cv_lp_norm(x, p, axis, normalize):
+    n = 1.0
+    if normalize:
+        n = np.prod([x.shape[a] for a in np.atleast_1d(axis)])
+    return _cv_safe_pow(_cv_safe_pow(x, p).sum(axis=axis) / n, 1.0 / p)
+
+
+def _cv_temporal_filters(fps: float, par: dict) -> np.ndarray:
+    """``get_temporal_filters``: ``(4, N)`` -- Y sust., rg, yv, Y transient."""
+    n = int(np.ceil(0.250 * fps / 2) * 2) + 1
+    om = np.linspace(0, fps / 2, n // 2 + 1)
+    s, b = par["sigma_tf"], par["beta_tf"]
+    r = [np.exp(-om ** b[c] / s[c]) for c in range(3)]
+    r.append(np.exp(-(om ** b[3] - 5.0 ** b[3]) ** 2 / s[3]))
+    return np.stack([np.fft.fftshift(np.fft.irfft(v, n=n)) for v in r])
+
+
+def _cv_reduce_axis(x: np.ndarray, axis: int) -> np.ndarray:
+    k = (0.05, 0.25, 0.4, 0.25, 0.05)
+    v = np.moveaxis(x, axis, 0)
+    p = np.concatenate([v[1::-1], v, v[:-3:-1]])           # symmetric padding
+    n = (v.shape[0] + 1) // 2
+    return np.moveaxis(sum(k[t] * p[t:t + 2 * n - 1:2] for t in range(5)), 0, axis)
+
+
+def _cv_expand_axis(x: np.ndarray, size: int, axis: int) -> np.ndarray:
+    k = (0.05, 0.25, 0.4, 0.25, 0.05)
+    v = np.moveaxis(x, axis, 0)
+    z = np.zeros((size + 4,) + v.shape[1:])
+    z[2:-2:2] = v                                          # interleave zeros
+    z[0] = v[0]
+    z[-2 + size % 2] = v[-1]
+    return np.moveaxis(sum(2 * k[t] * z[t:t + size] for t in range(5)), 0, axis)
+
+
+def _cv_blur(m: np.ndarray) -> np.ndarray:
+    """torchvision ``GaussianBlur(13, 3)``: reflected border."""
+    t = np.arange(-6, 7, dtype=np.float64)
+    k = np.exp(-0.5 * (t / 3.0) ** 2)
+    k /= k.sum()
+    for ax in (-2, -1):
+        v = np.moveaxis(m, ax, 0)
+        p = np.concatenate([v[6:0:-1], v, v[-2:-8:-1]])
+        m = np.moveaxis(sum(k[i] * p[i:i + v.shape[0]] for i in range(13)), 0, ax)
+    return m
+
+
+def cvvdp_reference(x: np.ndarray, y: np.ndarray, data_range: float = 255.0,
+                    *, display: str = "standard_4k",
+                    fps: Optional[float] = None) -> float:
+    """ColorVideoVDP quality in JOD of one image or clip. 10 is identical.
+
+    ``x`` is the reference and ``y`` the test -- upstream's ``predict`` takes
+    them the other way round.  ``(3, H, W)`` is an image; ``(T, 3, H, W)`` with
+    ``fps`` is a clip.  A one-frame clip is an image, as upstream.
+    """
+    par = _cv_json("cvvdp_parameters")
+    lut = _cv_json("csf_lut_weber_fixed_size")
+    forward, m_dkl, ppd = _cv_display(display)
+
+    x = np.asarray(x, dtype=np.float64) / float(data_range)
+    y = np.asarray(y, dtype=np.float64) / float(data_range)
+    if x.shape != y.shape:
+        raise ValueError(f"shape mismatch: {x.shape} vs {y.shape}")
+    if x.ndim == 3:
+        x, y = x[None], y[None]
+    frames = x.shape[0]
+    if frames > 1 and not fps:
+        raise ValueError("a clip needs fps")
+
+    def dkl(v):
+        return np.einsum("ji,tihw->tjhw", m_dkl, forward(v))
+
+    test, refr = dkl(y), dkl(x)
+    if frames > 1:
+        f = _cv_temporal_filters(fps, par)
+        n = f.shape[1]
+
+        def temporal(v):
+            p = np.concatenate([np.repeat(v[:1], n - 1, axis=0), v])
+            return np.stack([sum(f[c][j] * p[n - 1 - j:len(p) - j, 0 if c == 3 else c]
+                                 for j in range(n)) for c in range(4)], axis=1)
+        test, refr = temporal(test), temporal(refr)
+    nch = test.shape[1]
+
+    # pyramid height and band frequencies (lpyr_dec.__init__)
+    h, w = x.shape[-2:]
+    max_levels = int(np.floor(np.log2(min(h, w)))) - 1
+    bands = np.concatenate([[1.0], 2.0 ** -np.arange(0.0, 14.0) * 0.3228]) * ppd / 2.0
+    height = int(np.clip(np.nonzero(bands <= 0.2)[0][0] + 1, 0, max_levels))
+    freqs = np.array([1.0] + [0.3228 * 2.0 ** -k for k in range(height)]) * ppd / 2.0
+    freqs[-1] = 0.1
+
+    def gaussian(v):
+        out = [v]
+        for _ in range(height):
+            out.append(_cv_reduce_axis(_cv_reduce_axis(out[-1], -2), -1))
+        return out
+
+    gt, gr = gaussian(test), gaussian(refr)
+
+    log_l = np.log10(lut["L_bkg"])
+    log_rho = np.log10(lut["rho"])
+    table = [np.array(lut[k]) for k in ("o0_c1", "o0_c2", "o0_c3", "o5_c1")]
+    corr = 10.0 ** (par["sensitivity_correction"] / 20.0)
+
+    def sensitivity(rho, log_bkg):                          # -> (T, nch, h, w)
+        r = np.log10(rho)
+        i = int(np.clip(np.searchsorted(log_rho, r) - 1, 0, len(log_rho) - 2))
+        out = []
+        for c in range(nch):
+            t = table[c]
+            line = t[:, i] + (t[:, i + 1] - t[:, i]) / (log_rho[i + 1] - log_rho[i]) \
+                * (r - log_rho[i])
+            pos = np.clip((log_bkg - log_l[0]) / (log_l[-1] - log_l[0])
+                          * (len(log_l) - 1), 0, len(log_l) - 1)
+            lo = pos.astype(np.int64)
+            hi = np.minimum(lo + 1, len(log_l) - 1)
+            fr = pos - lo
+            out.append(10.0 ** (line[lo] * (1 - fr) + line[hi] * fr) * corr)
+        return np.concatenate(out, axis=1)
+
+    p = par["mask_p"]
+    q = np.array(par["mask_q"])[:nch].reshape(1, nch, 1, 1)
+    gain = np.array([1.0, 1.45, 1.0, 1.0])[:nch].reshape(1, nch, 1, 1)
+    xcm = (2.0 ** np.array(par["xcm_weights"])).reshape(4, 4)[:nch, :nch]
+    d_max = 10.0 ** par["d_max"]
+
+    q_band = np.zeros((nch, frames, height + 1))
+    for b in range(height + 1):
+        if b == height:
+            lt = np.maximum(gt[b][:, :1], 0.01).mean(axis=(-1, -2), keepdims=True)
+            lr = np.maximum(gr[b][:, :1], 0.01).mean(axis=(-1, -2), keepdims=True)
+            ct, cr = gt[b], gr[b]
+        else:
+            size = gt[b].shape[-2:]
+            et, er = (_cv_expand_axis(_cv_expand_axis(g[b + 1], size[0], -2), size[1], -1)
+                      for g in (gt, gr))
+            lt, lr = np.maximum(et[:, :1], 0.01), np.maximum(er[:, :1], 0.01)
+            ct, cr = gt[b] - et, gr[b] - er
+        mul = 1.0 if b in (0, height) else 2.0             # get_band()
+        ct = np.minimum(ct / lt, 1000.0) * mul
+        cr = np.minimum(cr / lr, 1000.0) * mul
+        s = sensitivity(freqs[b], np.log10(lr))
+        if b == height:
+            d = np.abs(ct - cr) * s
+        else:
+            tp, rp = ct * s * gain, cr * s * gain
+            mm = np.minimum(np.abs(tp), np.abs(rp))
+            if min(mm.shape[-2:]) > int(par["pu_dilate"] * 2):
+                mm = _cv_blur(mm)
+            mm = _cv_safe_pow(np.abs(mm * 10.0 ** par["mask_c"]), q)
+            m = np.einsum("tihw,ij->tjhw", mm, xcm)
+            du = _cv_safe_pow(np.abs(tp - rp), p) / (1.0 + m)
+            d = d_max * du / (d_max + du)
+        q_band[:, :, b] = _cv_lp_norm(d, par["beta"], (-2, -1), True).T
+
+    ch_w = np.array([1.0, par["ch_chrom_w"], par["ch_chrom_w"], par["ch_trans_w"]])[:nch]
+    band_w = np.ones((nch, height + 1))
+    band_w[:, -1] = np.array(par["baseband_weight"])[:nch]
+    q_sc = _cv_lp_norm(q_band * (ch_w[:, None] * band_w)[:, None], par["beta_sch"], 2, False)
+    q_tc = _cv_lp_norm(q_sc, par["beta_tch"], 0, False)
+    score = (q_tc[0] * par["image_int"] if frames == 1
+             else _cv_lp_norm(q_tc, par["beta_t"], 0, True))
+    a, e = par["jod_a"], par["jod_exp"]
+    if score <= 0.1:                                       # met2jod
+        return float(10.0 - a * 0.1 ** (e - 1.0) * score)
+    return float(10.0 - a * score ** e)

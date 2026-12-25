@@ -19,7 +19,7 @@ from frame_analytics import functional as functional
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 METRIC_MODULES = (
-    "adm", "ciede2000", "dss", "flip", "fsim", "haarpsi", "iwssim",
+    "adm", "butteraugli", "ciede2000", "cvvdp", "dss", "flip", "fsim", "haarpsi", "iwssim",
     "mdsi", "ms_gmsd", "nlpd", "psnrhvs", "scielab", "srsim", "vifp", "vsi",
 )
 
