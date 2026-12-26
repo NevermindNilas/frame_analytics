@@ -73,10 +73,30 @@ _load_attempted = False
 _load_error: Optional[str] = None
 
 
+_threads = 0
+_on_threads: list = []      # told the pool's new size when it changes
+
+
+def _set_threads(cpu, n: int) -> None:
+    global _threads
+    size = cpu.fa_cpu_set_num_threads(int(n))
+    _threads = n
+    for told in _on_threads:
+        told(size)
+
+
+def sync_threads() -> None:
+    """Follow ``torch.set_num_threads``."""
+    n = torch.get_num_threads()
+    if n != _threads and _ext is not None:
+        _set_threads(_ext.cpu, n)
+
+
 def load(force: bool = False) -> Optional[_Native]:
     """Load (building first if necessary) and return the native libraries."""
     global _ext, _load_attempted, _load_error
     if _ext is not None and not force:
+        sync_threads()
         return _ext
     if _load_attempted and not force:
         return None
@@ -96,9 +116,8 @@ def load(force: bool = False) -> Optional[_Native]:
     try:
         _cabi.start_builds(cuda=want_cuda)
         native.cpu, native.cpu_origin, native.cpu_isa = _cabi.load_cpu()
-        # the pool is built on first use, so the thread count has to land
-        # before any kernel runs; there is no ATen to ask across a C boundary
-        native.cpu.fa_cpu_set_num_threads(int(torch.get_num_threads()))
+        # there is no ATen to ask for the thread count across a C boundary
+        _set_threads(native.cpu, torch.get_num_threads())
         _load_error = None
     except Exception as exc:  # pragma: no cover - environment dependent
         _ext = None

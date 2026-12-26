@@ -28,6 +28,9 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
@@ -156,20 +159,28 @@ static inline void cpu_relax() {
 
 class TaskPool {
  public:
-  explicit TaskPool(int nworkers) {
-    workers_.reserve(nworkers);
-    for (int i = 0; i < nworkers; ++i)
-      workers_.emplace_back([this, i] { worker(i); });
-  }
+  explicit TaskPool(int nthreads) { resize(nthreads); }
 
-  int size() const { return static_cast<int>(workers_.size()) + 1; }
+  // Threads a job may use, the caller included.
+  int size() const { return use_.load(std::memory_order_relaxed) + 1; }
+
+  // Takes effect between jobs. Shrinking leaves the surplus workers parked.
+  void resize(int nthreads) {
+    std::lock_guard<std::mutex> job(run_mu_);
+    const int n = std::max(0, nthreads - 1);
+    // a new worker starts from the current generation: from zero it would take
+    // the last finished job for one it has yet to join
+    const uint64_t seen = job_.load(std::memory_order_relaxed) >> kJobBits;
+    for (int i = static_cast<int>(workers_.size()); i < n; ++i)
+      workers_.emplace_back([this, i, seen] { worker(i, seen); });
+    use_.store(n, std::memory_order_relaxed);
+  }
 
   void run(int64_t ntasks, const std::function<void(int64_t)>& fn) {
     if (ntasks <= 0) return;
-    const int W = static_cast<int>(workers_.size());
     // A task that itself calls run() (or a pool worker doing so) would wait on
     // a pool it is part of: run those inline.
-    if (W == 0 || ntasks == 1 || in_pool_) {
+    if (size() == 1 || ntasks == 1 || in_pool_) {
       for (int64_t i = 0; i < ntasks; ++i) fn(i);
       return;
     }
@@ -186,7 +197,7 @@ class TaskPool {
     // The calling thread takes a share too, so `ntasks - 1` helpers is the
     // most that can ever be useful.  Waking all 16 for three tasks cost more
     // in cursor contention than the tasks did in work.
-    const int want = static_cast<int>(std::min<int64_t>(ntasks - 1, W));
+    const int want = static_cast<int>(std::min<int64_t>(ntasks - 1, size() - 1));
 
     fn_ = &fn;
     total_.store(ntasks, std::memory_order_relaxed);
@@ -235,8 +246,7 @@ class TaskPool {
     }
   }
 
-  void worker(int id) {
-    uint64_t seen = 0;
+  void worker(int id, uint64_t seen) {
     for (;;) {
       bool woke = false;
       for (int i = 0; i < SPIN_ROUNDS; ++i) {
@@ -289,27 +299,46 @@ class TaskPool {
   static constexpr uint64_t kJobMask = (uint64_t{1} << kJobBits) - 1;
   FA_PAD std::atomic<uint64_t> job_{0};
   FA_PAD std::atomic<bool> stop_{false};
+  std::atomic<int> use_{0};   // workers a job may wake; the rest stay parked
 };
 
 thread_local bool TaskPool::in_pool_ = false;
 
 // The thread count used to arrive as at::get_num_threads(); across a C boundary
 // there is no ATen to ask, so the loader sets it from torch.get_num_threads()
-// before the first call.  Only the first reader wins -- the pool is built once.
+// before a call and again whenever it changes.
 static std::atomic<int> g_nthreads{0};
-static std::once_flag g_pool_once;
-static TaskPool* g_pool = nullptr;
+static std::atomic<TaskPool*> g_pool{nullptr};
+static std::mutex* g_pool_mu = new std::mutex;   // guards building it
+
+#if !defined(_WIN32)
+// fork() copies the pool but not its threads: a job in the child would wait for
+// them forever (a DataLoader worker after the parent has scored something).
+// The child drops the copy, whose locks may be held, and builds its own.
+static void forget_pool_in_child() {
+  g_pool.store(nullptr, std::memory_order_relaxed);
+  g_pool_mu = new std::mutex;
+}
+#endif
 
 // Deliberately leaked: joining worker threads during static destruction races
 // with the interpreter tearing down around us.
 static TaskPool& pool() {
-  std::call_once(g_pool_once, [] {
+  TaskPool* p = g_pool.load(std::memory_order_acquire);
+  if (p) return *p;
+  std::lock_guard<std::mutex> lk(*g_pool_mu);
+  p = g_pool.load(std::memory_order_relaxed);
+  if (!p) {
+#if !defined(_WIN32)
+    static const int hooked = pthread_atfork(nullptr, nullptr, forget_pool_in_child);
+    (void)hooked;
+#endif
     int n = g_nthreads.load(std::memory_order_relaxed);
     if (n <= 0) n = static_cast<int>(std::thread::hardware_concurrency());
-    if (n <= 0) n = 1;
-    g_pool = new TaskPool(std::max(0, n - 1));
-  });
-  return *g_pool;
+    p = new TaskPool(std::max(1, n));
+    g_pool.store(p, std::memory_order_release);
+  }
+  return *p;
 }
 
 // -------------------------------------------------------------------------
@@ -1761,7 +1790,9 @@ FA_API int fa_cpu_has_avx2(void) {
 
 FA_API int fa_cpu_set_num_threads(int n) {
   if (n > 0) g_nthreads.store(n, std::memory_order_relaxed);
-  return pool().size();
+  TaskPool& p = pool();
+  if (n > 0 && p.size() != n) p.resize(n);
+  return p.size();
 }
 
 FA_API int fa_cpu_num_threads(void) { return pool().size(); }
