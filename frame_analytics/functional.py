@@ -520,6 +520,7 @@ def gaussian_window_1d(
     g = torch.exp(-(coords * coords) / (2.0 * sigma * sigma))
     g = g / g.sum()
     w = g.to(device=device, dtype=dtype)
+    w._fa_host = g.tolist()   # for backend._host_taps
     _window_cache[key] = w
     return w
 

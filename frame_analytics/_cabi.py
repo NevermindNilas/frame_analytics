@@ -43,7 +43,7 @@ _PKG = Path(__file__).resolve().parent
 _CSRC = _PKG / "csrc"
 _LIBDIR = _PKG / "lib"
 
-FA_ABI_VERSION = 4
+FA_ABI_VERSION = 5
 
 # Mirrors the codes in fa_abi.h.
 FA_OK = 0

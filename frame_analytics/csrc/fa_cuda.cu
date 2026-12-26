@@ -22,26 +22,19 @@
 // elementwise epilogue: roughly 38 full-plane trips through DRAM.  SSIM is
 // entirely bandwidth-bound, so that is where all the time goes.
 //
-// Here a block owns a 32 x 64 tile of the *output* map and streams the input
-// through shared memory:
-//
-//   * 16 input rows are staged at a time (32 + 10 wide, for the horizontal halo)
-//   * each staged row is immediately turned into its four Gaussian-weighted
-//     horizontal partial sums and pushed into a 26-row ring buffer
-//   * as soon as 11 rows are resident, the vertical tap runs, the SSIM value is
-//     formed in registers and folded straight into a block accumulator
-//
-// Net DRAM traffic: the two input planes, read once each plus ~30% halo
-// overlap. Nothing else is written except one partial sum per block.
-//
-// Shared memory: 16*42*2*4 (staging) + 26*4*32*4 (ring) = 18.2 KiB, so several
-// blocks stay resident per SM.
+// Here a block slides down a strip of the output, 128 columns wide. Input rows
+// pass through shared memory; each thread keeps the horizontal sums of the last
+// K rows of its columns in registers, and as soon as K are resident runs the
+// vertical tap, forms the SSIM value and folds it into its sum. DRAM traffic
+// is the two input planes, read once each plus the K-1 halo rows per strip.
+// See ssim_fwd_kernel.
 
 #include "fa_abi.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
+#include <cmath>
 #include <type_traits>
 
 namespace fa {
@@ -500,7 +493,7 @@ __global__ void pixel_bwd_kernel(const T* __restrict__ a, const T* __restrict__ 
 }
 
 // --------------------------------------------------------------------------
-// Fused SSIM
+// Fused SSIM, first half of the backward pass
 //
 // Column-sliding tiles. A block of SCOL threads owns SCOL consecutive output
 // columns and a strip of `tile_h` output rows; each thread owns one column and
@@ -526,9 +519,7 @@ __global__ void pixel_bwd_kernel(const T* __restrict__ a, const T* __restrict__ 
 //
 // Every FMA chain is the same chain, in the same order, as the 0.7.0 kernel's
 // -- horizontal j = 0..KW-1, vertical j = 0..KW-1, each starting from 0 -- so
-// the four moments, and therefore the SSIM map and the backward's coefficient
-// maps, are bit-identical to it. Only how the per-pixel values are *summed*
-// changed (see TwoSum below).
+// the four moments, and therefore the coefficient maps, are bit-identical to it.
 // --------------------------------------------------------------------------
 
 constexpr int SCOL = 128;  // output columns per block == threads per block
@@ -538,9 +529,6 @@ constexpr int SCOL = 128;  // output columns per block == threads per block
 // enough that the KW-1 halo rows are a small overhead -- and stepping down
 // for small frames, where the grid would otherwise be too sparse to fill the
 // GPU: a 512x512 plane is only four 128-column strips wide.
-//
-// Must depend on (Hout, Wout, KW) only: fa_cuda_ssim_workspace() has to agree
-// with the launch, and it is not told N or C.
 static int ssim_tile_h(int Hout, int Wout, int KW) {
   const int cols = (Wout + SCOL - 1) / SCOL;
   int target = 64;
@@ -551,10 +539,7 @@ static int ssim_tile_h(int Hout, int Wout, int KW) {
 }
 
 // What the tile kernel does once it has the four local moments.
-constexpr int MODE_REDUCE = 0;   // fold SSIM into a block sum
-constexpr int MODE_MAP = 1;      // ... and also write the SSIM map
 constexpr int MODE_PREP = 2;     // write the backward's three coefficient maps
-constexpr int MODE_CS = 3;       // block sums of SSIM *and* of its cs factor
 constexpr int MODE_PREP_CS = 4;  // MODE_PREP with separate per-plane S/CS grads
 
 // KW (the window size) is a template parameter, not a runtime value: the ring
@@ -563,8 +548,6 @@ constexpr int MODE_PREP_CS = 4;  // MODE_PREP with separate per-plane S/CS grads
 template <typename T, int OUT_MODE, int KW>
 __global__ __launch_bounds__(SCOL, 6) void ssim_fused_kernel(
     const T* __restrict__ xp, const T* __restrict__ yp,
-    double* __restrict__ partial,      // [planes][blocks_per_plane]
-    float* __restrict__ map_out,       // optional [planes][Hout][Wout]
     const float* __restrict__ dL_dmap, // MODE_PREP: upstream grad, may be null
     const float* __restrict__ grad_scalar,  // MODE_PREP: used when dL_dmap null
     float grad_norm,                   // MODE_PREP*: 1/(npix*planes), or 1/npix
@@ -575,8 +558,6 @@ __global__ __launch_bounds__(SCOL, 6) void ssim_fused_kernel(
     int H, int W, int Hout, int Wout,
     float shift, float C1, float C2,
     const float* __restrict__ win,     // KW taps, sum 1
-    int blocks_per_plane,
-    double* __restrict__ partial_cs,   // MODE_CS: [planes][blocks_per_plane]
     const float* __restrict__ gs_plane,   // MODE_PREP_CS: dL/d(ssim_p), per plane
     const float* __restrict__ gcs_plane,  // MODE_PREP_CS: dL/d(cs_p), per plane
     int tile_h) {
@@ -586,7 +567,6 @@ __global__ __launch_bounds__(SCOL, 6) void ssim_fused_kernel(
 
   __shared__ float s_x[KW][STAGE_WK];
   __shared__ float s_y[KW][STAGE_WK];
-  __shared__ double s_warp[64];
 
   const int plane = blockIdx.z;
   const long plane_off = static_cast<long>(plane) * H * W;
@@ -618,8 +598,6 @@ __global__ __launch_bounds__(SCOL, 6) void ssim_fused_kernel(
   }
 
   float ring[KW][NPLANE];
-  float acc_hi = 0.0f, acc_lo = 0.0f;      // SSIM (MODE_REDUCE/MAP/CS)
-  float cs_hi = 0.0f, cs_lo = 0.0f;        // cs   (MODE_CS)
 
   for (int r0 = 0; r0 < total_in_rows; r0 += KW) {
     // ---- stage the next KW input rows ----------------------------------- //
@@ -726,15 +704,7 @@ __global__ __launch_bounds__(SCOL, 6) void ssim_fused_kernel(
           const float d_uy = 2.0f * A2 * iB1 * iB2 * (mx - my * A1 * iB1);
           out_ty[idx] = gS * d_uy - 2.0f * bb * uy - cc * ux;
         }
-      } else if (OUT_MODE == MODE_CS) {
-        // One reciprocal, not two: SSIM is A1*A2/(B1*B2) and cs is A2/B2,
-        // so both come off 1/(B1*B2) with a multiply. With -prec-div=true
-        // a divide is a full Newton sequence, and there are two of them
-        // per output pixel in the obvious formulation.
-        const float inv = 1.0f / (B1 * B2);
-        two_sum_acc(cs_hi, cs_lo, A2 * B1 * inv);
-        two_sum_acc(acc_hi, acc_lo, A1 * A2 * inv);
-      } else if (OUT_MODE == MODE_PREP) {
+      } else {
         const float iB1 = 1.0f / B1;
         const float iB2 = 1.0f / B2;
         const float S = A1 * A2 * iB1 * iB2;
@@ -760,30 +730,470 @@ __global__ __launch_bounds__(SCOL, 6) void ssim_fused_kernel(
           const float d_uy = 2.0f * A2 * iB1 * iB2 * (mx - my * A1 * iB1);
           out_ty[idx] = g * d_uy - 2.0f * bb * uy - cc * ux;
         }
-      } else {
-        const float v = (A1 * A2) / (B1 * B2);
-        if (OUT_MODE == MODE_MAP) map_out[idx] = v;
-        two_sum_acc(acc_hi, acc_lo, v);
       }
     }
   }
+}
 
-  const long po = static_cast<long>(plane) * blocks_per_plane +
-                  blockIdx.y * gridDim.x + blockIdx.x;
-  if (OUT_MODE == MODE_CS) {
-    double s = 0.0, scs = 0.0;
-    block_reduce_sum2(static_cast<double>(acc_hi) + static_cast<double>(acc_lo),
-                      static_cast<double>(cs_hi) + static_cast<double>(cs_lo),
-                      s_warp, &s, &scs);
-    if (tx == 0) {
-      partial[po] = s;
-      partial_cs[po] = scs;
-    }
-  } else if (OUT_MODE != MODE_PREP && OUT_MODE != MODE_PREP_CS) {
-    const double s = block_reduce_sum(
-        static_cast<double>(acc_hi) + static_cast<double>(acc_lo), s_warp);
-    if (tx == 0) partial[po] = s;
+// --------------------------------------------------------------------------
+// Forward SSIM
+//
+// The same column-sliding design as ssim_fused_kernel above, which now only
+// serves the backward pass, tuned for what a score needs:
+//
+//   * a thread owns two adjacent output columns. They share all but two of
+//     their KW+1 staged samples, so the x*y and (x-y)^2 products and the
+//     shared-memory reads are paid once for both
+//   * the taps are kernel parameters. An FMA takes its constant-memory operand
+//     for free, where a tap held in a register competes for operand bandwidth
+//     and cuts the FMA rate by up to half
+//   * samples load in pairs, addresses are clamped instead of tested, and a
+//     column outside the map is dropped once, from the final sum
+//   * strips are cut to the block count that fills the GPU evenly
+//
+// The kernel is FMA-bound: 8 * KW fused multiply-adds per output pixel, plus
+// about a quarter of that again for products and the epilogue.
+// --------------------------------------------------------------------------
+
+constexpr int FCOL = 128;          // output columns per block
+constexpr int FTHR = FCOL / 2;     // threads per block, two columns each
+constexpr int MS_MAX_SCALES = 16;
+
+constexpr int FWD_SUM = 0;    // block sums of the SSIM map
+constexpr int FWD_MAP = 1;    // ... and the map itself
+constexpr int FWD_BOTH = 2;   // block sums of SSIM and of its cs factor
+constexpr int FWD_CS = 3;     // block sums of cs; also writes the 2x2-pooled pair
+constexpr int FWD_PYR = 4;    // several levels in one launch: cs or SSIM by level
+
+struct FwdLevel {
+  const void* x;     // [planes][H][W]
+  const void* y;
+  int H, W;
+  int gx, gy;        // strips per plane
+  int first;         // its first block, and first slot of the partial sums
+  int pairs;         // two samples per load are aligned
+  float mul, add;    // stored value -> centred sample (fixed-point levels)
+  int lum;           // FWD_PYR: SSIM rather than cs
+};
+
+template <int KW, int NL> struct FwdArgs {
+  FwdLevel lv[NL];
+  int n;
+  float w[KW];
+  float shift, C1, C2;
+  int wide;          // the denominator may leave the range `quot` handles
+  double* sum;
+  double* sum_cs;    // FWD_BOTH
+  float* map;        // FWD_MAP: [planes][Hout][Wout]
+  void* px;          // FWD_CS: [planes][H/2][W/2]
+  void* py;
+};
+
+// Two horizontally adjacent samples: how they load, how they become centred
+// floats, and how they add up in a 2x2 mean. `P` is what a pooled level is
+// stored as. A uint8 frame's levels are sums of 4^k bytes, which uint16 holds
+// exactly up to k = 4, in half the memory float32 takes.
+template <typename T> struct Pr;
+template <> struct Pr<unsigned char> {
+  using raw = unsigned short;
+  using P = unsigned short;
+  using A = unsigned int;
+  __device__ static __forceinline__ raw make(unsigned char a, unsigned char b) {
+    return static_cast<raw>(a | (b << 8));
   }
+  // A byte placed in the mantissa of 2^15 is 2^15 + b. `add` is
+  // -(2^15 + shift), exact because the host rounds shift to a half.
+  __device__ static __forceinline__ float2 cv(raw v, float, float add) {
+    return make_float2(__int_as_float(__byte_perm(v, 0x47000000u, 0x7404)) + add,
+                       __int_as_float(__byte_perm(v, 0x47000000u, 0x7414)) + add);
+  }
+  __device__ static __forceinline__ A row(raw v) { return (v & 255u) + (v >> 8); }
+  __device__ static __forceinline__ P pool(A up, raw v) {
+    return static_cast<P>(up + row(v));
+  }
+};
+template <> struct Pr<unsigned short> {
+  using raw = unsigned int;
+  using P = unsigned short;
+  using A = unsigned int;
+  __device__ static __forceinline__ raw make(unsigned short a, unsigned short b) {
+    return a | (static_cast<unsigned int>(b) << 16);
+  }
+  // as above with 2^23 + v
+  __device__ static __forceinline__ float2 cv(raw v, float mul, float add) {
+    return make_float2(fmaf(__int_as_float(__byte_perm(v, 0x4B000000u, 0x7410)), mul, add),
+                       fmaf(__int_as_float(__byte_perm(v, 0x4B000000u, 0x7432)), mul, add));
+  }
+};
+// The float types pool in ATen's order: ((a + b) + c) + d, then / 4.
+template <typename T> struct PrF {
+  using P = float;
+  using A = float;
+  template <typename R>
+  __device__ static __forceinline__ float2 cv(R v, float, float add) {
+    const float2 f = Pr<T>::fl(v);
+    return make_float2(f.x + add, f.y + add);
+  }
+  template <typename R> __device__ static __forceinline__ A row(R v) {
+    const float2 f = Pr<T>::fl(v);
+    return f.x + f.y;
+  }
+  template <typename R> __device__ static __forceinline__ P pool(A up, R v) {
+    const float2 f = Pr<T>::fl(v);
+    return ((up + f.x) + f.y) * 0.25f;
+  }
+};
+template <> struct Pr<float> : PrF<float> {
+  using raw = float2;
+  __device__ static __forceinline__ raw make(float a, float b) { return make_float2(a, b); }
+  __device__ static __forceinline__ float2 fl(raw v) { return v; }
+};
+template <> struct Pr<double> : PrF<double> {
+  using raw = double2;
+  __device__ static __forceinline__ raw make(double a, double b) { return make_double2(a, b); }
+  __device__ static __forceinline__ float2 fl(raw v) {
+    return make_float2(static_cast<float>(v.x), static_cast<float>(v.y));
+  }
+};
+template <> struct Pr<half_t> : PrF<half_t> {
+  using raw = unsigned int;
+  __device__ static __forceinline__ raw make(half_t a, half_t b) {
+    return a.bits | (static_cast<unsigned int>(b.bits) << 16);
+  }
+  __device__ static __forceinline__ float2 fl(raw v) {
+    const half_t h[2] = {{static_cast<unsigned short>(v & 0xffffu)},
+                         {static_cast<unsigned short>(v >> 16)}};
+    return make_float2(Ld<half_t>::get(h, 0), Ld<half_t>::get(h, 1));
+  }
+};
+template <> struct Pr<bf16_t> : PrF<bf16_t> {
+  using raw = unsigned int;
+  __device__ static __forceinline__ raw make(bf16_t a, bf16_t b) {
+    return a.bits | (static_cast<unsigned int>(b.bits) << 16);
+  }
+  __device__ static __forceinline__ float2 fl(raw v) {
+    return make_float2(__int_as_float(static_cast<int>(v << 16)),
+                       __int_as_float(static_cast<int>(v & 0xffff0000u)));
+  }
+};
+
+// num / den to within an ulp, and exactly 1 when they are equal: a hardware
+// reciprocal and one residual correction. A full IEEE divide costs 8% of the
+// kernel. Needs den away from both ends of the float range, which the host
+// checks from the constants (FwdArgs::wide).
+__device__ __forceinline__ float quot(float num, float den, bool wide) {
+  if (wide) return num / den;
+  float rc;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rc) : "f"(den));
+  const float q = num * rc;
+  return fmaf(fmaf(-q, den, num), rc, q);
+}
+
+template <typename T, int MODE, int KW, int NL>
+__global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(const FwdArgs<KW, NL> a) {
+  constexpr int HK = KW - 1;
+  constexpr int HP = HK / 2;               // halo pairs
+  using R = typename Pr<T>::raw;
+  __shared__ float4 s_px[KW][FTHR + HP];   // (x0, y0, x1, y1) of a sample pair
+  __shared__ double s_warp[64];
+
+  int l = 0;
+  if (NL > 1) while (l + 1 < a.n && static_cast<int>(blockIdx.x) >= a.lv[l + 1].first) ++l;
+  const int H = a.lv[l].H, W = a.lv[l].W, gx = a.lv[l].gx, gy = a.lv[l].gy;
+  const int Hout = H - HK, Wout = W - HK;
+  const int b = static_cast<int>(blockIdx.x) - a.lv[l].first;
+  const int plane = b / (gx * gy);
+  const int by = (b - plane * (gx * gy)) / gx;
+  const int bx = b - plane * (gx * gy) - by * gx;
+  const float mul = a.lv[l].mul, add = a.lv[l].add;
+  const bool pairs = a.lv[l].pairs, wide = a.wide, lum = a.lv[l].lum;
+
+  // Strip rows. FWD_CS pools row pairs, so its strips start on even rows.
+  int y0 = static_cast<int>(static_cast<long>(by) * Hout / gy);
+  int y1 = static_cast<int>(static_cast<long>(by + 1) * Hout / gy);
+  if (MODE == FWD_CS) {
+    y0 &= ~1;
+    if (by + 1 < gy) y1 &= ~1;
+  }
+  const int total = y1 - y0 + HK;
+  const int tx = threadIdx.x;
+  const int c0 = bx * FCOL + 2 * tx;
+  const int c1 = c0 + FCOL;                // this thread's halo pair
+  const bool ok0 = c0 < Wout, ok1 = c0 + 1 < Wout;
+  const bool halo = tx < HP;
+
+  // Columns past the frame repeat its last pair; nothing uses their sums.
+  const long base = (static_cast<long>(plane) * H + y0) * W;
+  const T* xp = static_cast<const T*>(a.lv[l].x) + base;
+  const T* yp = static_cast<const T*>(a.lv[l].y) + base;
+  const int c0l = pairs ? min(c0, W - 2) : min(c0, W - 1), c0r = min(c0 + 1, W - 1);
+  const int c1l = pairs ? min(c1, W - 2) : min(c1, W - 1), c1r = min(c1 + 1, W - 1);
+
+  // FWD_CS: this block pools the rows and columns no other block does
+  const int prow = by + 1 < gy ? y1 - y0 : H - y0;
+  const bool pool0 = c0 + 1 < W, pool1 = halo && bx + 1 == gx && c1 + 1 < W;
+  typename Pr<T>::P* px = nullptr;
+  typename Pr<T>::P* py = nullptr;
+  typename Pr<T>::A up[4] = {};
+  if (MODE == FWD_CS) {
+    const long po = (static_cast<long>(plane) * (H / 2) + y0 / 2) * (W / 2) + c0 / 2;
+    px = static_cast<typename Pr<T>::P*>(a.px) + po;
+    py = static_cast<typename Pr<T>::P*>(a.py) + po;
+  }
+  float* map = MODE == FWD_MAP
+                   ? a.map + (static_cast<long>(plane) * Hout + y0) * Wout + c0
+                   : nullptr;
+
+  float ring[KW][2 * NPLANE];
+  float hi[2] = {0.f, 0.f}, lo[2] = {0.f, 0.f};     // the block's first output
+  float chi[2] = {0.f, 0.f}, clo[2] = {0.f, 0.f};   // FWD_BOTH: cs
+
+  for (int r0 = 0; r0 < total; r0 += KW) {
+    __syncthreads();   // the previous group is done with s_px
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      if (h && !halo) break;
+      const int cl = h ? c1l : c0l, cr = h ? c1r : c0r;
+      R rx[KW], ry[KW];
+      if (pairs) {
+        #pragma unroll
+        for (int s = 0; s < KW; ++s) {
+          const long o = static_cast<long>(min(r0 + s, total - 1)) * W + cl;
+          rx[s] = *reinterpret_cast<const R*>(xp + o);
+          ry[s] = *reinterpret_cast<const R*>(yp + o);
+        }
+      } else {
+        #pragma unroll
+        for (int s = 0; s < KW; ++s) {
+          const long o = static_cast<long>(min(r0 + s, total - 1)) * W;
+          rx[s] = Pr<T>::make(xp[o + cl], xp[o + cr]);
+          ry[s] = Pr<T>::make(yp[o + cl], yp[o + cr]);
+        }
+      }
+      #pragma unroll
+      for (int s = 0; s < KW; ++s) {
+        const float2 xv = Pr<T>::cv(rx[s], mul, add), yv = Pr<T>::cv(ry[s], mul, add);
+        s_px[s][h * FTHR + tx] = make_float4(xv.x, yv.x, xv.y, yv.y);
+      }
+      if constexpr (MODE == FWD_CS) {
+        if (h ? pool1 : pool0) {
+          const int hc = h * (FCOL / 2);
+          #pragma unroll
+          for (int s = 0; s < KW; ++s) {
+            const int r = r0 + s;
+            if (r >= prow) break;
+            if (r & 1) {
+              const long o = static_cast<long>(r >> 1) * (W / 2) + hc;
+              px[o] = Pr<T>::pool(up[2 * h], rx[s]);
+              py[o] = Pr<T>::pool(up[2 * h + 1], ry[s]);
+            } else {
+              up[2 * h] = Pr<T>::row(rx[s]);
+              up[2 * h + 1] = Pr<T>::row(ry[s]);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    // Sums of at most KW values, then one TwoSum per group of rows.
+    float g[2] = {0.f, 0.f}, gc[2] = {0.f, 0.f};
+    #pragma unroll
+    for (int s = 0; s < KW; ++s) {
+      const int r = r0 + s;
+      if (r >= total) break;   // block-uniform
+      {
+        float m[2 * NPLANE];
+        #pragma unroll
+        for (int k = 0; k < 2 * NPLANE; ++k) m[k] = 0.f;
+        #pragma unroll
+        for (int j = 0; j <= HP; ++j) {
+          const float4 v = s_px[s][tx + j];
+          #pragma unroll
+          for (int q = 0; q < 2; ++q) {
+            const int t = 2 * j + q;       // sample's column, from c0
+            const float X = q ? v.z : v.x, Y = q ? v.w : v.y;
+            const float D = X - Y, XY = X * Y, DD = D * D;
+            #pragma unroll
+            for (int o = 0; o < 2; ++o) {
+              if (t - o < 0 || t - o >= KW) continue;
+              const int k = o * NPLANE;
+              m[k] = fmaf(a.w[t - o], X, m[k]);
+              m[k + 1] = fmaf(a.w[t - o], Y, m[k + 1]);
+              m[k + 2] = fmaf(a.w[t - o], XY, m[k + 2]);
+              m[k + 3] = fmaf(a.w[t - o], DD, m[k + 3]);
+            }
+          }
+        }
+        #pragma unroll
+        for (int k = 0; k < 2 * NPLANE; ++k) ring[s][k] = m[k];
+      }
+      if (r < HK) continue;    // block-uniform
+      #pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        float m[NPLANE] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int i = 0; i < KW; ++i) {
+          // small taps first: the sum rounds at full size only at the end
+          const int j = i & 1 ? KW - 1 - i / 2 : i / 2;
+          #pragma unroll
+          for (int k = 0; k < NPLANE; ++k)
+            m[k] = fmaf(a.w[j], ring[(s + 1 + j) % KW][q * NPLANE + k], m[k]);
+        }
+
+        // B - A is a sum of squares in both factors, so identical inputs give
+        // B == A and a quotient of exactly 1:
+        //   B1 - A1 = (mu_x - mu_y)^2
+        //   B2 - A2 = E[(x-y)^2] - (mu_x - mu_y)^2
+        const float du = m[0] - m[1];
+        const float A2 = fmaf(2.0f, fmaf(-m[0], m[1], m[2]), a.C2);
+        const float B2 = A2 + fmaf(-du, du, m[3]);
+        float v;
+        if (MODE == FWD_CS) {
+          v = quot(A2, B2, wide);
+        } else {
+          float A1 = fmaf(2.0f * (m[0] + a.shift), m[1] + a.shift, a.C1);
+          float B1 = fmaf(du, du, A1);
+          if (MODE == FWD_PYR) {
+            A1 = lum ? A1 : 1.0f;
+            B1 = lum ? B1 : 1.0f;
+          }
+          v = quot(A1 * A2, B1 * B2, wide);
+          if (MODE == FWD_BOTH) gc[q] = __fadd_rn(gc[q], quot(A2, B2, wide));
+        }
+        g[q] = __fadd_rn(g[q], v);
+        if (MODE == FWD_MAP) {
+          if (q ? ok1 : ok0) map[static_cast<long>(r - HK) * Wout + q] = v;
+        }
+      }
+    }
+    #pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      two_sum_acc(hi[q], lo[q], g[q]);
+      if (MODE == FWD_BOTH) two_sum_acc(chi[q], clo[q], gc[q]);
+    }
+  }
+
+  const double v = (ok0 ? static_cast<double>(hi[0]) + static_cast<double>(lo[0]) : 0.0) +
+                   (ok1 ? static_cast<double>(hi[1]) + static_cast<double>(lo[1]) : 0.0);
+  if (MODE == FWD_BOTH) {
+    const double c = (ok0 ? static_cast<double>(chi[0]) + static_cast<double>(clo[0]) : 0.0) +
+                     (ok1 ? static_cast<double>(chi[1]) + static_cast<double>(clo[1]) : 0.0);
+    double s = 0.0, sc = 0.0;
+    block_reduce_sum2(v, c, s_warp, &s, &sc);
+    if (tx == 0) {
+      a.sum[blockIdx.x] = s;
+      a.sum_cs[blockIdx.x] = sc;
+    }
+  } else {
+    const double s = block_reduce_sum(v, s_warp);
+    if (tx == 0) a.sum[blockIdx.x] = s;
+  }
+}
+
+// Most strips fwd_grid may cut a plane into. The workspace queries size the
+// partial sums with it: they are not told the batch or the device.
+static int fwd_max_gy(int Hout) { return std::max(1, std::min(Hout / 8, 128)); }
+
+// Picks the strips of every level of one launch. An SM works through its
+// blocks a few at a time, so a launch takes about as long as the fullest SM's
+// rows. A thread always waits on its own FMAs, so fewer than ~2.6 blocks on an
+// SM cost as much as 2.6.
+static void fwd_grid(FwdLevel* lv, int n, int K, int planes, int nsm) {
+  const int HK = K - 1;
+  const int H0 = lv[0].H - HK;
+  double best = 1e300;
+  int best_gy = 1;
+  auto cut = [&](int l, int gy0) {
+    const int Ho = lv[l].H - HK;
+    if (l == 0) return gy0;
+    const int rows = (H0 + gy0 - 1) / gy0;
+    return std::min(fwd_max_gy(Ho), (Ho + rows - 1) / rows);
+  };
+  for (int gy0 = 1; gy0 <= fwd_max_gy(H0); ++gy0) {
+    long blocks = 0;
+    int rows = 0;
+    for (int l = 0; l < n; ++l) {
+      const int Ho = lv[l].H - HK, gy = cut(l, gy0);
+      blocks += static_cast<long>((lv[l].W - HK + FCOL - 1) / FCOL) * gy * planes;
+      rows = std::max(rows, (Ho + gy - 1) / gy);
+    }
+    const double per_sm = std::max(2.6, static_cast<double>((blocks + nsm - 1) / nsm));
+    const double cost = (rows + HK + 10) * per_sm;
+    if (cost < best) {
+      best = cost;
+      best_gy = gy0;
+    }
+  }
+  int first = 0;
+  for (int l = 0; l < n; ++l) {
+    lv[l].gy = cut(l, best_gy);
+    lv[l].gx = (lv[l].W - HK + FCOL - 1) / FCOL;
+    lv[l].first = first;
+    first += lv[l].gx * lv[l].gy * planes;
+  }
+}
+
+static int fwd_max_bpp(int H, int W, int K) {
+  return ((W - K + 1 + FCOL - 1) / FCOL) * fwd_max_gy(H - K + 1);
+}
+
+// Any shift conditions the moments equally well, so the integer levels use the
+// nearest half: it makes every centred sample exact.
+static float fwd_shift(int dtype, double shift) {
+  if (dtype != FA_U8) return static_cast<float>(shift);
+  return static_cast<float>(std::min(255.0, std::max(0.0, std::floor(shift * 2.0 + 0.5) * 0.5)));
+}
+
+template <typename T, int MODE, int KW, int NL>
+static void fwd_launch_k(const FwdLevel* lv, int n, int planes, const float* win,
+                         float shift, double C1, double C2, double* sum,
+                         double* sum_cs, float* map, void* px, void* py,
+                         cudaStream_t st) {
+  FwdArgs<KW, NL> a{};
+  int blocks = 0;
+  for (int l = 0; l < n; ++l) {
+    FwdLevel& d = a.lv[l] = lv[l];
+    const uintptr_t two = 2 * sizeof(T);
+    d.pairs = d.W % 2 == 0 && reinterpret_cast<uintptr_t>(d.x) % two == 0 &&
+              reinterpret_cast<uintptr_t>(d.y) % two == 0;
+    d.add = -shift;
+    if (std::is_same<T, unsigned char>::value) d.add = -(32768.0f + shift);
+    if (std::is_same<T, unsigned short>::value) d.add = -(8388608.0f * d.mul + shift);
+    blocks += d.gx * d.gy * planes;
+  }
+  a.n = n;
+  for (int j = 0; j < KW; ++j) a.w[j] = win[j];
+  a.shift = shift;
+  a.C1 = static_cast<float>(C1);
+  a.C2 = static_cast<float>(C2);
+  a.wide = !(std::min(C1, C2) > 1e-15 && std::max(C1, C2) < 1e15);
+  a.sum = sum;
+  a.sum_cs = sum_cs;
+  a.map = map;
+  a.px = px;
+  a.py = py;
+  ssim_fwd_kernel<T, MODE, KW, NL><<<blocks, FTHR, 0, st>>>(a);
+}
+
+template <typename T, int MODE, int NL>
+static int fwd_launch(int K, const FwdLevel* lv, int n, int planes, const float* win,
+                      float shift, double C1, double C2, double* sum, double* sum_cs,
+                      float* map, void* px, void* py, cudaStream_t st) {
+  switch (K) {
+#define FA_FWD(KW) \
+    case KW: fwd_launch_k<T, MODE, KW, NL>(lv, n, planes, win, shift, C1, C2, sum, \
+                                           sum_cs, map, px, py, st); break
+    FA_FWD(11);
+    FA_FWD(9);
+    FA_FWD(7);
+    FA_FWD(5);
+    FA_FWD(3);
+#undef FA_FWD
+    default: return FA_E_WINDOW;
+  }
+  const cudaError_t e = cudaGetLastError();
+  return e == cudaSuccess ? FA_OK : -static_cast<int>(e);
 }
 
 // --------------------------------------------------------------------------
@@ -1138,152 +1548,173 @@ static int ssim_bwd_scatter(const T* x, const T* y, const float* ab,
 // accumulated in the same pass: sum(q) and sum(q^2) ride the same block
 // reduction, and the variance is formed once per image at the end.
 //
-// Same column-sliding layout as the SSIM kernel: one thread per output
-// column, walking down a strip, with the three rows the Prewitt pair needs
-// kept in a register ring (row loop unrolled by 3 so the ring indices are
-// static). The 0.7.0 kernel gave each thread 4 pixels of a 32x32 tile and
-// summed them in float64 -- three FP64 ops per pixel plus a 5-level double
-// shuffle reduction per 4 pixels, on a GPU that retires FP64 at 1/64 rate.
-// That, not DRAM, was what it was waiting on. Here each thread sums a whole
-// strip in float-float (TwoSum, with q^2 split exactly by an FMA), and goes
-// to float64 once per thread.
+// A thread owns two adjacent output columns and walks down a strip with the
+// last rows it needs in registers. It loads those four columns itself: its
+// neighbour loads two of them as well, but in the same instruction, so the
+// memory system sees them once and the kernel needs neither shared memory nor
+// a barrier per row.
 //
-// The Prewitt arithmetic and its order are unchanged, so the q map is
-// bit-identical to the 0.7.0 kernel's.
+// With s the squared gradient magnitude plus eps,
+//
+//     q = (2 sqrt(s1 s2) + T) / (s1 + s2 + T)
+//
+// takes one square root instead of two, and gives equal patches exactly 1.
+// Dividing s and T by T leaves q alone and keeps s1 * s2 inside float32 unless
+// a gradient is 1e9 times the data range.
 // --------------------------------------------------------------------------
 
-constexpr int GCOL = 128;   // output columns per block == threads per block
+constexpr int GCOL = 128;          // output columns per block
+constexpr int GTHR = GCOL / 2;     // threads per block, two columns each
 
-// Strip height: as ssim_tile_h, with 3-row groups and a 2-row halo. Depends
-// on the output grid only, so fa_cuda_gmsd_workspace() agrees with the launch.
-static int gmsd_tile_h(int Hout, int Wout) {
-  const int cols = (Wout + GCOL - 1) / GCOL;
-  // The halo is only two rows here, so short strips are cheap and a small
-  // frame is better served by many of them: below ~256 strips per plane the
-  // grid cannot hide this kernel's latency (a 512x512 frame downsampled is
-  // two strips wide).
-  int target = 64;
-  while (target > 4 && static_cast<long>(cols) * ((Hout + target - 1) / target) < 256)
-    target >>= 1;
-  const int groups = (target + 2 + 2) / 3;   // ceil((target + 2) / 3)
-  return groups * 3 - 2;
-}
-
-template <typename T, bool DOWN>
-__device__ __forceinline__ float gmsd_load(const T* __restrict__ p, long o, int W) {
-  if (DOWN) {
-    return 0.25f * (Ld<T>::get(p, o) + Ld<T>::get(p, o + 1) +
-                    Ld<T>::get(p, o + W) + Ld<T>::get(p, o + W + 1));
+// Four neighbours in one load.
+template <typename T> struct Quad {
+  using raw = uint2;               // half_t, bf16_t
+  __device__ static __forceinline__ float4 cv(raw v) {
+    const float2 a = Pr<T>::fl(v.x), b = Pr<T>::fl(v.y);
+    return make_float4(a.x, a.y, b.x, b.y);
   }
-  return Ld<T>::get(p, o);
+};
+template <> struct Quad<float> {
+  using raw = float4;
+  __device__ static __forceinline__ float4 cv(raw v) { return v; }
+};
+template <> struct Quad<unsigned char> {
+  using raw = uchar4;
+  __device__ static __forceinline__ float4 cv(raw v) { return make_float4(v.x, v.y, v.z, v.w); }
+};
+
+// Columns c, c+1 of one row of the grid the Prewitt pair runs on; downsampled
+// ones as sums, not means, with the 1/4 folded into the constants. `wide`: the
+// one-load form is aligned, and c + 1 is then in range.
+template <typename T, bool DOWN>
+__device__ __forceinline__ float2 gmsd_pair(const T* p, int W, int Wd, int c, bool wide) {
+  if constexpr (!DOWN) {
+    return make_float2(Ld<T>::get(p, min(c, Wd - 1)), Ld<T>::get(p, min(c + 1, Wd - 1)));
+  } else {
+    if constexpr (!std::is_same<T, double>::value) {
+      if (wide) {
+        using R = typename Quad<T>::raw;
+        const T* q = p + 2 * min(c, Wd - 2);
+        const float4 a = Quad<T>::cv(*reinterpret_cast<const R*>(q));
+        const float4 b = Quad<T>::cv(*reinterpret_cast<const R*>(q + W));
+        return make_float2(((a.x + a.y) + b.x) + b.y, ((a.z + a.w) + b.z) + b.w);
+      }
+    }
+    const int i = 2 * min(c, Wd - 1), j = 2 * min(c + 1, Wd - 1);
+    return make_float2(((Ld<T>::get(p, i) + Ld<T>::get(p, i + 1)) + Ld<T>::get(p, i + W)) +
+                           Ld<T>::get(p, i + W + 1),
+                       ((Ld<T>::get(p, j) + Ld<T>::get(p, j + 1)) + Ld<T>::get(p, j + W)) +
+                           Ld<T>::get(p, j + W + 1));
+  }
 }
 
 template <typename T, bool DOWN>
-__global__ __launch_bounds__(GCOL) void gmsd_kernel(
+__global__ __launch_bounds__(GTHR, 8) void gmsd_kernel(
     const T* __restrict__ xp, const T* __restrict__ yp,
     double* __restrict__ psum, double* __restrict__ psumsq,
-    int H, int W, int Hd, int Wd, int Hout, int Wout,
-    float Tc, float eps, int blocks_per_plane, int tile_h) {
-
-  constexpr int SW = GCOL + 2;
-  __shared__ float s_x[3][SW];
-  __shared__ float s_y[3][SW];
+    int H, int W, int Hd, int Wd, float k2, float eps, float Tc, int gx, int gy,
+    bool wide) {
+  constexpr int GROUP = 3;          // rows whose loads go out together
+  constexpr int F = DOWN ? 2 : 1;
   __shared__ double s_warp[64];
-
-  const int plane = blockIdx.z;
-  const long plane_off = static_cast<long>(plane) * H * W;
-  const int tile_x = blockIdx.x * GCOL;
-  const int tile_y = blockIdx.y * tile_h;
-  const int tx = threadIdx.x;
-
-  const int out_rows = min(tile_h, Hout - tile_y);
-  const int total_in_rows = out_rows + 2;
-  const bool col_ok = tile_x + tx < Wout;
-  const bool col_in = tile_x + tx < Wd;
-  const bool halo_t = tx < 2;
-  const bool halo_in = tile_x + GCOL + tx < Wd;
-  // Input column of this thread's staged sample on the (possibly
-  // downsampled) grid: 2*gx in the full-resolution frame when DOWN.
-  const int in_col = DOWN ? 2 * (tile_x + tx) : tile_x + tx;
-  const int in_col_h = DOWN ? 2 * (tile_x + GCOL + tx) : tile_x + GCOL + tx;
-
-  float rx[3][3], ry[3][3];       // [ring slot][column offset 0..2]
-  float s_hi = 0.f, s_lo = 0.f;   // sum(q)
-  float q_hi = 0.f, q_lo = 0.f;   // sum(q^2)
-  constexpr float THIRD = 1.0f / 3.0f;
-
-  for (int r0 = 0; r0 < total_in_rows; r0 += 3) {
-    __syncthreads();
-    #pragma unroll
-    for (int rr = 0; rr < 3; ++rr) {
-      const int gy = tile_y + r0 + rr;
-      const bool row_ok = (r0 + rr < total_in_rows) && gy < Hd;
-      const long row_off = plane_off + static_cast<long>(DOWN ? 2 * gy : gy) * W;
-      float xv = 0.0f, yv = 0.0f;
-      if (row_ok && col_in) {
-        xv = gmsd_load<T, DOWN>(xp, row_off + in_col, W);
-        yv = gmsd_load<T, DOWN>(yp, row_off + in_col, W);
-      }
-      s_x[rr][tx] = xv;
-      s_y[rr][tx] = yv;
-      if (halo_t) {
-        float hx = 0.0f, hy = 0.0f;
-        if (row_ok && halo_in) {
-          hx = gmsd_load<T, DOWN>(xp, row_off + in_col_h, W);
-          hy = gmsd_load<T, DOWN>(yp, row_off + in_col_h, W);
-        }
-        s_x[rr][GCOL + tx] = hx;
-        s_y[rr][GCOL + tx] = hy;
-      }
-    }
-    __syncthreads();
-
-    #pragma unroll
-    for (int s = 0; s < 3; ++s) {
-      const int r = r0 + s;
-      if (r >= total_in_rows) break;   // block-uniform
-      #pragma unroll
-      for (int c = 0; c < 3; ++c) {
-        rx[s][c] = s_x[s][tx + c];
-        ry[s][c] = s_y[s][tx + c];
-      }
-      if (r < 2 || !col_ok) continue;
-
-      // output row r-2 reads input rows r-2, r-1, r: slots s+1, s+2, s (mod 3)
-      const int a = (s + 1) % 3, b = (s + 2) % 3, c2 = s;
-      float g[2];
-      #pragma unroll
-      for (int which = 0; which < 2; ++which) {
-        const float(*v)[3] = which ? ry : rx;
-        const float dx = ((v[a][0] - v[a][2]) +
-                          (v[b][0] - v[b][2]) +
-                          (v[c2][0] - v[c2][2])) * THIRD;
-        const float dy = ((v[a][0] - v[c2][0]) +
-                          (v[a][1] - v[c2][1]) +
-                          (v[a][2] - v[c2][2])) * THIRD;
-        g[which] = sqrtf(fmaf(dx, dx, fmaf(dy, dy, eps)));
-      }
-      const float q = (2.0f * g[0] * g[1] + Tc) /
-                      (g[0] * g[0] + g[1] * g[1] + Tc);
-      two_sum_acc(s_hi, s_lo, q);
-      // q*q split exactly into p + e, so the second moment carries the full
-      // product the old float64 accumulator did
-      const float p = __fmul_rn(q, q);
-      two_sum_acc(q_hi, q_lo, p);
-      q_lo += fmaf(q, q, -p);
-    }
-  }
+  const int Hout = Hd - 2, Wout = Wd - 2;
+  const int plane = blockIdx.x / (gx * gy);
+  const int b = blockIdx.x - plane * (gx * gy);
+  const int by = b / gx, bx = b - by * gx;
+  const int y0 = static_cast<int>(static_cast<long>(by) * Hout / gy);
+  const int y1 = static_cast<int>(static_cast<long>(by + 1) * Hout / gy);
+  const int total = y1 - y0 + 2;
+  const int c0 = bx * GCOL + 2 * threadIdx.x;
+  const long base = (static_cast<long>(plane) * H + static_cast<long>(F) * y0) * W;
 
   double s = 0.0, ssq = 0.0;
-  block_reduce_sum2(static_cast<double>(s_hi) + static_cast<double>(s_lo),
-                    static_cast<double>(q_hi) + static_cast<double>(q_lo),
-                    s_warp, &s, &ssq);
-  if (tx == 0) {
-    const long o = static_cast<long>(plane) * blocks_per_plane +
-                   blockIdx.y * gridDim.x + blockIdx.x;
-    psum[o] = s;
-    psumsq[o] = ssq;
+  if (c0 < Wout) {
+    const bool two = c0 + 1 < Wout;
+    float v[2][GROUP + 2][4];       // [image][row r0 - 2 ..][column c0 ..]
+    float s_hi = 0.f, s_lo = 0.f;   // sum(q)
+    float q_hi = 0.f, q_lo = 0.f;   // sum(q^2)
+    for (int r0 = 0; r0 < total; r0 += GROUP) {
+      #pragma unroll
+      for (int k = 0; k < GROUP; ++k) {
+        const long o = base + static_cast<long>(min(r0 + k, total - 1)) * (F * W);
+        #pragma unroll
+        for (int im = 0; im < 2; ++im) {
+          const T* p = (im ? yp : xp) + o;
+          const float2 l = gmsd_pair<T, DOWN>(p, W, Wd, c0, wide);
+          const float2 h = gmsd_pair<T, DOWN>(p, W, Wd, c0 + 2, wide);
+          v[im][k + 2][0] = l.x;
+          v[im][k + 2][1] = l.y;
+          v[im][k + 2][2] = h.x;
+          v[im][k + 2][3] = h.y;
+        }
+      }
+      #pragma unroll
+      for (int k = 0; k < GROUP; ++k) {
+        if (r0 + k >= total) break;
+        if (r0 + k < 2) continue;
+        float g[2][2];              // [image][output column]
+        #pragma unroll
+        for (int im = 0; im < 2; ++im) {
+          const float(*u)[4] = v[im] + k;
+          float d[4];
+          #pragma unroll
+          for (int c = 0; c < 4; ++c) d[c] = u[0][c] - u[2][c];
+          const float mid = d[1] + d[2];
+          #pragma unroll
+          for (int q = 0; q < 2; ++q) {
+            const float dx = ((u[0][q] - u[0][q + 2]) + (u[1][q] - u[1][q + 2])) +
+                             (u[2][q] - u[2][q + 2]);
+            const float dy = mid + d[3 * q];
+            g[im][q] = fmaf(fmaf(dx, dx, dy * dy), k2, eps);
+          }
+        }
+        #pragma unroll
+        for (int q = 0; q < 2; ++q) {
+          if (q && !two) break;
+          const float r = sqrtf(g[0][q] * g[1][q]);
+          const float t = quot(fmaf(2.0f, r, Tc), (g[0][q] + g[1][q]) + Tc, Tc != 1.0f);
+          two_sum_acc(s_hi, s_lo, t);
+          // t*t split exactly into p + e: the variance is a small difference
+          const float p = __fmul_rn(t, t);
+          two_sum_acc(q_hi, q_lo, p);
+          q_lo += fmaf(t, t, -p);
+        }
+      }
+      #pragma unroll
+      for (int im = 0; im < 2; ++im)
+        #pragma unroll
+        for (int k = 0; k < 2; ++k)
+          #pragma unroll
+          for (int c = 0; c < 4; ++c) v[im][k][c] = v[im][GROUP + k][c];
+    }
+    s = static_cast<double>(s_hi) + static_cast<double>(s_lo);
+    ssq = static_cast<double>(q_hi) + static_cast<double>(q_lo);
   }
+  double ts = 0.0, tsq = 0.0;
+  block_reduce_sum2(s, ssq, s_warp, &ts, &tsq);
+  if (threadIdx.x == 0) {
+    psum[blockIdx.x] = ts;
+    psumsq[blockIdx.x] = tsq;
+  }
+}
+
+// Most strips a plane is cut into; sizes the partial sums, as fwd_max_gy.
+static int gmsd_max_gy(int Hout) { return std::max(1, std::min(Hout / 4, 128)); }
+
+// Strips per plane, as fwd_grid picks them.
+static int gmsd_gy(int Hout, int gx, int planes, int nsm) {
+  double best = 1e300;
+  int gy = 1;
+  for (int g = 1; g <= gmsd_max_gy(Hout); ++g) {
+    const long blocks = static_cast<long>(gx) * g * planes;
+    const double per_sm = std::max(8.0, static_cast<double>((blocks + nsm - 1) / nsm));
+    const double cost = ((Hout + g - 1) / g + 2 + 6) * per_sm;
+    if (cost < best) {
+      best = cost;
+      gy = g;
+    }
+  }
+  return gy;
 }
 
 // --------------------------------------------------------------------------
@@ -1591,37 +2022,97 @@ __global__ void ms_combine_kernel(const double* __restrict__ s_all,
   }
 }
 
-// Pyramid geometry, shared by the workspace query and the launch.
-//
-// Level i is only ever read to build level i+1, so the workspace ping-pongs:
-// odd levels at offset 0, even levels after the first one. Peak footprint is
-// levels 1 + 2 -- what the per-scale Python loop held at its peak too --
-// rather than the whole pyramid.
-struct MsLevel { int H, W, bpp; long off; };   // off: float offset into pyr ws
+// The coarser levels, up to three per launch, from the finest one the level-0
+// kernel wrote. A thread owns an 8x8 patch of the source and everything pooled
+// from it. Same floor mode and summation order as above; the fixed-point
+// levels just add up.
+struct PyrArgs {
+  const void* src;    // [planes][H][W], x planes then y planes
+  void* dst[3];       // [planes][H >> i+1][W >> i+1]
+  int H, W, levels, RH, RW;
+  long total;         // planes * RH * RW patches
+};
+
+template <typename P>
+__global__ void pyr_kernel(const PyrArgs a) {
+  constexpr bool FIXED = std::is_same<P, unsigned short>::value;
+  using A = typename std::conditional<FIXED, unsigned int, float>::type;
+  const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= a.total) return;
+  const long plane = i / (static_cast<long>(a.RH) * a.RW);
+  const int rem = static_cast<int>(i - plane * a.RH * a.RW);
+  const int ry = rem / a.RW, rx = rem - ry * a.RW;
+  const P* src = static_cast<const P*>(a.src) + (plane * a.H + 8 * ry) * a.W + 8 * rx;
+  A v[4][4];
+  #pragma unroll
+  for (int l = 0; l < 3; ++l) {
+    if (l >= a.levels) break;
+    const int h = a.H >> (l + 1), w = a.W >> (l + 1), e = 4 >> l;
+    P* dst = static_cast<P*>(a.dst[l]) + (plane * h + e * ry) * w + e * rx;
+    #pragma unroll
+    for (int r = 0; r < (4 >> l); ++r) {
+      #pragma unroll
+      for (int c = 0; c < (4 >> l); ++c) {
+        if (e * ry + r >= h || e * rx + c >= w) continue;
+        A s;
+        if (l == 0) {
+          const P* p = src + static_cast<long>(2 * r) * a.W + 2 * c;
+          s = ((static_cast<A>(p[0]) + p[1]) + p[a.W]) + p[a.W + 1];
+        } else {
+          s = ((v[2 * r][2 * c] + v[2 * r][2 * c + 1]) + v[2 * r + 1][2 * c]) +
+              v[2 * r + 1][2 * c + 1];
+        }
+        if (!FIXED) s = s / 4;
+        v[r][c] = s;
+        dst[static_cast<long>(r) * w + c] = static_cast<P>(s);
+      }
+    }
+  }
+}
+
+// Sums of the partials of every (level, plane), as means: the last level's
+// into s_all, the others' into cs_all, both [levels][planes].
+struct MsSums {
+  const double* partial;
+  double* s_all;
+  double* cs_all;
+  int n;
+  struct { int first, bpp; double npix; } lv[MS_MAX_SCALES];
+};
+
+__global__ void ms_sums_kernel(const MsSums a) {
+  __shared__ double smem[32];
+  const int plane = blockIdx.x, l = blockIdx.y;
+  const int bpp = a.lv[l].bpp;
+  const double* p = a.partial + a.lv[l].first + static_cast<long>(plane) * bpp;
+  double v = 0.0;
+  for (int i = threadIdx.x; i < bpp; i += blockDim.x) v += p[i];
+  const double s = block_reduce_sum(v, smem);
+  if (threadIdx.x == 0)
+    (l == a.n - 1 ? a.s_all : a.cs_all)[static_cast<long>(l) * gridDim.x + plane] =
+        s / a.lv[l].npix;
+}
+
+// Pyramid geometry, shared by the workspace query and the launch. Offsets are
+// in elements of the pooled type; multiples of 16 keep paired loads aligned.
+struct MsLevel { int H, W; long off; };
 
 static int ms_levels(int H, int W, int K, int M, int planes, MsLevel* lv,
-                     long* pyr_floats, int* max_bpp) {
-  int mb = 0;
-  long level1 = 0, level2 = 0;
+                     long* pyr_elems, int* bpp) {
+  long off = 0;
+  int b = 0;
   for (int i = 0; i < M; ++i) {
     const int h = i ? lv[i - 1].H / 2 : H;
     const int w = i ? lv[i - 1].W / 2 : W;
-    const int Hout = h - K + 1, Wout = w - K + 1;
-    if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
-    const int th = ssim_tile_h(Hout, Wout, K);
-    const int bpp = ((Wout + SCOL - 1) / SCOL) * ((Hout + th - 1) / th);
-    const long sz = 2L * planes * h * w;   // x then y of this level
-    if (i == 1) level1 = sz;
-    if (i == 2) level2 = sz;
-    lv[i] = MsLevel{h, w, bpp, (i % 2 == 1) ? 0L : level1};
-    mb = std::max(mb, bpp);
+    if (h < K || w < K) return FA_E_SHAPE;
+    lv[i] = MsLevel{h, w, off};
+    if (i) off += (2L * planes * h * w + 15) & ~15L;   // x then y
+    b += fwd_max_bpp(h, w, K);
   }
-  *pyr_floats = level1 + level2;
-  *max_bpp = mb;
+  *pyr_elems = off;
+  *bpp = b;
   return FA_OK;
 }
-
-constexpr int MS_MAX_SCALES = 16;
 
 // One 2x2 floor-mode pool of an (x, y) pair of [planes][H][W] planes into
 // float32 [planes][H/2][W/2]: the vector kernel when the layout allows it,
@@ -1972,8 +2463,7 @@ FA_API int fa_cuda_ssim_workspace(int H, int W, int K, int* out_bpp) {
   if (K < 3 || K > MAX_WIN) return FA_E_WINDOW;
   const int Hout = H - K + 1, Wout = W - K + 1;
   if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
-  const int th = ssim_tile_h(Hout, Wout, K);
-  *out_bpp = ((Wout + SCOL - 1) / SCOL) * ((Hout + th - 1) / th);
+  *out_bpp = fwd_max_bpp(H, W, K);
   return FA_OK;
 }
 
@@ -1994,44 +2484,27 @@ FA_API int fa_cuda_ssim(const void* x, const void* y, int dtype,
   cudaStream_t st = static_cast<cudaStream_t>(stream);
 
   const int planes = N * C;
-  const int th = ssim_tile_h(Hout, Wout, K);
-  const int gx = (Wout + SCOL - 1) / SCOL;
-  const int gy = (Hout + th - 1) / th;
-  if (bpp != gx * gy) return FA_E_ARG;
+  FwdLevel lv{x, y, H, W};
+  fwd_grid(&lv, 1, K, planes, sm_count(device));
+  const int used = lv.gx * lv.gy;
+  if (bpp < used) return FA_E_ARG;
 
-  dim3 block(SCOL);
-  dim3 grid(gx, gy, planes);
-
-#define FA_LAUNCH(SC, MODE, KW)                                                \
-  ssim_fused_kernel<SC, MODE, KW><<<grid, block, 0, st>>>(                     \
-      static_cast<const SC*>(x), static_cast<const SC*>(y), partial,           \
-      map_out, nullptr, nullptr, 0.f, nullptr, nullptr, nullptr, nullptr,      \
-      H, W, Hout, Wout, (float)shift, (float)C1, (float)C2,                    \
-      win, bpp, nullptr, nullptr, nullptr, th)
-
-#define FA_DISPATCH_KW(SC, MODE)                                               \
-  switch (K) {                                                                 \
-    case 11: FA_LAUNCH(SC, MODE, 11); break;                                   \
-    case 9:  FA_LAUNCH(SC, MODE, 9);  break;                                   \
-    case 7:  FA_LAUNCH(SC, MODE, 7);  break;                                   \
-    case 5:  FA_LAUNCH(SC, MODE, 5);  break;                                   \
-    case 3:  FA_LAUNCH(SC, MODE, 3);  break;                                   \
-    default: return FA_E_WINDOW;                                               \
-  }
-
+  int rc = FA_OK;
   FA_DISPATCH(dtype, {
-    if (map_out) { FA_DISPATCH_KW(scalar_t, MODE_MAP); }
-    else         { FA_DISPATCH_KW(scalar_t, MODE_REDUCE); }
+    const float sh = fwd_shift(dtype, shift);
+    rc = map_out ? fwd_launch<scalar_t, FWD_MAP, 1>(K, &lv, 1, planes, win, sh, C1, C2,
+                                                    partial, nullptr, map_out, nullptr,
+                                                    nullptr, st)
+                 : fwd_launch<scalar_t, FWD_SUM, 1>(K, &lv, 1, planes, win, sh, C1, C2,
+                                                    partial, nullptr, nullptr, nullptr,
+                                                    nullptr, st);
   })
-  FA_LAUNCH_CHECK();
-
-#undef FA_DISPATCH_KW
-#undef FA_LAUNCH
+  if (rc != FA_OK || (!out_per_image && !out_total)) return rc;
 
   // Each image owns C consecutive plane-rows of `partial`, so one image's
-  // contribution is a contiguous C*bpp span -- exactly what finalize() reduces.
+  // contribution is a contiguous span -- exactly what finalize() reduces.
   const double npix = static_cast<double>(Hout) * Wout;
-  return finalize(partial, N, C * bpp, npix * C,
+  return finalize(partial, N, C * used, npix * C,
                   npix * C * static_cast<double>(N), PSNR_NONE, out_per_image,
                   out_total, nullptr, nullptr, st);
 }
@@ -2045,49 +2518,6 @@ FA_API int fa_cuda_ssim(const void* x, const void* y, int dtype,
 // the tile kernel twice would be pure waste: the second run would re-read both
 // input planes to recompute numbers it already had in registers.
 // --------------------------------------------------------------------------
-
-// The launch half of fa_cuda_ssim_cs, shared with the pyramid entry point.
-// Arguments are already validated and the device already selected.
-static int ssim_cs_launch(const void* x, const void* y, int dtype, int N, int C,
-                          int H, int W, const float* win, int K, double shift,
-                          double C1, double C2, double* partial,
-                          double* partial_cs, int bpp, double* out_s,
-                          double* out_cs, cudaStream_t st) {
-  const int Hout = H - K + 1, Wout = W - K + 1;
-  const int planes = N * C;
-  const int th = ssim_tile_h(Hout, Wout, K);
-  const int gx = (Wout + SCOL - 1) / SCOL;
-  const int gy = (Hout + th - 1) / th;
-  if (bpp != gx * gy) return FA_E_ARG;
-
-  dim3 block(SCOL);
-  dim3 grid(gx, gy, planes);
-
-#define FA_CS(SC, KW)                                                          \
-  ssim_fused_kernel<SC, MODE_CS, KW><<<grid, block, 0, st>>>(                  \
-      static_cast<const SC*>(x), static_cast<const SC*>(y), partial,           \
-      nullptr, nullptr, nullptr, 0.f, nullptr, nullptr, nullptr, nullptr,      \
-      H, W, Hout, Wout, (float)shift, (float)C1, (float)C2,                    \
-      win, bpp, partial_cs, nullptr, nullptr, th)
-
-  FA_DISPATCH(dtype, {
-    switch (K) {
-      case 11: FA_CS(scalar_t, 11); break;
-      case 9:  FA_CS(scalar_t, 9);  break;
-      case 7:  FA_CS(scalar_t, 7);  break;
-      case 5:  FA_CS(scalar_t, 5);  break;
-      case 3:  FA_CS(scalar_t, 3);  break;
-      default: return FA_E_WINDOW;
-    }
-  })
-  FA_LAUNCH_CHECK();
-#undef FA_CS
-
-  finalize_planes2_kernel<<<planes, 256, 0, st>>>(
-      partial, partial_cs, bpp, static_cast<double>(Hout) * Wout, out_s, out_cs);
-  FA_LAUNCH_CHECK();
-  return FA_OK;
-}
 
 FA_API int fa_cuda_ssim_cs(const void* x, const void* y, int dtype,
                            int N, int C, int H, int W,
@@ -2103,26 +2533,39 @@ FA_API int fa_cuda_ssim_cs(const void* x, const void* y, int dtype,
   const int Hout = H - K + 1, Wout = W - K + 1;
   if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
   FA_DEVICE_SCOPE(device);
-  return ssim_cs_launch(x, y, dtype, N, C, H, W, win, K, shift, C1, C2, partial,
-                        partial_cs, bpp, out_s, out_cs,
-                        static_cast<cudaStream_t>(stream));
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+
+  const int planes = N * C;
+  FwdLevel lv{x, y, H, W};
+  fwd_grid(&lv, 1, K, planes, sm_count(device));
+  const int used = lv.gx * lv.gy;
+  if (bpp < used) return FA_E_ARG;
+  int rc = FA_OK;
+  FA_DISPATCH(dtype, {
+    rc = fwd_launch<scalar_t, FWD_BOTH, 1>(K, &lv, 1, planes, win, fwd_shift(dtype, shift),
+                                           C1, C2, partial, partial_cs, nullptr, nullptr,
+                                           nullptr, st);
+  })
+  if (rc != FA_OK) return rc;
+  finalize_planes2_kernel<<<planes, 256, 0, st>>>(
+      partial, partial_cs, used, static_cast<double>(Hout) * Wout, out_s, out_cs);
+  FA_LAUNCH_CHECK();
+  return FA_OK;
 }
 
 // --------------------------------------------------------------------------
 // MS-SSIM, whole pyramid in one call
 //
-// Per scale the Python loop paid two pool launches, the tile kernel, a
-// finalize and ~30 us of dispatch -- at 512x512 the pyramid's host side cost
-// more than its kernels. Here: one pooled (x, y) pair per scale into a
-// caller-provided float workspace, the same MODE_CS tile kernel and finalize
-// as fa_cuda_ssim_cs (reusing one partial buffer, since the scales run in
-// stream order), and one combine kernel at the end.
+// Level 0 is scored and pooled by the same launch, since that kernel already
+// holds every sample. One small launch pools the rest, one launch scores all
+// the coarse levels side by side -- a level of 270x480 cannot fill the GPU on
+// its own -- and two reduce and combine.
 // --------------------------------------------------------------------------
 
 FA_API int fa_cuda_ms_ssim_workspace(int H, int W, int K, int C_planes,
-                                     int n_scales, int64_t* out_pyr_floats,
+                                     int n_scales, int64_t* out_pyr_elems,
                                      int* out_max_bpp) {
-  if (!out_pyr_floats || !out_max_bpp) return FA_E_ARG;
+  if (!out_pyr_elems || !out_max_bpp) return FA_E_ARG;
   if (K < 3 || K > MAX_WIN) return FA_E_WINDOW;
   if (n_scales < 1 || n_scales > MS_MAX_SCALES || C_planes <= 0) return FA_E_ARG;
   MsLevel lv[MS_MAX_SCALES];
@@ -2130,7 +2573,7 @@ FA_API int fa_cuda_ms_ssim_workspace(int H, int W, int K, int C_planes,
   int mb = 0;
   const int rc = ms_levels(H, W, K, n_scales, C_planes, lv, &pf, &mb);
   if (rc != FA_OK) return rc;
-  *out_pyr_floats = pf;
+  *out_pyr_elems = pf;
   *out_max_bpp = mb;
   return FA_OK;
 }
@@ -2144,9 +2587,8 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
                            int max_bpp, double* s_all, double* cs_all,
                            double* out_per_image, double* out_total,
                            int device, void* stream) {
-  if (!x || !y || !win || !weights || !partial || !partial_cs || !s_all ||
-      !cs_all)
-    return FA_E_ARG;
+  (void)partial_cs;
+  if (!x || !y || !win || !weights || !partial || !s_all || !cs_all) return FA_E_ARG;
   if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return FA_E_SHAPE;
   if (K < 3 || K > MAX_WIN) return FA_E_WINDOW;
   if (n_scales < 1 || n_scales > MS_MAX_SCALES) return FA_E_ARG;
@@ -2156,31 +2598,78 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
   int mb = 0;
   const int rc = ms_levels(H, W, K, n_scales, planes, lv, &pf, &mb);
   if (rc != FA_OK) return rc;
-  if (mb != max_bpp || (pf > 0 && !pyr)) return FA_E_ARG;
+  if (mb > max_bpp || (pf > 0 && !pyr)) return FA_E_ARG;
+  const bool fixed = dtype == FA_U8;
+  if (fixed && n_scales > 5) return FA_E_ARG;   // 4^5 bytes overflow uint16
   FA_DEVICE_SCOPE(device);
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   const int nsm = sm_count(device);
+  const float sh = fwd_shift(dtype, shift);
+  const size_t es = fixed ? sizeof(unsigned short) : sizeof(float);
+  char* pb = reinterpret_cast<char*>(pyr);
 
-  const void* cx = x;
-  const void* cy = y;
-  int cdt = dtype;
+  FwdLevel fl[MS_MAX_SCALES] = {};
   for (int i = 0; i < n_scales; ++i) {
-    if (i) {
-      float* xd = pyr + lv[i].off;
-      float* yd = xd + static_cast<long>(planes) * lv[i].H * lv[i].W;
-      const int rp = pool2_launch(cx, cy, cdt, planes, lv[i - 1].H, lv[i - 1].W,
-                                  xd, yd, nsm, st);
-      if (rp != FA_OK) return rp;
-      cx = xd;
-      cy = yd;
-      cdt = FA_F32;
+    fl[i].H = lv[i].H;
+    fl[i].W = lv[i].W;
+    fl[i].mul = fixed ? std::ldexp(1.0f, -2 * i) : 1.0f;
+    fl[i].lum = i == n_scales - 1;
+    fl[i].x = i ? pb + lv[i].off * es : x;
+    fl[i].y = i ? pb + (lv[i].off + static_cast<long>(planes) * lv[i].H * lv[i].W) * es : y;
+  }
+
+  fwd_grid(fl, 1, K, planes, nsm);
+  int r = FA_OK;
+  FA_DISPATCH(dtype, {
+    r = n_scales == 1
+            ? fwd_launch<scalar_t, FWD_SUM, 1>(K, fl, 1, planes, win, sh, C1, C2, partial,
+                                               nullptr, nullptr, nullptr, nullptr, st)
+            : fwd_launch<scalar_t, FWD_CS, 1>(K, fl, 1, planes, win, sh, C1, C2, partial,
+                                              nullptr, nullptr, const_cast<void*>(fl[1].x),
+                                              const_cast<void*>(fl[1].y), st);
+  })
+  if (r != FA_OK) return r;
+  const int used0 = fl[0].gx * fl[0].gy * planes;
+
+  if (n_scales > 1) {
+    for (int i = 1; i + 1 < n_scales; i += 3) {
+      PyrArgs p{};
+      p.src = fl[i].x;
+      p.H = fl[i].H;
+      p.W = fl[i].W;
+      p.levels = std::min(3, n_scales - 1 - i);
+      for (int k = 0; k < p.levels; ++k) p.dst[k] = const_cast<void*>(fl[i + 1 + k].x);
+      p.RH = (p.H / 2 + 3) / 4;
+      p.RW = (p.W / 2 + 3) / 4;
+      p.total = 2L * planes * p.RH * p.RW;
+      const int blocks = static_cast<int>((p.total + 255) / 256);
+      if (fixed) pyr_kernel<unsigned short><<<blocks, 256, 0, st>>>(p);
+      else       pyr_kernel<float><<<blocks, 256, 0, st>>>(p);
+      FA_LAUNCH_CHECK();
     }
-    const int r = ssim_cs_launch(cx, cy, cdt, N, C, lv[i].H, lv[i].W, win, K,
-                                 shift, C1, C2, partial, partial_cs, lv[i].bpp,
-                                 s_all + static_cast<long>(i) * planes,
-                                 cs_all + static_cast<long>(i) * planes, st);
+    fwd_grid(fl + 1, n_scales - 1, K, planes, nsm);
+    constexpr int NL = MS_MAX_SCALES - 1;
+    r = fixed ? fwd_launch<unsigned short, FWD_PYR, NL>(K, fl + 1, n_scales - 1, planes, win,
+                                                        sh, C1, C2, partial + used0, nullptr,
+                                                        nullptr, nullptr, nullptr, st)
+              : fwd_launch<float, FWD_PYR, NL>(K, fl + 1, n_scales - 1, planes, win, sh, C1,
+                                               C2, partial + used0, nullptr, nullptr, nullptr,
+                                               nullptr, st);
     if (r != FA_OK) return r;
   }
+
+  MsSums ms{};
+  ms.partial = partial;
+  ms.s_all = s_all;
+  ms.cs_all = cs_all;
+  ms.n = n_scales;
+  for (int i = 0; i < n_scales; ++i) {
+    ms.lv[i].first = (i ? used0 : 0) + fl[i].first;
+    ms.lv[i].bpp = fl[i].gx * fl[i].gy;
+    ms.lv[i].npix = static_cast<double>(fl[i].H - K + 1) * (fl[i].W - K + 1);
+  }
+  ms_sums_kernel<<<dim3(planes, n_scales), 128, 0, st>>>(ms);
+  FA_LAUNCH_CHECK();
   if (out_per_image || out_total) {
     ms_combine_kernel<<<1, 256, 0, st>>>(s_all, cs_all, weights, n_scales, N, C,
                                          out_per_image, out_total);
@@ -2254,9 +2743,9 @@ FA_API int fa_cuda_ssim_backward(const void* x, const void* y, int dtype,
 #define FA_PREP(KW)                                                            \
   ssim_fused_kernel<scalar_t, MODE_PREP, KW><<<grid, block, 0, st>>>(          \
       static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),        \
-      nullptr, nullptr, dL_dmap, grad_scalar, grad_norm, ab, ac, atx,          \
-      aty, H, W, Hout, Wout, (float)shift, (float)C1, (float)C2, win, 0,       \
-      nullptr, nullptr, nullptr, th)
+      dL_dmap, grad_scalar, grad_norm, ab, ac, atx, aty,                       \
+      H, W, Hout, Wout, (float)shift, (float)C1, (float)C2, win,               \
+      nullptr, nullptr, th)
     FA_DISPATCH_GRAD(dtype, {
       switch (K) {
         case 11: FA_PREP(11); break;
@@ -2323,8 +2812,8 @@ FA_API int fa_cuda_ssim_cs_backward(const void* x, const void* y, int dtype,
 #define FA_PREP_CS(KW)                                                         \
   ssim_fused_kernel<scalar_t, MODE_PREP_CS, KW><<<grid, block, 0, st>>>(       \
       static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),        \
-      nullptr, nullptr, nullptr, nullptr, grad_norm, ab, ac, atx, aty,         \
-      H, W, Hout, Wout, (float)shift, (float)C1, (float)C2, win, 0, nullptr,   \
+      nullptr, nullptr, grad_norm, ab, ac, atx, aty,                           \
+      H, W, Hout, Wout, (float)shift, (float)C1, (float)C2, win,               \
       gs, gcs, th)
     FA_DISPATCH_GRAD(dtype, {
       switch (K) {
@@ -2493,8 +2982,7 @@ FA_API int fa_cuda_gmsd_workspace(int H, int W, int downsample, int* out_bpp) {
   const int Wd = downsample ? W / 2 : W;
   const int Hout = Hd - 2, Wout = Wd - 2;
   if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
-  const int th = gmsd_tile_h(Hout, Wout);
-  *out_bpp = ((Wout + GCOL - 1) / GCOL) * ((Hout + th - 1) / th);
+  *out_bpp = ((Wout + GCOL - 1) / GCOL) * gmsd_max_gy(Hout);
   return FA_OK;
 }
 
@@ -2514,30 +3002,33 @@ FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,
   cudaStream_t st = static_cast<cudaStream_t>(stream);
 
   const int planes = N * C;
-  const int th = gmsd_tile_h(Hout, Wout);
   const int gx = (Wout + GCOL - 1) / GCOL;
-  const int gy = (Hout + th - 1) / th;
-  if (bpp != gx * gy) return FA_E_ARG;
+  const int gy = gmsd_gy(Hout, gx, planes, sm_count(device));
+  if (bpp < gx * gy) return FA_E_ARG;
+  // see the kernel: everything in units of T, when T is a sane number
+  const bool scale = Tc >= 1e-12 && Tc <= 1e30;
+  const double t = scale ? Tc : 1.0, u = downsample ? 1.0 / 12.0 : 1.0 / 3.0;
+  const float k2 = static_cast<float>(u * u / t), ev = static_cast<float>(eps / t);
+  const float Tv = scale ? 1.0f : static_cast<float>(Tc);
 
-  dim3 block(GCOL);
-  dim3 grid(gx, gy, planes);
   FA_DISPATCH(dtype, {
+    const scalar_t* xs = static_cast<const scalar_t*>(x);
+    const scalar_t* ys = static_cast<const scalar_t*>(y);
+    const uintptr_t four = 4 * sizeof(scalar_t);
+    const bool wide = W % 4 == 0 && reinterpret_cast<uintptr_t>(x) % four == 0 &&
+                      reinterpret_cast<uintptr_t>(y) % four == 0;
     if (downsample) {
-      gmsd_kernel<scalar_t, true><<<grid, block, 0, st>>>(
-          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
-          psum, psumsq, H, W, Hd, Wd, Hout, Wout, (float)Tc, (float)eps, bpp,
-          th);
+      gmsd_kernel<scalar_t, true><<<gx * gy * planes, GTHR, 0, st>>>(
+          xs, ys, psum, psumsq, H, W, Hd, Wd, k2, ev, Tv, gx, gy, wide);
     } else {
-      gmsd_kernel<scalar_t, false><<<grid, block, 0, st>>>(
-          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y),
-          psum, psumsq, H, W, Hd, Wd, Hout, Wout, (float)Tc, (float)eps, bpp,
-          th);
+      gmsd_kernel<scalar_t, false><<<gx * gy * planes, GTHR, 0, st>>>(
+          xs, ys, psum, psumsq, H, W, Hd, Wd, k2, ev, Tv, gx, gy, false);
     }
   })
   FA_LAUNCH_CHECK();
 
   gmsd_finalize_kernel<<<N, 256, 0, st>>>(
-      psum, psumsq, C * bpp, static_cast<double>(Hout) * Wout * C, out_mean,
+      psum, psumsq, C * (gx * gy), static_cast<double>(Hout) * Wout * C, out_mean,
       out_std);
   FA_LAUNCH_CHECK();
   return FA_OK;
