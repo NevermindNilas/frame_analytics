@@ -69,6 +69,11 @@ __device__ __forceinline__ float2 ld2(const T* p) {        // half and bfloat16
   return make_float2(ld(t, 0), ld(t, 1));
 }
 template <>
+__device__ __forceinline__ float2 ld2<unsigned char>(const unsigned char* p) {
+  const unsigned int v = *reinterpret_cast<const unsigned short*>(p);
+  return make_float2(static_cast<float>(v & 0xFFu), static_cast<float>(v >> 8));
+}
+template <>
 __device__ __forceinline__ float2 ld2<float>(const float* p) {
   return *reinterpret_cast<const float2*>(p);
 }

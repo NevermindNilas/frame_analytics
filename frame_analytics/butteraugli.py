@@ -631,7 +631,7 @@ def butteraugli(
     h, w = x4.shape[-2:]
     bh, bw = max(8 - h, 0), max(8 - w, 0)                   # ButteraugliDiffmapSmall
     d = None
-    if x4.is_cuda and _iqa_native.usable(x4, y4, wdt):
+    if _iqa_native.usable(x4, y4, wdt):
         try:
             x8, y8 = x4, y4
             if bh or bw:
