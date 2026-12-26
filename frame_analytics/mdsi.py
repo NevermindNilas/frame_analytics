@@ -8,10 +8,16 @@ chromaticity similarity, summation (``alpha``) or multiplicative
 with complex fractional powers and float64 accumulation.
 
 MDSI is a *distortion*: 0 for identical inputs, larger for worse quality.
+
+Scoring without a gradient in float32 (``combination="sum"``, ``q <= 1``) runs
+the native kernels of ``csrc/iqa/mdsi.{cu,cpp}``. The PyTorch code is their
+reference and serves gradients, float64, :func:`gcs_map`, the remaining options
+and machines without a compiler.
 """
 
 from __future__ import annotations
 
+import ctypes
 import math
 import types
 import warnings
@@ -20,6 +26,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _fn
 
 __all__ = [
@@ -42,6 +49,9 @@ MDSI_DEFAULTS = {
 _LHM_ROWS = ((0.2989, 0.5870, 0.1140),
              (0.30, 0.04, -0.35),
              (0.34, -0.60, 0.17))
+
+_GREY_WARNING = ("MDSI is defined on RGB; the single channel is triplicated "
+                 "(chromaticity then measures nothing).")
 
 _lhm_weight_cache: dict = {}
 
@@ -120,11 +130,7 @@ def _prepare_pair(x, y, data_range, luma, crop_border, dtype, downsample):
     if not L > 0:
         raise ValueError(f"data_range must be > 0, got {data_range!r}")
     if x4.shape[1] == 1:
-        warnings.warn(
-            "MDSI is defined on RGB; the single channel is triplicated "
-            "(chromaticity then measures nothing).",
-            stacklevel=4,
-        )
+        warnings.warn(_GREY_WARNING, stacklevel=4)
         x4 = x4.repeat(1, 3, 1, 1)
         y4 = y4.repeat(1, 3, 1, 1)
     elif x4.shape[1] != 3:
@@ -317,6 +323,48 @@ def _sum_core(x4: torch.Tensor, y4: torch.Tensor, scale: float,
     return _pool_sum(g, q, rho, o)
 
 
+# --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/mdsi.cu, csrc/iqa/mdsi.cpp
+# --------------------------------------------------------------------------- #
+
+class _Args(ctypes.Structure):
+    """``FaMdsiArgs`` of csrc/iqa/gradient_args.h."""
+    _fields_ = ([(f, ctypes.c_int64) for f in ("sn", "sc", "sh")]
+                + [(f, ctypes.c_double) for f in ("scale", "c1", "c2", "c3", "alpha",
+                                                  "q", "rho", "o")]
+                + [(f, ctypes.c_int32) for f in ("dtype", "n", "c", "h", "w", "k", "sobel")])
+
+
+_plans: dict = {}        # (device type, shape, options) -> (_Args, address, scratch bytes)
+
+
+def _native(x4, y4, scale, consts, gradient, downsample):
+    """Per-image MDSI (``combination="sum"``), ``(N,)`` float64.
+    ``consts``: c1, c2, c3, alpha, q, rho, o."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    cuda = x4.is_cuda
+    key = (cuda, code, shape, strides, scale, consts, gradient, downsample)
+    plan = _plans.get(key)
+    if plan is None:
+        n, c, h, w = shape
+        k = max(1, round(min(h, w) / 256)) if downsample else 1
+        args = _Args(*strides, scale, *consts, code, n, c, h, w, k, gradient == "sobel")
+        size = ctypes.c_int64(0)
+        if cuda:
+            _iqa_native.call(x4, "mdsi", "pppppp", None, None, ctypes.addressof(args), None,
+                             None, ctypes.addressof(size))
+        if len(_plans) >= 1024:
+            _plans.clear()
+        plan = _plans[key] = (args, ctypes.addressof(args), size.value)
+    out = x4.new_empty(shape[0], dtype=torch.float64)
+    if cuda:
+        _iqa_native.call(x4, "mdsi", "pppppp", x4, y4, plan[1], out,
+                         x4.new_empty(plan[2], dtype=torch.uint8), None)
+    else:
+        _iqa_native.call(x4, "mdsi", "pppp", x4, y4, plan[1], out)
+    return out
+
+
 _core_variants: dict = {}
 
 
@@ -376,6 +424,20 @@ def _fused_sum(x, y, data_range, c1, c2, c3, alpha, rho, q, o, gradient,
         raise ValueError(
             f"MDSI needs 1- or 3-channel input, got {x4.shape[1]} channels")
     wdt = _fn._work_dtype(x4, dtype)
+    grey, lum = x4.shape[1] == 1, luma not in (None, False)
+    if 0.0 < q <= 1.0 and not (grey and lum) and _iqa_native.usable(x4, y4, wdt):
+        # one channel stands for three equal ones
+        nx, ny = _fn._apply_luma(x4, y4, _fn._resolve_luma(luma), L, wdt) if lum else (x4, y4)
+        try:
+            out = _native(nx, ny, 255.0 / L,
+                          (float(c1), float(c2), float(c3), float(alpha), float(q), float(rho),
+                           float(o)), gradient, bool(downsample))
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("MDSI", exc)
+        else:
+            if grey:
+                warnings.warn(_GREY_WARNING, stacklevel=3)
+            return out
     grad = torch.is_grad_enabled() and (x4.requires_grad or y4.requires_grad)
     core = _core_variant(grad, wdt, x4.device.type)
     if not core.active:
@@ -468,6 +530,8 @@ def mdsi(
 
     if reduction == "none":
         return per_image
+    if per_image.shape[0] == 1 and not per_image.requires_grad:
+        return per_image.squeeze(0)
     if reduction == "sum":
         return per_image.sum()
     return per_image.mean()
