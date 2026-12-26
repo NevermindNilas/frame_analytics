@@ -58,6 +58,9 @@ then walks the *same* weight vector from the start -- so a 5-scale score reads
 weights meant for scales 0..4 of channel X into channels Y and B.  It is a
 quirk rather than a design, but it is what the reference implementation
 computes, so it is reproduced here rather than corrected.
+
+Forward float32 scoring runs in ``csrc/iqa/ssimulacra2.{cu,cpp}``; the PyTorch
+formulation below serves gradients, float64 and machines without a compiler.
 """
 
 from __future__ import annotations
