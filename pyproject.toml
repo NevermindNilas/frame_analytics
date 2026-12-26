@@ -66,6 +66,7 @@ include = ["frame_analytics*"]
 # because building it needs torchvision + lpips and no CI runner has either.
 frame_analytics = [
     "csrc/*.cu", "csrc/*.cpp", "csrc/*.h",
+    "csrc/iqa/*.cu", "csrc/iqa/*.cpp", "csrc/iqa/*.h",
     "lib/*.dll", "lib/*.so", "lib/*.dylib",
     "weights/*.pt", "weights/*.md", "weights/LICENSE.*",
     "weights/vmaf/*.json",  # libvmaf float VMAF models (LICENSE.vmaf)

@@ -192,5 +192,31 @@ def _build_libraries() -> None:  # noqa: F811 -- extends the definition above
         junk.unlink()
 
 
+# --------------------------------------------------------------------------- #
+# the image-metric library (csrc/iqa/): one object per metric, linked into
+# fa_iqa_cpu, fa_iqa_cpu_avx2 and fa_iqa_cuda
+# --------------------------------------------------------------------------- #
+_build_core_and_video = _build_libraries
+
+
+def _build_libraries() -> None:  # noqa: F811 -- extends the definition above
+    import tempfile
+
+    _build_core_and_video()
+    cabi = _load_cabi()
+    targets = [("fa_iqa_cpu", dict())]
+    if cabi._is_x86() or "x86_64" in os.environ.get("FA_MACOS_ARCHS", "").split():
+        targets.append(("fa_iqa_cpu_avx2", dict(avx2=True)))
+    if sys.platform != "darwin" and not _truthy("FA_SKIP_CUDA"):
+        targets.append(("fa_iqa_cuda", dict(cuda=True, archs=cabi.cuda_arch_flags())))
+    for stem, kw in targets:
+        out = LIBDIR / cabi.library_filename(stem)
+        print(f"building {out.name}", flush=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            cabi.build_iqa(out, Path(tmp), **kw)
+    for junk in list(LIBDIR.glob("*.exp")) + list(LIBDIR.glob("*.lib")):
+        junk.unlink()
+
+
 # everything else (name, version, deps, package data) lives in pyproject.toml
 setup(cmdclass=cmdclass, distclass=distclass)

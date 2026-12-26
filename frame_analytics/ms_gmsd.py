@@ -15,11 +15,13 @@ Lower is better; 0 is identical. Default M = 4, ``MS_GMSD_WEIGHTS``.
 
 from __future__ import annotations
 
+import ctypes
 from typing import Optional, Sequence
 
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _functional
 from ._metric_utils import starved_reduction
 from .functional import (
@@ -195,6 +197,22 @@ def _gmsd_scale(xf: torch.Tensor, yf: torch.Tensor, n: int, T: float,
 
 
 # --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/ms_gmsd.cu, csrc/iqa/ms_gmsd.cpp
+# --------------------------------------------------------------------------- #
+
+def _native(x4, y4, w, wsum, T, eps, downsample):
+    """Per-image MS-GMSD, ``(N,)`` float64."""
+    x4, y4, code, (n, c, h, wd), strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(n, dtype=torch.float64, device=x4.device)
+    weights = (ctypes.c_double * len(w))(*[v / wsum for v in w])
+    args = (x4, y4, code, n, c, h, wd, *strides, T, eps, int(downsample), len(w),
+            ctypes.addressof(weights), out)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "ms_gmsd", "ppi iiii lll ddi i pp", *args)
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # MS-GMSD
 # --------------------------------------------------------------------------- #
 
@@ -250,6 +268,13 @@ def ms_gmsd(
         raise ValueError(
             f"image {(hh, ww)} is too small for {num_scales} scales "
             f"(downsample={downsample}); needs at least {3 * div}px on a side")
+
+    if _iqa_native.usable(x4, y4, wdt):
+        try:
+            fused = _native(x4, y4, w, wsum, Tv, ev, downsample)
+            return fused if reduction == "none" else fused.mean()
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("MS-GMSD", exc)
 
     pool = _maybe_compile(_cast_pool2, "ms_gmsd:cast_pool2")
     if downsample:

@@ -1089,6 +1089,12 @@ FA_API int fa_cpu_set_num_threads(int n) {
 
 FA_API int fa_cpu_num_threads(void) { return pool().size(); }
 
+FA_API int fa_cpu_pool_run(int64_t ntasks, fa_task_fn fn, void* ctx) {
+  if (!fn) return FA_E_ARG;
+  pool().run(ntasks, [&](int64_t i) { fn(ctx, i); });
+  return FA_OK;
+}
+
 FA_API int fa_cpu_luma_pair(const void* x, const void* y, int dtype,
                             int N, int Hc, int Wc,
                             int64_t sN, int64_t sC, int64_t sH,

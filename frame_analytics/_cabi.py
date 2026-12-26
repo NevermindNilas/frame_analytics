@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -42,7 +43,7 @@ _PKG = Path(__file__).resolve().parent
 _CSRC = _PKG / "csrc"
 _LIBDIR = _PKG / "lib"
 
-FA_ABI_VERSION = 3
+FA_ABI_VERSION = 4
 
 # Mirrors the codes in fa_abi.h.
 FA_OK = 0
@@ -481,6 +482,7 @@ def _bind_cpu(lib: ctypes.CDLL) -> ctypes.CDLL:
         "fa_cpu_has_avx2": ([], _I),
         "fa_cpu_set_num_threads": ([_I], _I),
         "fa_cpu_num_threads": ([], _I),
+        "fa_cpu_pool_run": ([_L, _P, _P], _I),
         "fa_cpu_pixel_reduce": ([_P, _P, _I, _L, _L, _I, _D, _D, _I, _P], _I),
         "fa_cpu_ssim": ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _P, _P], _I),
         "fa_cpu_ssim_cs": ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _P, _P], _I),
@@ -624,3 +626,135 @@ def load_cuda():
     lib = _bind_cuda(_dlopen(path))
     _check_abi(lib, "fa_cuda_abi_version", path)
     return lib, origin
+
+
+# --------------------------------------------------------------------------- #
+# the image-metric library (csrc/iqa/): one translation unit per metric
+#
+# ``fa_iqa_cpu`` / ``fa_iqa_cpu_avx2`` / ``fa_iqa_cuda`` are each linked from
+# every ``csrc/iqa/*.cpp`` / ``*.cu``. Objects are compiled in parallel and
+# cached by content, so an edited metric recompiles itself only.
+#
+# Not -ffast-math: these kernels lean on error-free transforms, on hi/lo
+# constant splitting and on identical inputs taking identical arithmetic.
+# Reductions are written with explicit lanes (iqa_cpu.h) instead.
+# --------------------------------------------------------------------------- #
+
+def iqa_sources(cuda: bool) -> List[Path]:
+    return sorted((_CSRC / "iqa").glob("*.cu" if cuda else "*.cpp"))
+
+
+def _iqa_headers() -> List[Path]:
+    return sorted((_CSRC / "iqa").glob("*.h")) + [_CSRC / "fa_abi.h"]
+
+
+def _iqa_cpu_commands(avx2: bool):
+    """``(object_command(src, obj), link_command(objs, out))``."""
+    if sys.platform == "win32":
+        cc = ["cl", "/nologo", "/c", "/O2", "/fp:precise", "/EHsc", "/std:c++17",
+              "/Zc:preprocessor", "/DNDEBUG", "/MT"] + (["/arch:AVX2"] if avx2 else [])
+        return (lambda src, obj: cc + [str(src), f"/Fo{obj}"],
+                lambda objs, out: ["cl", "/nologo", "/LD", "/MT", *map(str, objs), f"/Fe{out}"])
+    cxx = os.environ.get("CXX") or "c++"
+    arch: List[str] = []
+    if sys.platform == "darwin":
+        for a in (["x86_64"] if avx2 else os.environ.get("FA_MACOS_ARCHS", "").split()):
+            arch += ["-arch", a]
+    cc = [cxx, "-c", "-O3", "-std=c++17", "-fPIC", "-pthread", "-fvisibility=hidden",
+          "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=fast", "-DNDEBUG"]
+    if avx2:
+        cc += ["-mavx2", "-mfma"]
+    if sys.platform == "darwin":
+        ld = [cxx, "-dynamiclib", *arch]
+    else:
+        ld = [cxx, "-shared", "-pthread", "-static-libstdc++", "-static-libgcc"]
+    return (lambda src, obj: cc + arch + [str(src), "-o", str(obj)],
+            lambda objs, out: ld + [*map(str, objs), "-o", str(out)])
+
+
+def _iqa_cuda_commands(archs: Optional[Sequence[str]] = None):
+    probe = cuda_compile_command(Path("SRC"), Path("OUT"), archs)
+    flags = probe[:probe.index("SRC")]            # nvcc and every flag
+    cc = [f for f in flags if f != "-shared"]
+    return (lambda src, obj: cc + ["-c", str(src), "-o", str(obj)],
+            lambda objs, out: flags + [*map(str, objs), "-o", str(out)])
+
+
+def build_iqa(out: Path, objdir: Path, *, cuda: bool = False, avx2: bool = False,
+              archs: Optional[Sequence[str]] = None) -> Path:
+    """Compile what changed under ``objdir`` and link ``out``."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    obj_cmd, link_cmd = _iqa_cuda_commands(archs) if cuda else _iqa_cpu_commands(avx2)
+    objdir.mkdir(parents=True, exist_ok=True)
+    ext = ".obj" if sys.platform == "win32" else ".o"
+    head = hashlib.sha256()
+    for h in _iqa_headers():
+        head.update(h.read_bytes())
+    head.update("\n".join(obj_cmd("SRC", "OBJ")).encode())
+    tag = f"{os.getpid()}-{threading.get_ident()}"
+
+    def one(src: Path) -> Path:
+        h = head.copy()
+        h.update(src.read_bytes())
+        obj = objdir / f"{src.stem}-{h.hexdigest()[:16]}{ext}"
+        if not obj.exists():
+            tmp = objdir / f".{tag}-{src.stem}{ext}"
+            try:
+                _run_build(obj_cmd(src, tmp), objdir)
+                os.replace(tmp, obj)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+        return obj
+
+    jobs = int(os.environ.get("FA_BUILD_JOBS", "0")) or min(8, os.cpu_count() or 1)
+    with ThreadPoolExecutor(jobs) as ex:
+        objs = list(ex.map(one, iqa_sources(cuda)))
+    _run_build(link_cmd(objs, out), objdir)
+    # superseded objects of edited sources; the age guard leaves alone what a
+    # concurrent build of another version may be about to link
+    keep = {o.name for o in objs}
+    for o in objdir.glob(f"*{ext}"):
+        try:
+            if o.name not in keep and time.time() - o.stat().st_mtime > 3600:
+                o.unlink()
+        except OSError:
+            pass
+    return out
+
+
+def iqa_library(cuda: bool = False, avx2: bool = False) -> Path:
+    """Path of the prebuilt or cached-and-current library, building if needed."""
+    stem = "fa_iqa_cuda" if cuda else ("fa_iqa_cpu_avx2" if avx2 else "fa_iqa_cpu")
+    pre = _prebuilt(stem)
+    if pre is not None:
+        return pre
+    if os.environ.get("FA_DISABLE_JIT", "0").lower() in ("1", "on", "true", "yes"):
+        raise RuntimeError(f"no prebuilt {stem} and FA_DISABLE_JIT=1")
+    ensure_host_compiler()
+    with _BUILD_LOCKS.setdefault(stem, threading.Lock()):
+        root = build_root() / stem
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / library_filename(stem)
+        obj_cmd, link_cmd = _iqa_cuda_commands() if cuda else _iqa_cpu_commands(avx2)
+        stamp = _source_stamp(iqa_sources(cuda) + _iqa_headers(),
+                              obj_cmd("SRC", "OBJ") + link_cmd(["OBJ"], "OUT") + [""])
+        stamp_file = root / "stamp"
+        try:
+            if out.exists() and stamp_file.read_text().strip() == stamp:
+                return out
+        except OSError:
+            pass
+        tmp = root / f".{os.getpid()}-{threading.get_ident()}-{library_filename(stem)}"
+        try:
+            build_iqa(tmp, root / "obj", cuda=cuda, avx2=avx2)
+            os.replace(tmp, out)
+            stamp_file.write_text(stamp)
+        finally:
+            for junk in root.glob(f".{os.getpid()}-{threading.get_ident()}*"):
+                try:
+                    junk.unlink()
+                except OSError:
+                    pass
+        return out

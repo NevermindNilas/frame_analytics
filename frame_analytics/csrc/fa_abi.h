@@ -38,7 +38,7 @@ extern "C" {
 // Bumped whenever a signature in this header changes meaning.  The loader
 // checks it after dlopen/LoadLibrary, so a stale prebuilt binary sitting next
 // to newer Python sources is rejected loudly instead of corrupting results.
-#define FA_ABI_VERSION 3
+#define FA_ABI_VERSION 4
 
 // dtype codes -- mirrors frame_analytics.backend._DTYPE_CODE
 #define FA_U8    0
@@ -87,6 +87,12 @@ FA_API int fa_cpu_has_avx2(void);
 // pool size actually in effect, counting the calling thread.
 FA_API int fa_cpu_set_num_threads(int n);
 FA_API int fa_cpu_num_threads(void);
+
+// Runs fn(ctx, 0..ntasks-1) on this library's pool, the calling thread
+// included. The fa_iqa_cpu library is handed this pointer at load time, so the
+// process has one pool however many kernel libraries it loads. (ABI 4)
+typedef void (*fa_task_fn)(void* ctx, int64_t i);
+FA_API int fa_cpu_pool_run(int64_t ntasks, fa_task_fn fn, void* ctx);
 
 // out: n_images doubles when per_image, otherwise exactly one.
 FA_API int fa_cpu_pixel_reduce(const void* a, const void* b, int dtype,
