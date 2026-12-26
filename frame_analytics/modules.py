@@ -850,7 +850,7 @@ class StreamingMetrics:
 
     ``lpips`` is capturable because the trunk weights are loaded and moved to
     the device during the pre-capture warm-up, so the captured region contains
-    convolutions and nothing else -- no allocation, no host->device copy.
+    kernels and nothing else -- no allocation, no host->device copy.
     """
 
     _KNOWN = ("mse", "psnr", "ssim", "ms_ssim", "gmsd", "gms", "l1",
@@ -985,9 +985,6 @@ class StreamingMetrics:
             # run under inference_mode — caches (windows, weights, compiled
             # artifacts) would become inference tensors and poison later
             # autograd tests (inference tensors cannot be saved for backward).
-            if "lpips" in self.metrics:
-                from .perceptual import _load_net
-                _load_net("alex", self.ref.device, torch.float32)
             if "ssimulacra2" in self.metrics:
                 from .ssimulacra2 import _blur_window, _opsin_cols
                 _blur_window(1.5, self.ref.device, torch.float32)
