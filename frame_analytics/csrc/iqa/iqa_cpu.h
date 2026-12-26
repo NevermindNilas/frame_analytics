@@ -275,7 +275,10 @@ struct VSum {
     lo = lo + ((hi - (s - bp)) + (x - bp));
     hi = s;
   }
-  FA_INLINE double sum() const { return hsum(hi) + hsum(lo); }
+  FA_INLINE double sum() const {     // TwoSum leaves lo NaN once hi is infinite
+    const double h = hsum(hi);
+    return std::isfinite(h) ? h + hsum(lo) : h;
+  }
 };
 
 // --------------------------------------------------------------------------

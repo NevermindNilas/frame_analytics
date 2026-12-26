@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import operator
 import os
 import threading
 import warnings
@@ -164,26 +165,41 @@ def raw(kind: str, name: str, sig: str):
     argument: p(ointer) i(nt) l(int64) d(ouble) f(loat)."""
     fn = _fns.get((kind, name))
     if fn is None:
-        fn = getattr(_load(kind), f"fa_iqa_{kind}_{name}")
+        try:
+            fn = getattr(_load(kind), f"fa_iqa_{kind}_{name}")
+        except AttributeError:
+            raise Declined(f"{name}: not in this fa_iqa_{kind} build") from None
         fn.argtypes = [_TYPES[c] for c in sig.replace(" ", "")]
         fn.restype = ctypes.c_int
         _fns[(kind, name)] = fn
     return fn
 
 
-def _arg(a):
-    return a.data_ptr() if isinstance(a, torch.Tensor) else a
+_layouts: dict = {}
+
+
+def _layout(sig: str):
+    """Positions of a signature's pointers, and a getter for everything else."""
+    s = sig.replace(" ", "")
+    ptrs = tuple(i for i, c in enumerate(s) if c == "p")
+    rest = [i for i, c in enumerate(s) if c != "p"]
+    r = _layouts[sig] = (ptrs, operator.itemgetter(*rest) if rest else lambda a: ())
+    return r
 
 
 def call(t: torch.Tensor, name: str, sig: str, *args) -> None:
     """Run the kernel for ``t``'s device. Tensors become data pointers, None a
     null one; on CUDA the device index and torch's current stream are appended
     (leave them out of ``sig``)."""
+    a = list(args)
+    for i in (_layouts.get(sig) or _layout(sig))[0]:
+        if isinstance(a[i], torch.Tensor):
+            a[i] = a[i].data_ptr()
     if t.is_cuda:
-        fn = raw("cuda", name, sig + "ip")
-        code = fn(*map(_arg, args), backend._dev(t), backend._stream(t))
+        fn = _fns.get(("cuda", name)) or raw("cuda", name, sig + "ip")
+        code = fn(*a, backend._dev(t), backend._stream(t))
     else:
-        code = raw("cpu", name, sig)(*map(_arg, args))
+        code = (_fns.get(("cpu", name)) or raw("cpu", name, sig))(*a)
     if code != 0:
         if code == 8:
             raise MemoryError(f"{name}: out of host memory")
@@ -202,8 +218,7 @@ def call_ws(t: torch.Tensor, name: str, sig: str, *args) -> None:
     arguments (not in ``sig``) are ``void* work, int64_t* work_bytes``: with a
     null ``work`` it only reports the size, which is cached per shape so that
     a CUDA graph capture never repeats the query."""
-    key = (name, t.device.type) + tuple(a for a, c in zip(args, sig.replace(" ", ""))
-                                        if c != "p")
+    key = (name, t.is_cuda, (_layouts.get(sig) or _layout(sig))[1](args))
     size = _ws_bytes.get(key)
     if size is None:
         need = ctypes.c_int64(0)

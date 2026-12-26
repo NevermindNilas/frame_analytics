@@ -78,7 +78,7 @@ def _host_avx2() -> bool:
     """Can this host run the AVX2 (+FMA) build?  torch's own dispatch already
     asked the CPU; asking the core library instead would build it (and the
     core CUDA library) first, minutes on a fresh cache."""
-    if not _cabi._is_x86():
+    if not (_cabi._is_x86() and _cabi._wants_avx2()):
         return False
     try:
         return torch.backends.cpu.get_cpu_capability() in ("AVX2", "AVX512")
