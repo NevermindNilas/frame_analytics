@@ -1,4 +1,5 @@
-// frame_analytics -- CUDA kernels for the video-coding metrics (CAMBI, VMAF).
+// frame_analytics -- CUDA kernels for the video-coding metrics (CAMBI, VMAF, and
+// XPSNR in fa_video_xpsnr_cuda.h).
 //
 // A separate library from fa_cuda.cu (fa_video_cuda), loaded by
 // frame_analytics/_video_native.py.  Same C-ABI conventions as fa_abi.h.
@@ -21,6 +22,7 @@
 // in-band pixels, 0xFFFF for everything else -- built by the caller.
 
 #include "fa_abi.h"
+#include "fa_video_xpsnr_cuda.h"
 
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -28,7 +30,7 @@
 #include <algorithm>
 #include <limits>
 
-#define FAV_ABI_VERSION 2
+#define FAV_ABI_VERSION 3
 
 namespace {
 

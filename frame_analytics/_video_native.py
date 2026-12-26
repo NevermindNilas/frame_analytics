@@ -14,6 +14,7 @@ Loaded lazily, on the first CAMBI / XPSNR / VMAF call that can use it.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import sys
@@ -25,7 +26,7 @@ import torch
 
 from . import _cabi
 
-FAV_ABI_VERSION = 2
+FAV_ABI_VERSION = 3
 
 _cpu = None
 _cuda = None
@@ -37,6 +38,7 @@ _errors: dict = {}
 # torch path (VapourSynth scores its first frames on several threads).
 _load_lock = threading.RLock()
 _threads_set = -1
+_NULL = contextlib.nullcontext()
 
 
 def _mode() -> str:
@@ -74,6 +76,11 @@ def _cuda_command(src, out, archs=None):
     return [cmd[0], "-fmad=false"] + list(cmd[1:])
 
 
+def _sources(src):
+    """What a library's build stamp covers: its source and every header."""
+    return [src, _cabi._CSRC / "fa_abi.h"] + sorted(_cabi._CSRC.glob("fa_video_*.h"))
+
+
 def _host_avx2() -> bool:
     """Can this host run the AVX2 (+FMA) build?  torch's own dispatch already
     asked the CPU; asking the core library instead would build it (and the
@@ -98,6 +105,11 @@ _D = ctypes.c_double
 _L = ctypes.c_int64
 _F = ctypes.c_float
 
+# the CUDA twins take a stream on top
+_XPSNR_LUMA = [_P, _P, _P, _P, _I, _I, _I, _I, _L, _L, _L, _L, _I, _I, _I, _I, _P]
+_XPSNR_SSE = [_P, _P, _I, _I, _I, _I, _L, _L, _L, _L, _I, _I, _I, _P]
+_XPSNR_FINISH = [_P, _I, _I, _I, _I, _I, _I, _D, _I, _P, _P, _P]
+
 
 def _bind_cpu(lib):
     sig = {
@@ -105,8 +117,9 @@ def _bind_cpu(lib):
         "fav_cpu_set_num_threads": ([_I], _I),
         "fav_cpu_cambi": ([_P, _I, _I, _I, _I, _I, _I, _I, _P, _P, _I, _I, _I, _I, _I, _P, _I,
                            _P, _I, _I, _D, _P], _I),
-        "fav_cpu_xpsnr_luma": ([_P, _P, _I, _I, _I, _I, _I, _I, _I, _I, _P, _P, _P], _I),
-        "fav_cpu_xpsnr_sse": ([_P, _P, _I, _I, _I, _I, _I, _I, _P], _I),
+        "fav_cpu_xpsnr_luma": (_XPSNR_LUMA, _I),
+        "fav_cpu_xpsnr_sse": (_XPSNR_SSE, _I),
+        "fav_cpu_xpsnr_finish": (_XPSNR_FINISH, _I),
         "fav_cpu_rcp_table": ([_I, _P, _P], _I),
         "fav_cpu_powf": ([_P, _I, _F, _P], _I),
         "fav_cpu_vmaf": ([_P, _P, _I, _I, _I, _I, _L, _L, _F, _I, _P, _D, _D, _P, _P, _P, _P,
@@ -131,6 +144,9 @@ def _bind_cuda(lib):
         "fav_cuda_cambi_mask": ([_P, _I, _I, _I, _I, _P, _P, _P], _I),
         "fav_cuda_cambi_scale": ([_P, _I, _I, _I, _I, _P, _I, _I, _I, _P, _P, _I, _I, _I, _I,
                                   _P], _I),
+        "fav_cuda_xpsnr_luma": (_XPSNR_LUMA + [_P], _I),
+        "fav_cuda_xpsnr_sse": (_XPSNR_SSE + [_P], _I),
+        "fav_cuda_xpsnr_finish": (_XPSNR_FINISH, _I),
         "fav_cuda_vmaf_workspace": ([_I, _I, _I, _I, _P], _I),
         "fav_cuda_vmaf": ([_P, _P, _I, _I, _I, _I, _L, _L, _F, _I, _P, _D, _D, _P, _P, _P, _P,
                            _P, _P, _I, _P, _P], _I),
@@ -174,7 +190,7 @@ def _load_cpu_locked():
                 raise RuntimeError("no prebuilt fa_video_cpu and FA_DISABLE_JIT=1")
             _cabi.ensure_host_compiler()
             path = _cabi._build_cached(
-                stem, [src, _cabi._CSRC / "fa_abi.h"],
+                stem, _sources(src),
                 lambda out, objdir: _precise(_cabi.cpu_compile_command(src, out, avx2, objdir)))
         _cpu = _bind_cpu(_cabi._dlopen(path))
     except Exception as exc:  # pragma: no cover - environment dependent
@@ -206,7 +222,7 @@ def _load_cuda_locked():
                 raise RuntimeError("no prebuilt fa_video_cuda and FA_DISABLE_JIT=1")
             _cabi.ensure_host_compiler()
             path = _cabi._build_cached(
-                "fa_video_cuda", [src, _cabi._CSRC / "fa_abi.h"],
+                "fa_video_cuda", _sources(src),
                 lambda out, objdir: _cuda_command(src, out))
         _cuda = _bind_cuda(_cabi._dlopen(path))
     except Exception as exc:  # pragma: no cover - environment dependent
@@ -370,6 +386,135 @@ def cambi_scores(img: torch.Tensor, ws: int, mask_index: int, P, speedup: bool,
         warnings.warn(f"native CAMBI kernel declined this call ({exc}); using the torch path",
                       RuntimeWarning, stacklevel=3)
         return None
+
+
+# --------------------------------------------------------------------------- #
+# XPSNR
+# --------------------------------------------------------------------------- #
+
+def _xpsnr_source(p: torch.Tensor, bd: int):
+    """``(tensor, dtype code, largest legal sample)`` of a plane ``(N, h, w)``
+    as the XPSNR kernels read it: integers as they are, floats quantised by
+    the kernel."""
+    mx = (1 << bd) - 1
+    dt = p.dtype
+    if dt == torch.uint8:
+        return p, 0, min(mx, 255)
+    if dt == torch.int16:
+        return p, 1, min(mx, 32767)
+    if dt == getattr(torch, "uint16", None):
+        return p, 1, mx
+    if dt == torch.float16 or dt == torch.bfloat16:
+        return p.to(torch.float32), 3, mx
+    if dt == torch.float32:
+        return p, 3, mx
+    if dt != torch.int32:
+        from .xpsnr import _to_int
+        p = _to_int(p, bd)
+    return p, 2, mx
+
+
+def _xpsnr_history(m, like: torch.Tensor, bd: int):
+    """A state's history frame, dense, in the dtype of the current frames."""
+    if m is None:
+        return None
+    if m.dtype != like.dtype:
+        if like.is_floating_point():
+            if not m.is_floating_point():
+                m = m.to(torch.float64) / ((1 << bd) - 1)
+            m = m.to(like.dtype)
+        else:
+            from .xpsnr import _to_int
+            m = _to_int(m, bd).to(like.dtype)
+    return m.to(like.device).contiguous()
+
+
+def xpsnr_wsse(rp, dp, m1, m2, b: int, ds: bool, order: int, bd: int, avg_act: float,
+               strict: bool = False):
+    """Each frame's weighted SSE per plane, ``(N, planes)`` uint64 numpy, or
+    ``None`` when no kernel can take the call.  ``rp`` / ``dp``: planes
+    ``(N, h, w)`` of any dtype and stride; ``m1`` / ``m2``: the original's two
+    previous luma frames or ``None``; ``order`` 0 drops the temporal term;
+    ``b < 4`` (tiny frames) means plain SSE."""
+    import numpy as np
+    dev = rp[0].device
+    cuda = dev.type == "cuda"
+    if not cuda and dev.type != "cpu":
+        if strict:
+            raise RuntimeError(f"no native XPSNR kernel for {dev}")
+        return None
+    lib = load_cuda() if cuda else load_cpu()
+    if lib is None:
+        if strict:
+            name = "fa_video_cuda" if cuda else "fa_video_cpu"
+            raise RuntimeError(f"{name} kernels unavailable: {_errors.get(name)}")
+        return None
+    n, h, w = rp[0].shape
+    plain = b < 4
+    jobs, sizes = [], []
+    for c, (r, d) in enumerate(zip(rp, dp)):
+        r, code, mx = _xpsnr_source(r, bd)
+        d, code_d, mx_d = _xpsnr_source(d, bd)
+        if code_d != code or mx_d != mx:
+            from .xpsnr import _to_int
+            r, d = _to_int(r, bd).to(torch.int32), _to_int(d, bd).to(torch.int32)
+            code, mx = 2, (1 << bd) - 1
+        r = r if r.stride(-1) == 1 or r.shape[-1] == 1 else r.contiguous()
+        d = d if d.stride(-1) == 1 or d.shape[-1] == 1 else d.contiguous()
+        hc, wc = r.shape[1:]
+        if plain:
+            bh, bw = hc, wc
+        elif c == 0:
+            bh = bw = b
+        else:
+            bh, bw = (b * hc) // h, (b * wc) // w
+        nblk = ((hc + bh - 1) // bh) * ((wc + bw - 1) // bw)
+        jobs.append((r, d, code, mx, hc, wc, bh, bw, nblk))
+        sizes.append(n * nblk * (3 if c == 0 and not plain else 1))
+    if not plain and any(j[8] > jobs[0][8] for j in jobs[1:]):
+        raise ValueError("chroma block grid larger than luma's; ffmpeg reads past its "
+                         "weight buffer here")
+    if order:
+        m1 = _xpsnr_history(m1, jobs[0][0], bd)
+        m2 = _xpsnr_history(m2, jobs[0][0], bd) if order == 2 else None
+    else:
+        m1 = m2 = None
+    if not cuda:
+        _sync_threads(lib)
+    out = torch.empty(sum(sizes), dtype=torch.int64, device=dev)
+    with torch.cuda.device(dev) if cuda else _NULL:
+        tail = (torch.cuda.current_stream(dev).cuda_stream,) if cuda else ()
+        base = out.data_ptr()
+        for c, (r, d, code, mx, hc, wc, bh, bw, nblk) in enumerate(jobs):
+            st = (r.stride(0), r.stride(1), d.stride(0), d.stride(1))
+            if c == 0 and not plain:
+                fn = lib.fav_cuda_xpsnr_luma if cuda else lib.fav_cpu_xpsnr_luma
+                code_ = fn(r.data_ptr(), d.data_ptr(), None if m1 is None else m1.data_ptr(),
+                           None if m2 is None else m2.data_ptr(), code, n, hc, wc, *st, b,
+                           int(ds), order, mx, base, *tail)
+            else:
+                fn = lib.fav_cuda_xpsnr_sse if cuda else lib.fav_cpu_xpsnr_sse
+                code_ = fn(r.data_ptr(), d.data_ptr(), code, n, hc, wc, *st, bh, bw, mx, base,
+                           *tail)
+            if code_ == 5 and not cuda:   # FA_E_ARG: a sample exceeds the bit depth
+                raise ValueError(f"samples outside [0, {mx}] for bit_depth={bd}")
+            _check(code_, "xpsnr kernel")
+            base += 8 * sizes[c]
+    res = out.cpu().numpy().view(np.uint64)
+    if cuda and int(np.bitwise_or.reduce(res)) >> 63:
+        raise ValueError(f"samples outside [0, {(1 << bd) - 1}] for bit_depth={bd}")
+    if plain:
+        return res.reshape(len(rp), n).T
+    nc = len(rp) - 1
+    ptrs, off = (_P * max(1, nc))(), sizes[0]
+    for c in range(nc):
+        ptrs[c] = res.ctypes.data + 8 * off
+        off += sizes[c + 1]
+    wsse = np.empty((n, nc + 1), dtype=np.uint64)
+    fin = lib.fav_cuda_xpsnr_finish if cuda else lib.fav_cpu_xpsnr_finish
+    _check(fin(res.ctypes.data, n, h, w, b, int(ds), bd, avg_act, nc, ptrs,
+               _int_array([j[8] for j in jobs[1:]] or [0]), wsse.ctypes.data), "xpsnr finish")
+    return wsse
 
 
 # --------------------------------------------------------------------------- #

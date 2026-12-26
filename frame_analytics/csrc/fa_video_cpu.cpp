@@ -15,8 +15,7 @@
 // window above its first row.  Every count, and so every c-value, is
 // bit-identical to libvmaf's.
 //
-// XPSNR (FFmpeg libavfilter/vf_xpsnr.c): the per-block integer statistics
-// (spatial and temporal activity, SSE); the weighting stays in Python.
+// XPSNR (FFmpeg libavfilter/vf_xpsnr.c): fa_video_xpsnr_cpu.h.
 //
 // VMAF (libvmaf 3.2 float_vif / float_adm / float_motion): the per-frame
 // accumulators, in libvmaf's float arithmetic and summation order (see the
@@ -24,142 +23,31 @@
 
 #include "fa_abi.h"
 
+#include "fa_video_pool.h"
+#include "fa_video_xpsnr_cpu.h"
+
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <functional>
 #include <new>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
-#define FAV_ABI_VERSION 2
-#ifndef FA_E_NOMEM
-#define FA_E_NOMEM 8   // out of host memory (bad_alloc)
-#endif
+#define FAV_ABI_VERSION 3
 #define CAMBI_NUM_SCALES 5
 #define CAMBI_LUT_SIZE 4226
 #define CAMBI_MASK_FILTER 7
 
 namespace {
 
-// --------------------------------------------------------------------------
-// a tiny persistent pool: run(n, f) calls f(0..n-1) across the workers and
-// the calling thread, returns when all are done
-// --------------------------------------------------------------------------
-
-class Pool {
- public:
-  ~Pool() { shutdown(); }
-
-  void set_threads(int n) {
-    std::lock_guard<std::mutex> g(cfg_);
-    if (n < 1) n = 1;
-    if (n == want_) return;
-    shutdown();
-    want_ = n;
-  }
-  int threads() const { return want_; }
-
-  void run(int n, const std::function<void(int)>& f) {
-    if (n <= 0) return;
-    if (n == 1 || want_ <= 1) {
-      for (int i = 0; i < n; i++) f(i);
-      return;
-    }
-    std::lock_guard<std::mutex> g(cfg_);   // one run at a time
-    start();
-    {
-      std::unique_lock<std::mutex> lk(m_);
-      job_ = &f;
-      njobs_ = n;
-      next_.store(0);
-      pending_ = (int)workers_.size();
-      gen_++;
-    }
-    cv_.notify_all();
-    work();
-    std::exception_ptr err;
-    {
-      std::unique_lock<std::mutex> lk(m_);
-      done_.wait(lk, [&] { return pending_ == 0; });
-      job_ = nullptr;
-      err = err_;
-      err_ = nullptr;
-    }
-    // a task that threw (bad_alloc on a huge clip) must not reach a worker
-    // thread's top level -- that is std::terminate -- so it is carried here
-    // and rethrown on the calling thread, where the entry point turns it
-    // into a status code
-    if (err) std::rethrow_exception(err);
-  }
-
- private:
-  void work() {
-    for (;;) {
-      int i = next_.fetch_add(1);
-      if (i >= njobs_) break;
-      try {
-        (*job_)(i);
-      } catch (...) {
-        std::lock_guard<std::mutex> lk(m_);
-        if (!err_) err_ = std::current_exception();
-        next_.store(njobs_);   // skip the rest of the job
-      }
-    }
-  }
-  void start() {
-    if (!workers_.empty()) return;
-    stop_ = false;
-    for (int t = 1; t < want_; t++) {
-      workers_.emplace_back([this] {
-        uint64_t seen = 0;
-        for (;;) {
-          {
-            std::unique_lock<std::mutex> lk(m_);
-            cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-            if (stop_) return;
-            seen = gen_;
-          }
-          work();
-          std::lock_guard<std::mutex> lk(m_);
-          if (--pending_ == 0) done_.notify_all();
-        }
-      });
-    }
-  }
-  void shutdown() {
-    {
-      std::lock_guard<std::mutex> lk(m_);
-      stop_ = true;
-    }
-    cv_.notify_all();
-    for (auto& t : workers_) t.join();
-    workers_.clear();
-  }
-
-  std::mutex cfg_, m_;
-  std::exception_ptr err_;
-  std::condition_variable cv_, done_;
-  std::vector<std::thread> workers_;
-  const std::function<void(int)>* job_ = nullptr;
-  std::atomic<int> next_{0};
-  int njobs_ = 0, pending_ = 0, want_ = 1;
-  uint64_t gen_ = 0;
-  bool stop_ = false;
-};
-
-Pool& pool() {
-  static Pool p;
-  return p;
-}
+using fav::Pool;
+using fav::pool;
 
 float g_recip[CAMBI_LUT_SIZE];
 struct LutInit {
@@ -571,209 +459,6 @@ FA_API int fav_cpu_cambi(const void* src, int dtype, int n, int in_h, int in_w,
             pool_topk(&cv[f * hw], sw * sh, P.topk, cnt, cand);
       });
     }
-    return FA_OK;
-  } catch (const std::bad_alloc&) {
-    return FA_E_NOMEM;
-  } catch (...) {
-    return FA_E_INTERNAL;
-  }
-}
-
-}  // extern "C"
-
-// ---------------------------------------------------------------------------
-// XPSNR (ffmpeg libavfilter/vf_xpsnr.c): per-block integer statistics.  The
-// double-precision weighting and the final sums stay in Python, in ffmpeg's
-// order; everything here is exact integer arithmetic.
-// ---------------------------------------------------------------------------
-
-namespace {
-
-template <typename T>
-struct Plane {
-  const T* p;
-  int h, w;
-  // ffmpeg reads one sample past an odd edge in its 2x2 gathers; 0 here
-  inline int at(int y, int x) const {
-    return (y >= 0 && y < h && x >= 0 && x < w) ? (int)p[(size_t)y * w + x] : 0;
-  }
-  inline int raw(int y, int x) const { return (int)p[(size_t)y * w + x]; }
-};
-
-template <typename T>
-inline int hp_ds(const Plane<T>& o, int y, int x, bool safe) {
-  auto g = [&](int yy, int xx) { return safe ? o.raw(yy, xx) : o.at(yy, xx); };
-  return 12 * (g(y, x) + g(y, x + 1) + g(y + 1, x) + g(y + 1, x + 1))
-         - 3 * (g(y - 1, x) + g(y - 1, x + 1) + g(y + 2, x) + g(y + 2, x + 1))
-         - 3 * (g(y, x - 1) + g(y, x + 2) + g(y + 1, x - 1) + g(y + 1, x + 2))
-         - 2 * (g(y - 1, x - 1) + g(y - 1, x + 2) + g(y + 2, x - 1) + g(y + 2, x + 2))
-         - (g(y - 2, x - 1) + g(y - 2, x) + g(y - 2, x + 1) + g(y - 2, x + 2)
-            + g(y + 3, x - 1) + g(y + 3, x) + g(y + 3, x + 1) + g(y + 3, x + 2)
-            + g(y - 1, x - 2) + g(y, x - 2) + g(y + 1, x - 2) + g(y + 2, x - 2)
-            + g(y - 1, x + 3) + g(y, x + 3) + g(y + 1, x + 3) + g(y + 2, x + 3));
-}
-
-template <typename T>
-inline int sum2(const Plane<T>& o, int y, int x, bool safe) {
-  if (safe) return o.raw(y, x) + o.raw(y, x + 1) + o.raw(y + 1, x) + o.raw(y + 1, x + 1);
-  return o.at(y, x) + o.at(y, x + 1) + o.at(y + 1, x) + o.at(y + 1, x + 1);
-}
-
-template <typename T>
-void xpsnr_luma_block(const Plane<T>& o, const Plane<T>& p1, const Plane<T>& p2,
-                      const Plane<T>& r, int bx, int by, int bw, int bh, int b_val,
-                      int order, int temporal, int64_t* sa_out, int64_t* ta_out,
-                      int64_t* sse_out) {
-  const int W = o.w, H = o.h;
-  int64_t sse = 0;
-  for (int y = by; y < by + bh; y++) {
-    const T* a = o.p + (size_t)y * W;
-    const T* c = r.p + (size_t)y * W;
-    for (int x = bx; x < bx + bw; x++) {
-      const int64_t d = (int64_t)a[x] - (int64_t)c[x];
-      sse += d * d;
-    }
-  }
-  *sse_out = sse;
-  const int x_act = bx > 0 ? 0 : b_val, y_act = by > 0 ? 0 : b_val;
-  const int w_act = bx + bw < W ? bw : bw - b_val;
-  const int h_act = by + bh < H ? bh : bh - b_val;
-  int64_t sa = 0, ta = 0;
-  if (!(w_act <= x_act || h_act <= y_act)) {
-    if (b_val > 1) {
-      // interior blocks never read past the plane
-      const bool safe = bx >= 2 && by >= 2 && bx + bw + 4 <= W && by + bh + 4 <= H;
-      for (int y = y_act; y < h_act; y += 2)
-        for (int x = x_act; x < w_act; x += 2) {
-          const int f = hp_ds(o, by + y, bx + x, safe);
-          sa += f < 0 ? -f : f;
-        }
-      if (temporal) {
-        const bool even = !(bw & 1) && !(bh & 1);
-        for (int y = 0; y < bh; y += 2)
-          for (int x = 0; x < bw; x += 2) {
-            const int s0 = sum2(o, by + y, bx + x, even);
-            const int t = order == 1
-                              ? s0 - sum2(p1, by + y, bx + x, even)
-                              : s0 - 2 * sum2(p1, by + y, bx + x, even) + sum2(p2, by + y, bx + x, even);
-            ta += t < 0 ? -t : t;
-          }
-      }
-    } else {
-      for (int y = by + y_act; y < by + h_act; y++) {
-        const T* m = o.p + (size_t)y * W;
-        const T* u = m - W;
-        const T* d = m + W;
-        for (int x = bx + x_act; x < bx + w_act; x++) {
-          const int f = 12 * (int)m[x] - 2 * ((int)m[x - 1] + (int)m[x + 1] + (int)u[x] + (int)d[x])
-                        - ((int)u[x - 1] + (int)u[x + 1] + (int)d[x - 1] + (int)d[x + 1]);
-          sa += f < 0 ? -f : f;
-        }
-      }
-      if (temporal) {
-        for (int y = by; y < by + bh; y++) {
-          const T* a = o.p + (size_t)y * W;
-          const T* q = p1.p + (size_t)y * W;
-          const T* s = p2.p + (size_t)y * W;
-          for (int x = bx; x < bx + bw; x++) {
-            const int t = order == 1 ? (int)a[x] - (int)q[x]
-                                     : (int)a[x] - 2 * (int)q[x] + (int)s[x];
-            ta += t < 0 ? -t : t;
-          }
-        }
-      }
-    }
-  }
-  *sa_out = sa;
-  *ta_out = ta * 2;   // XPSNR_GAMMA
-}
-
-template <typename T>
-int64_t sse_block(const T* a, const T* c, int stride, int bx, int by, int bw, int bh) {
-  int64_t s = 0;
-  for (int y = by; y < by + bh; y++)
-    for (int x = bx; x < bx + bw; x++) {
-      const int64_t d = (int64_t)a[(size_t)y * stride + x] - (int64_t)c[(size_t)y * stride + x];
-      s += d * d;
-    }
-  return s;
-}
-
-template <typename T>
-void xpsnr_block_row(const T* seq, const T* rec, int f, int j, int h, int w, int b, int ds,
-                     int order, int temporal, int64_t* sa, int64_t* ta, int64_t* sse) {
-  const size_t hw = (size_t)h * w;
-  Plane<T> o{seq + (size_t)(f + 2) * hw, h, w};
-  Plane<T> p1{seq + (size_t)(f + 1) * hw, h, w};
-  Plane<T> p2{seq + (size_t)f * hw, h, w};
-  Plane<T> r{rec + (size_t)f * hw, h, w};
-  const int nbx = (w + b - 1) / b;
-  const int b_val = ds ? 2 : 1;
-  const int by = j * b;
-  for (int i = 0; i < nbx; i++) {
-    const int bx = i * b;
-    const int k = j * nbx + i;
-    xpsnr_luma_block(o, p1, p2, r, bx, by, std::min(b, w - bx), std::min(b, h - by), b_val,
-                     order, temporal, &sa[k], &ta[k], &sse[k]);
-  }
-}
-
-}  // namespace
-
-extern "C" {
-
-// Luma: seq (n + 2, h, w) = [x_{-2}, x_{-1}, x_0 .. x_{n-1}] of the original,
-// rec (n, h, w); outputs sa / ta / sse (n, nby * nbx) int64 in raster order.
-// dtype 0 = uint8, 1 = uint16.
-FA_API int fav_cpu_xpsnr_luma(const void* seq, const void* rec, int dtype, int n, int h, int w,
-                              int b, int ds, int order, int temporal, int64_t* sa, int64_t* ta,
-                              int64_t* sse) {
-  try {
-    if (!seq || !rec || !sa || !ta || !sse) return FA_E_ARG;
-    if (n <= 0 || h <= 0 || w <= 0 || b < 4) return FA_E_SHAPE;
-    const int nby = (h + b - 1) / b;
-    const size_t nblk = (size_t)((w + b - 1) / b) * nby;
-    // one task per (frame, block row)
-    pool().run(n * nby, [&](int t) {
-      const int f = t / nby, j = t % nby;
-      if (dtype == 0)
-        xpsnr_block_row((const uint8_t*)seq, (const uint8_t*)rec, f, j, h, w, b, ds, order,
-                        temporal, sa + f * nblk, ta + f * nblk, sse + f * nblk);
-      else
-        xpsnr_block_row((const uint16_t*)seq, (const uint16_t*)rec, f, j, h, w, b, ds, order,
-                        temporal, sa + f * nblk, ta + f * nblk, sse + f * nblk);
-    });
-    return FA_OK;
-  } catch (const std::bad_alloc&) {
-    return FA_E_NOMEM;
-  } catch (...) {
-    return FA_E_INTERNAL;
-  }
-}
-
-// One chroma plane: org / rec (n, h, w); bx x by blocks in raster order ->
-// sse (n, nby * nbx) int64.
-FA_API int fav_cpu_xpsnr_sse(const void* org, const void* rec, int dtype, int n, int h, int w,
-                             int bx, int by, int64_t* sse) {
-  try {
-    if (!org || !rec || !sse) return FA_E_ARG;
-    if (n <= 0 || h <= 0 || w <= 0 || bx <= 0 || by <= 0) return FA_E_SHAPE;
-    const int nbx = (w + bx - 1) / bx, nby = (h + by - 1) / by;
-    const size_t hw = (size_t)h * w;
-    pool().run(n * nby, [&](int t) {
-      const int f = t / nby, j = t % nby;
-      for (int i = 0; i < nbx; i++) {
-          const int x = i * bx, y = j * by;
-          const int bw = std::min(bx, w - x), bh = std::min(by, h - y);
-          int64_t s;
-          if (dtype == 0)
-            s = sse_block((const uint8_t*)org + f * hw, (const uint8_t*)rec + f * hw, w, x, y, bw, bh);
-          else
-            s = sse_block((const uint16_t*)org + f * hw, (const uint16_t*)rec + f * hw, w, x, y,
-                          bw, bh);
-          sse[(size_t)f * nbx * nby + (size_t)j * nbx + i] = s;
-        }
-    });
     return FA_OK;
   } catch (const std::bad_alloc&) {
     return FA_E_NOMEM;
