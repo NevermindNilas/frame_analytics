@@ -24,6 +24,7 @@
 #include "vifiw_cuda.h"
 
 #include <cmath>
+#include <type_traits>
 
 namespace fa {
 namespace iqa {
@@ -728,6 +729,13 @@ __device__ __forceinline__ void gauss_step(int i, float (&ring)[KW][4], const fl
 #undef FA_SLOT
 }
 
+// 1 / x for a normal x: one unit in the last place, no range check.
+__device__ __forceinline__ float rcp(float x) {
+  float y;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
 // Running product of factors >= 1 as mantissa and exponent.
 struct Product {
   float m;
@@ -737,19 +745,35 @@ struct Product {
     e += (b >> 23) - 127;
     m *= __int_as_float((b & 0x007fffff) | 0x3f800000);
   }
-  __device__ __forceinline__ float log2() const { return static_cast<float>(e) + log2f(m); }
+  // log2f's polynomial (3e-8 absolute) without its special cases: m is in
+  // [1, 2^11)
+  __device__ __forceinline__ float log2() const {
+    const int b = __float_as_int(m), k = (b - 0x3f3504f3) & static_cast<int>(0xff800000);
+    const float f = __int_as_float(b - k) - 1.0f;
+    float q = 0.0970201418f;
+    q = fmaf(q, f, -0.168453932f);
+    q = fmaf(q, f, 0.171688706f);
+    q = fmaf(q, f, -0.179009482f);
+    q = fmaf(q, f, 0.205123723f);
+    q = fmaf(q, f, -0.240465328f);
+    q = fmaf(q, f, 0.288571149f);
+    q = fmaf(q, f, -0.360674173f);
+    q = fmaf(q, f, 0.480898201f);
+    q = fmaf(q, f, -0.721347511f);
+    return fmaf(f, 1.44269502f, f * (f * q)) + static_cast<float>(e + (k >> 23));
+  }
 };
 
 // The output position (r, c) of the 11 x 11 window goes with the information
 // weight of the 3 x 3 block centred on (r + 5, c + 5): that one is complete
-// four rows earlier and waits in `late`.
+// four rows earlier and waits in `late`, private to the thread.
 template <typename T, bool FIRST>
 __global__ __launch_bounds__(SCOL, 3) void score_kernel(
     const T* __restrict__ xp, const T* __restrict__ yp, Shape s, const float* __restrict__ lev, Plan p,
     const float* __restrict__ gsm, double* __restrict__ out) {
   constexpr int LINE = SCOL + HALO;
   __shared__ float2 stage[GR * LINE], coarse[GC * (LINE / 2 + 3)], smem[NP * 32];
-  __shared__ float pst[GR * SCOL];
+  __shared__ float pst[GR * SCOL], late[4 * SCOL];
   __shared__ float4 coef[NG / 4];
 
   int i = FIRST ? 0 : 1;
@@ -770,13 +794,11 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
     coef[tx] = reinterpret_cast<const float4*>(gsm)[static_cast<long>(NG / 4) * (plane * (p.s - 1) + i) + tx];
 
   float ring[KW][4];
-  float v[10], box[2][5], late[4];
+  float last[2][3], box[2][5];                       // of the two rows before: 2 x, sums of three
 #pragma unroll
-  for (int k = 0; k < 10; ++k) v[k] = 0.0f;
+  for (int k = 0; k < 3; ++k) last[0][k] = last[1][k] = 0.0f;
 #pragma unroll
   for (int k = 0; k < 5; ++k) box[0][k] = box[1][k] = 0.0f;
-#pragma unroll
-  for (int k = 0; k < 4; ++k) late[k] = 0.0f;
   float sw = 0.0f, swe = 0.0f, se = 0.0f;
 
   int slot = 0;
@@ -799,7 +821,10 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
     const float* lam = tri_ + NC;
     const float top = tri_[NC + 10];
     const int group = min(GR, rows - r0);
-    for (int g = 0; g < group; ++g, slot = slot + 1 == KW ? 0 : slot + 1) {
+    // Two rows a turn: which of `last` and `box` is the older row is then fixed
+    // in the code, and nothing has to move.
+    const auto step = [&](int g, auto parity) {
+      constexpr int O = decltype(parity)::value;
       const int r = r0 + g;
       const float2* q = stage + g * LINE + tx;
 
@@ -821,11 +846,10 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
         }
       }
       gauss_step(slot, ring, h, p.tap, m);
+      slot = slot + 1 == KW ? 0 : slot + 1;
 
-      const float w = late[0];
-      late[0] = late[1];
-      late[1] = late[2];
-      late[2] = late[3];
+      float* delay = late + (r & 3) * SCOL + tx;
+      const float w = *delay;
       if (r >= 4 && r < l.tile + 6) {                // rows of this tile's 3 x 3 blocks
         const float2 qa = q[4], qb = q[5], qc = q[6];
         const float xa = qa.x + qa.y, xb = qb.x + qb.y, xc = qc.x + qc.y;      // 2 x
@@ -836,20 +860,17 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
         const float s0 = box[0][0] + box[1][0] + n0, s1 = box[0][1] + box[1][1] + n1;
         const float s2 = box[0][2] + box[1][2] + n2, s3 = box[0][3] + box[1][3] + n3;
         const float s4 = box[0][4] + box[1][4] + n4;
-#pragma unroll
-        for (int k = 0; k < 5; ++k) box[0][k] = box[1][k];
-        box[1][0] = n0;
-        box[1][1] = n1;
-        box[1][2] = n2;
-        box[1][3] = n3;
-        box[1][4] = n4;
-#pragma unroll
-        for (int k = 0; k < 6; ++k) v[k] = v[k + 3];
-        v[6] = xa;
-        v[7] = xb;
-        v[8] = xc;
+        const float v[10] = {last[O][0], last[O][1], last[O][2], last[1 - O][0], last[1 - O][1], last[1 - O][2],
+                             xa, xb, xc, parent ? pst[g * SCOL + tx] : 0.0f};
+        box[O][0] = n0;
+        box[O][1] = n1;
+        box[O][2] = n2;
+        box[O][3] = n3;
+        box[O][4] = n4;
+        last[O][0] = xa;
+        last[O][1] = xb;
+        last[O][2] = xc;
         if (r >= 6) {
-          if (parent) v[9] = pst[g * SCOL + tx];
           float ss = 0.0f;
           int k = 0;
 #pragma unroll
@@ -864,7 +885,7 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
           const float sdd = fmaf(9.0f, s3, -s1 * s1) * (1.0f / 81.0f);
           const float sxd = fmaf(9.0f, s4, -s0 * s1) * (1.0f / 162.0f);
           const float syy = fmaxf(fmaf(-2.0f, sxd, sxx + sdd), 0.0f);
-          const float u = sxd + EPS, t = __fdividef(u, sxx + EPS);
+          const float u = sxd + EPS, t = u * rcp(sxx + EPS);
           const bool no_x = sxx < EPS, no_y = syy < EPS;
           const float gain = no_x || no_y ? 0.0f : 1.0f - t;
           const float res = no_y ? 0.0f : no_x ? syy : fmaxf(fmaf(-t, u, sdd + EPS), 0.0f);
@@ -884,16 +905,20 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
             z.mul(last);
           }
           const float info = z.log2();
-          late[3] = info < EPS ? 0.0f : info;
+          *delay = info < EPS ? 0.0f : info;
         }
       }
       if (r >= HALO && use) {
         const float su = fmaf(-m[0], m[0], m[2]), sd = fmaf(-m[1], m[1], m[3]);
-        const float e = __fdividef(2.0f * sd, su + sd + p.c2);         // 1 - cs
+        const float e = 2.0f * sd * rcp(su + sd + p.c2);               // 1 - cs
         se += e;
         sw += w;
         swe = fmaf(w, e, swe);
       }
+    };
+    for (int g = 0; g < group; g += 2) {
+      step(g, std::integral_constant<int, 0>());
+      if (g + 1 < group) step(g + 1, std::integral_constant<int, 1>());
     }
   }
   FF acc[NP] = {{sw, 0.0f}, {swe, 0.0f}, {se, 0.0f}};
@@ -1016,7 +1041,7 @@ int tile_rows(int h, int cols, int planes, int halo, double fixed) {
   double least = 0.0;
   for (int g = halo / GR + 1; g <= 16; ++g) {
     const double blocks = static_cast<double>(planes) * cols * div_up(h, g * GR - halo);
-    const double cost = (g + fixed) * (blocks > 240.0 ? blocks / 240.0 + 0.5 : 1.0);
+    const double cost = (g + fixed) * (blocks > 240.0 ? blocks / 240.0 + 0.75 : 1.0);
     if (!best || cost < least) { best = g; least = cost; }
   }
   return best * GR - halo;
