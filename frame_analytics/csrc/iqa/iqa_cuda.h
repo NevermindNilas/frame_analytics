@@ -30,13 +30,13 @@ struct half_t { unsigned short bits; };
 struct bf16_t { unsigned short bits; };
 
 template <typename T>
-__device__ __forceinline__ float ld(const T* p, long i) { return static_cast<float>(p[i]); }
+__device__ __forceinline__ float ld(const T* p, int64_t i) { return static_cast<float>(p[i]); }
 template <>
-__device__ __forceinline__ float ld<half_t>(const half_t* p, long i) {
+__device__ __forceinline__ float ld<half_t>(const half_t* p, int64_t i) {
   return __half2float(*reinterpret_cast<const __half*>(p + i));
 }
 template <>
-__device__ __forceinline__ float ld<bf16_t>(const bf16_t* p, long i) {
+__device__ __forceinline__ float ld<bf16_t>(const bf16_t* p, int64_t i) {
   return __int_as_float(static_cast<int>(static_cast<unsigned int>(p[i].bits) << 16));
 }
 
@@ -44,8 +44,8 @@ __device__ __forceinline__ float ld<bf16_t>(const bf16_t* p, long i) {
 // Element strides; the last dimension is always dense.
 struct Shape {
   int n, c, h, w;
-  long sn, sc, sh;
-  __host__ __device__ long at(int in, int ic, int y, int x) const {
+  int64_t sn, sc, sh;
+  __host__ __device__ int64_t at(int in, int ic, int y, int x) const {
     return in * sn + ic * sc + y * sh + x;
   }
 };
@@ -104,7 +104,7 @@ __device__ __forceinline__ void block_sum(double (&v)[K], double* smem) {
 static __global__ void sum_rows_kernel(const double* __restrict__ partial, int cols,
                                        double scale, double* __restrict__ out) {
   __shared__ double smem[32];
-  const long base = static_cast<long>(blockIdx.x) * cols;
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * cols;
   double v[1] = {0.0};
   for (int i = threadIdx.x; i < cols; i += blockDim.x) v[0] += partial[base + i];
   block_sum(v, smem);
