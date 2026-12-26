@@ -1,7 +1,9 @@
 """PSNR-HVS and PSNR-HVS-M (Egiazarian et al.).
 
-Torch-only NCHW implementation closing the ``vapoursynth`` id-1 gap at the
-algorithm level.
+Closes the ``vapoursynth`` id-1 gap at the algorithm level. Forward scoring
+runs a fused kernel on CUDA and on the CPU (``csrc/iqa/psnr_hvs.*``) that holds
+one 8x8 block at a time and stores nothing per pixel. Gradients, float64 input
+and builds without the kernels take the PyTorch code below.
 
 References
 ----------
@@ -30,8 +32,8 @@ Input conventions follow :mod:`frame_analytics.functional` (helpers reused):
 planes and averaged per image; ``data_range`` defaults to 255 for integer
 input and 1.0 for float. Border pixels that do not fill an 8x8 block are
 dropped, as in ``psnrhvsm.m``. Compute in float32, final per-image reduction
-in float64. Block cores run through :func:`functional._maybe_compile` with
-its permanent eager fallback.
+in float64. The PyTorch block cores run through
+:func:`functional._maybe_compile` with its permanent eager fallback.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from typing import Optional
 
 import torch
 
+from . import _iqa_native
 from . import functional as _F
 from .functional import set_compile_enabled
 
@@ -133,7 +136,9 @@ def _prep(x, y, data_range):
     hc, wc = (h // 8) * 8, (w // 8) * 8
     if hc == 0 or wc == 0:
         raise ValueError(f"image {h}x{w} is smaller than one 8x8 block")
-    return x4[..., :hc, :wc], y4[..., :hc, :wc], L
+    if h != hc or w != wc:
+        x4, y4 = x4[..., :hc, :wc], y4[..., :hc, :wc]
+    return x4, y4, L
 
 
 # --------------------------------------------------------------------------- #
@@ -320,10 +325,37 @@ def _mse_jnd_per_image(x4, y4, masking: bool) -> torch.Tensor:
     return pb.to(_ACCUM).view(n, -1).mean(dim=1)
 
 
+# --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/psnr_hvs.cu, csrc/iqa/psnr_hvs.cpp
+# --------------------------------------------------------------------------- #
+
+def _native(x4, y4, masking: bool, reduction: str, L: Optional[float] = None,
+            eps: float = 0.0) -> Optional[torch.Tensor]:
+    """The metric from the fused kernel, or None if it cannot take this call.
+    ``L`` given: in dB, as :func:`_psnr_from_jnd`; otherwise the MSE."""
+    if not _iqa_native.usable(x4, y4):
+        return None
+    try:
+        x4, y4, code, (n, c, h, w), strides = _iqa_native.pair(x4, y4)
+        scalar = n == 1 and reduction == "mean"
+        out = torch.empty(() if scalar else n, dtype=_ACCUM, device=x4.device)
+        bias = 0.0 if L is None else 10.0 * math.log10(L * L)
+        run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+        run(x4, "psnr_hvs", "ppi iiii lll ii dd p", x4, y4, code, n, c, h // 8, w // 8, *strides,
+            int(masking), int(L is not None), bias, eps, out)
+    except _iqa_native.Declined as exc:
+        _iqa_native.warn_once("PSNR-HVS", exc)
+        return None
+    return out if scalar or reduction == "none" else out.mean()
+
+
 def _mse_jnd(x, y, masking: bool, data_range, reduction: str) -> torch.Tensor:
     if reduction not in ("mean", "none"):
         raise ValueError(f"reduction must be 'mean' or 'none', got {reduction!r}")
     x4, y4, _ = _prep(x, y, data_range)
+    out = _native(x4, y4, masking, reduction)
+    if out is not None:
+        return out
     per_image = _mse_jnd_per_image(x4, y4, masking)
     return per_image if reduction == "none" else per_image.mean()
 
@@ -334,6 +366,9 @@ def _psnr_from_jnd(x, y, masking: bool, data_range, reduction: str, eps: float) 
     if eps < 0:
         raise ValueError(f"eps must be >= 0, got {eps}")
     x4, y4, L = _prep(x, y, data_range)
+    out = _native(x4, y4, masking, reduction, L, eps)
+    if out is not None:
+        return out
     m = _mse_jnd_per_image(x4, y4, masking)
     if eps:
         m = m.clamp_min(eps)

@@ -1,6 +1,10 @@
 """DCT Subband Similarity (DSS), Balanov et al., ICIP 2015.
 
-Final package module (torch-only). Shared input front end comes from
+Forward scoring at the reference block and window size runs a fused kernel on
+CUDA and on the CPU (``csrc/iqa/dss.*``): two passes, the subband
+dissimilarities and their worst-k means. Gradients, float64, other ``dct_size``
+or ``kernel_size`` and builds without the kernels take the PyTorch code below,
+which computes the same thing. Shared input front end comes from
 :mod:`frame_analytics.functional` (:func:`_prep`, :func:`_work_dtype`,
 :func:`_no_autocast`, :func:`_maybe_compile`); no local duplicates.
 ``torch.compile`` uses the shared eager-fallback wrapper;
@@ -15,12 +19,14 @@ subband, Gaussian frequency weighting (sigma=1.55). Output in [0, 1].
 
 from __future__ import annotations
 
+import ctypes
 import math
 from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _functional
 from ._metric_utils import plane_conv
 from .functional import (
@@ -208,6 +214,52 @@ def _bt601_weights(device, dtype) -> torch.Tensor:
     return w
 
 
+# --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/dss.cu, csrc/iqa/dss.cpp
+# --------------------------------------------------------------------------- #
+
+# The subbands the kernels transform: what _WEIGHT_SKIP leaves at the default
+# sigma_weight. A narrower weighting keeps a subset of them.
+_NATIVE_BANDS = tuple((u, v) for u, m in enumerate((5, 4, 4, 3, 1)) for v in range(m))
+_NATIVE_CONST: dict = {}
+
+
+def _native_constants(sigma_weight: float, sigma_similarity: float):
+    """The 3-tap Gaussian's outer tap and the subband weights as a C array, or
+    None if a kept subband is not one the kernels compute, or none is kept."""
+    key = (sigma_weight, sigma_similarity)
+    hit = _NATIVE_CONST.get(key, 0)
+    if hit == 0:
+        wfull, kept = _freq_weights(_DCT_SIZE, sigma_weight, torch.device("cpu"))
+        g = _gaussian_kernel(_KERNEL_SIZE, sigma_similarity, torch.device("cpu"), torch.float64)
+        hit = None
+        if kept and set(kept) <= set(_NATIVE_BANDS):
+            w = [float(wfull[b]) for b in _NATIVE_BANDS]
+            hit = (math.sqrt(float(g[0, 0])), (ctypes.c_double * len(w))(*w))
+        if len(_NATIVE_CONST) < 64:
+            _NATIVE_CONST[key] = hit
+    return hit
+
+
+def _native(x4, y4, mode, L, consts, percentile, reduction):
+    x4, y4, code, (n, c, h, w), strides = _iqa_native.pair(x4, y4)
+    hb, wb = h // _DCT_SIZE, w // _DCT_SIZE
+    rgb = c == 3
+    r, g, b, off = _functional.LUMA_COEFFS[mode or "bt601"]
+    scale = 255.0 / L
+    cw = (ctypes.c_double * 3)(*((r * scale, g * scale, b * scale) if rgb else (scale, 0.0, 0.0)))
+    npts = hb * wb
+    side, weights = consts
+    scalar = reduction != "none"
+    out = torch.empty(() if scalar else n, dtype=torch.float64, device=x4.device)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "dss", "ppi iiii lll i pddp ii p", x4, y4, code, n, c, hb, wb, *strides, int(rgb),
+        ctypes.addressof(cw), off * 255.0 if rgb else 0.0, side,
+        ctypes.addressof(weights), min(npts, max(1, round(percentile * npts))),
+        ("none", "mean", "sum").index(reduction), out)
+    return out
+
+
 def _epi_left(vx, vy, c):
     s = _functional._safe_sqrt(vx * vy)
     return (2.0 * s + c) / (vx + vy + c), s
@@ -257,6 +309,15 @@ def dss(
     if min(x4.shape[-2], x4.shape[-1]) < dct_size:
         raise ValueError(
             f"image {tuple(x4.shape[-2:])} smaller than DCT size {dct_size}")
+
+    if (dct_size == _DCT_SIZE and kernel_size == _KERNEL_SIZE
+            and (mode is None or n_chan == 3) and _iqa_native.usable(x4, y4, wdt)):
+        consts = _native_constants(sigma_weight, sigma_similarity)
+        if consts is not None:
+            try:
+                return _native(x4, y4, mode, L, consts, percentile, reduction)
+            except _iqa_native.Declined as exc:
+                _iqa_native.warn_once("DSS", exc)
 
     cdt = wdt if wdt in (torch.float32, torch.float64) else torch.float32
     scale = 255.0 / L
