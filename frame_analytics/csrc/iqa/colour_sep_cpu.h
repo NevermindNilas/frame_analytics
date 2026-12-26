@@ -18,7 +18,7 @@ namespace fa {
 namespace iqa {
 namespace sep {
 
-constexpr int TW = 128, S = 32, BAND = 128;   // tile width, rows per step, rows per task
+constexpr int TW = 128, S = 32, BAND = 128;   // tile width, rows per step, most rows per task
 constexpr int MAX_COMP = 7, MAX_COL = 8, MAX_OUT = 7;
 
 // Row filters that share a source plane and hence their pair sums: `sym`
@@ -220,16 +220,22 @@ template <class Front, class Error>
 int run(const void* x, const void* y, int dtype, int N, int H, int W, int64_t sn, int64_t sc, int64_t sh,
         double inv_range, const Plan& P, const Front& front, const Error& error, double* out) {
   const SrgbTable tab(inv_range);
-  const int tx = (W + TW - 1) / TW, ty = (H + BAND - 1) / BAND;
+  const int tx = (W + TW - 1) / TW;
+  // A band costs 2R extra rows, so it is only cut shorter when a small image
+  // would leave threads without a task. By image size alone: the order of
+  // summation, hence the last bit, is then the same in a batch and on any CPU.
+  int band = BAND;
+  while (band > S && tx * ((H + band - 1) / band) < 32) band /= 2;
+  const int ty = (H + band - 1) / band;
   const int64_t per = static_cast<int64_t>(tx) * ty;
   Buf<double> sums(static_cast<size_t>(N * per));
   const int rc = parallel_for(N * per, [&](int64_t t) {
     const int64_t off = (t / per) * sn;
-    const int i = static_cast<int>(t % per), y0 = i / tx * BAND;
+    const int i = static_cast<int>(t % per), y0 = i / tx * band;
     VSum acc;
     FA_IQA_DISPATCH(dtype, {
       tile(static_cast<const scalar_t*>(x) + off, static_cast<const scalar_t*>(y) + off, sc, sh, H, W,
-           i % tx * TW, y0, std::min(BAND, H - y0), P, static_cast<float>(inv_range), tab, front, error,
+           i % tx * TW, y0, std::min(band, H - y0), P, static_cast<float>(inv_range), tab, front, error,
            acc);
     })
     sums[t] = acc.sum();
