@@ -70,8 +70,9 @@ struct FF {
     add(p);
     lo = __fadd_rn(lo, __fmaf_rn(a, b, -p));
   }
+  // two_sum leaves lo NaN once hi is infinite
   __device__ __forceinline__ double value() const {
-    return static_cast<double>(hi) + static_cast<double>(lo);
+    return static_cast<double>(hi) + (hi - hi == 0.0f ? static_cast<double>(lo) : 0.0);
   }
 };
 
