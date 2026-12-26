@@ -89,8 +89,11 @@ def load(force: bool = False) -> Optional[_Native]:
 
     from . import _cabi
 
+    cpu_only = os.environ.get("FA_NATIVE_CPU_ONLY", "0").lower() in ("1", "on", "true", "yes")
+    want_cuda = not cpu_only and torch.cuda.is_available()
     native = _Native()
     try:
+        _cabi.start_builds(cuda=want_cuda)
         native.cpu, native.cpu_origin, native.cpu_isa = _cabi.load_cpu()
         # the pool is built on first use, so the thread count has to land
         # before any kernel runs; there is no ATen to ask across a C boundary
@@ -107,8 +110,7 @@ def load(force: bool = False) -> Optional[_Native]:
 
     # CUDA is a separate library and a separate failure: a machine with no
     # toolkit, or macOS, still gets the CPU kernels.
-    cpu_only = os.environ.get("FA_NATIVE_CPU_ONLY", "0").lower() in ("1", "on", "true", "yes")
-    if not cpu_only and torch.cuda.is_available():
+    if want_cuda:
         try:
             native.cuda, native.cuda_origin = _cabi.load_cuda()
         except Exception as exc:  # pragma: no cover - environment dependent

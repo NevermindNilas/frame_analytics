@@ -557,6 +557,58 @@ def _check_abi(lib: ctypes.CDLL, getter: str, origin: Path) -> None:
         )
 
 
+def _build_core_cpu(avx2: bool) -> Path:
+    ensure_host_compiler()
+    src = _CSRC / "fa_cpu.cpp"
+    return _build_cached("fa_cpu_avx2" if avx2 else "fa_cpu", [src, _CSRC / "fa_abi.h"],
+                         lambda out, objdir: cpu_compile_command(src, out, avx2, objdir))
+
+
+def _build_core_cuda() -> Path:
+    ensure_host_compiler()
+    src = _CSRC / "fa_cuda.cu"
+    return _build_cached("fa_cuda", [src, _CSRC / "fa_abi.h"],
+                         lambda out, objdir: cuda_compile_command(src, out))
+
+
+def start_builds(cuda: bool) -> None:
+    """Compile the core libraries this process is about to load side by side.
+
+    Without this a source install's first call builds them one after another.
+    The loaders below still call the same functions: they wait on the build in
+    progress (``_BUILD_LOCKS``) and report its error if it failed.
+    """
+    if os.environ.get("FA_DISABLE_JIT", "0").lower() in ("1", "on", "true", "yes"):
+        return
+
+    def missing(stem: str) -> bool:
+        return (_prebuilt(stem) is None
+                and not (build_root() / stem / library_filename(stem)).exists())
+
+    jobs = []
+    if _is_x86() and _wants_avx2() and missing("fa_cpu_avx2"):
+        jobs.append(lambda: _build_core_cpu(True))
+    if cuda and missing("fa_cuda"):
+        jobs.append(_build_core_cuda)
+    if not jobs:
+        return
+    ensure_host_compiler()          # edits os.environ: before any thread starts
+
+    def quiet(job):
+        try:
+            job()
+        except Exception:
+            pass
+
+    for job in jobs:
+        threading.Thread(target=quiet, args=(job,), daemon=True).start()
+
+
+def _wants_avx2() -> bool:
+    """``FA_CPU_ISA=baseline`` keeps the AVX2 libraries unloaded (testing)."""
+    return os.environ.get("FA_CPU_ISA", "").lower() != "baseline"
+
+
 def load_cpu():
     """Return ``(lib, origin, isa)`` for the CPU kernels."""
     if os.environ.get("FA_DISABLE_JIT", "0").lower() in ("1", "on", "true", "yes"):
@@ -568,28 +620,18 @@ def load_cpu():
         baseline_path = _prebuilt("fa_cpu")
         origin = "prebuilt"
         if baseline_path is None:
-            ensure_host_compiler()
-            baseline_path = _build_cached(
-                "fa_cpu", [_CSRC / "fa_cpu.cpp", _CSRC / "fa_abi.h"],
-                lambda out, objdir: cpu_compile_command(_CSRC / "fa_cpu.cpp", out,
-                                                        False, objdir),
-            )
+            baseline_path = _build_core_cpu(False)
             origin = "jit"
     lib = _bind_cpu(_dlopen(baseline_path))
     _check_abi(lib, "fa_cpu_abi_version", baseline_path)
     isa = "baseline"
 
-    if _is_x86() and lib.fa_cpu_has_avx2():
+    if _is_x86() and _wants_avx2() and lib.fa_cpu_has_avx2():
         try:
             avx_path = _prebuilt("fa_cpu_avx2")
             avx_origin = "prebuilt"
             if avx_path is None:
-                ensure_host_compiler()
-                avx_path = _build_cached(
-                    "fa_cpu_avx2", [_CSRC / "fa_cpu.cpp", _CSRC / "fa_abi.h"],
-                    lambda out, objdir: cpu_compile_command(
-                        _CSRC / "fa_cpu.cpp", out, True, objdir),
-                )
+                avx_path = _build_core_cpu(True)
                 avx_origin = "jit"
             avx = _bind_cpu(_dlopen(avx_path))
             _check_abi(avx, "fa_cpu_abi_version", avx_path)
@@ -617,11 +659,7 @@ def load_cuda():
         path = _prebuilt("fa_cuda")
         origin = "prebuilt"
         if path is None:
-            ensure_host_compiler()
-            path = _build_cached(
-                "fa_cuda", [_CSRC / "fa_cuda.cu", _CSRC / "fa_abi.h"],
-                lambda out, objdir: cuda_compile_command(_CSRC / "fa_cuda.cu", out),
-            )
+            path = _build_core_cuda()
             origin = "jit"
     lib = _bind_cuda(_dlopen(path))
     _check_abi(lib, "fa_cuda_abi_version", path)
