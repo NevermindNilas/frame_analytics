@@ -2,10 +2,11 @@
 
 Each arm (a source tree) runs in its own process, so two versions of the
 package never share a compiled kernel, an allocator or a cache; with ``--ref``
-the driver times the two warm processes *alternately*, call by call, so load
-drift hits both. Peak memory is what one call needs above its inputs: CUDA
-``max_memory_allocated`` on the device, ``VmHWM`` growth of a fresh process on
-the host.
+the driver times the two warm processes *alternately*, call by call, so drift hits both. Peak memory is what one call needs above its inputs: CUDA
+``max_memory_allocated`` on the device; on the host, ``VmHWM`` growth over a
+heap trimmed of freed blocks. "kept" is the host memory the process holds on to
+after the calls and did not hold before the first: scratch the kernels keep
+between calls, the libraries' own pages, and torch.compile where it is used.
 
     python bench/perf10x.py --device cuda --metrics nlpd,vifp
     python bench/perf10x.py --ref ~/.cache/fa10x/base --device cpu --metrics all
@@ -59,6 +60,15 @@ def _hwm_kib(field="VmHWM"):
     return 0
 
 
+def _trim():
+    """Give freed heap blocks back, so that reusing them counts as growth."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError):     # not glibc
+        pass
+
+
 def worker(argv):
     tree, metric, device, shape, dtype, mode, threads = argv
     sys.path.insert(0, tree)
@@ -107,6 +117,7 @@ def worker(argv):
         return float(v.reshape(-1)[0]) if hasattr(v, "reshape") else float(v)
 
     sync = torch.cuda.synchronize if cuda else (lambda: None)
+    _trim()
     rss0 = _hwm_kib("VmRSS")
     t0 = time.perf_counter()
     val = first(call())
@@ -116,7 +127,10 @@ def worker(argv):
     for _ in range(3):
         call()
     sync()
-    print(json.dumps({"cold_s": cold, "value": val, "rss_mib": hwm}), flush=True)
+    _trim()
+    kept = (_hwm_kib("VmRSS") - rss0) / 1024
+    print(json.dumps({"cold_s": cold, "value": val, "rss_mib": hwm, "kept_mib": kept}),
+          flush=True)
     for line in sys.stdin:
         cmd = line.strip()
         if cmd == "t":
@@ -141,6 +155,7 @@ def worker(argv):
                 del r
             else:
                 # growth of a warm process: reset the high-water mark first
+                _trim()
                 with open("/proc/self/clear_refs", "w") as f:
                     f.write("5")
                 r0 = _hwm_kib("VmRSS")
@@ -152,10 +167,13 @@ def worker(argv):
 
 
 class Arm:
-    def __init__(self, tree, *cfg):
+    def __init__(self, tree, *cfg, ref=False):
         env = dict(os.environ)
         env["PYTHONPATH"] = str(tree)
-        env.setdefault("FA_BUILD_DIR", str(Path.home() / ".cache/fa10x/build"))
+        # one library cache per tree: in a shared one each arm rebuilds the
+        # other's libraries on every run
+        own = env.get("FA_BUILD_DIR") or str(Path.home() / ".cache/fa10x/build")
+        env["FA_BUILD_DIR"] = (env.get("FA_REF_BUILD_DIR") or own + "-ref") if ref else own
         self.p = subprocess.Popen(
             [sys.executable, str(HERE), "--worker", str(tree), *map(str, cfg)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -213,7 +231,8 @@ def main():
                     arms = {}
                     try:
                         for k, tr in trees.items():
-                            arms[k] = Arm(tr, m, a.device, shape, dt, mode, a.threads)
+                            arms[k] = Arm(tr, m, a.device, shape, dt, mode, a.threads,
+                                          ref=k == "ref")
                         ts = {k: [] for k in arms}
                         t0 = time.perf_counter()
                         i = 0
@@ -226,10 +245,13 @@ def main():
                                       "n": i, "peak_mib": arm.ask("m"), **arm.info}
                         msg = "  ".join(
                             f"{k}: {v['med_ms']:9.3f} ms (min {v['min_ms']:9.3f}) "
-                            f"{v['peak_mib']:8.1f} MiB cold {v['cold_s']:6.1f}s"
+                            f"{v['peak_mib']:8.1f} MiB (kept {v['kept_mib']:6.1f}) cold {v['cold_s']:6.1f}s"
                             for k, v in rec.items() if isinstance(v, dict))
                         if "ref" in rec:
+                            # on a busy machine the medians drift apart; quote
+                            # a ratio only where the two agree
                             msg += (f"  speedup {rec['ref']['med_ms'] / rec['new']['med_ms']:.2f}x"
+                                    f" (min {rec['ref']['min_ms'] / rec['new']['min_ms']:.2f}x)"
                                     f"  dval {rec['new']['value'] - rec['ref']['value']:+.1e}")
                     except Exception as exc:
                         rec["error"] = str(exc)

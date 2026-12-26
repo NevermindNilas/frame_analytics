@@ -389,7 +389,9 @@ every LPIPS implementation that leaves it alone runs its convolutions with a
 | torchmetrics | 1.5e-05 |
 
 1.5e-05 is the fourth decimal — the decimal LPIPS is printed to. We turn TF32
-off by default; `allow_tf32=True` is there if you measure that you need it.
+off by default; `allow_tf32=True` is there if you measure that you need it. It
+concerns the PyTorch path (gradients, maps, GPUs before Ampere): scores come from
+native kernels that hold float32 accuracy and ignore it.
 
 On this card you do not: RTX 3090, ms/call, fp32 in, and the `tf32` column is
 our own with the default flipped.
@@ -1172,8 +1174,9 @@ available_nets, lpips_weights_path, available_vmaf_models, load_vmaf_model,
 set_compile_enabled, backend_status
 ```
 
-`lpips` has no `backend_hint`: it is cuDNN convolutions plus a `torch.compile`d
-tail, with no C-ABI kernel behind it. `fa.available_nets()` lists the trunks
+`lpips` has no `backend_hint`: scores come from a native kernel where there is
+one, gradients and maps from cuDNN convolutions plus a `torch.compile`d tail.
+`fa.available_nets()` lists the trunks
 present in the install and `fa.lpips_weights_path()` says where they came from.
 
 `data_range` defaults to 255 for integer input, 1.0 for float. `downsample=True`
@@ -1213,7 +1216,7 @@ for ref, dist in frames:
 `flip`, `scielab`, `butteraugli`, `butteraugli_3norm`, `cvvdp` (per frame); they all capture into the same CUDA graph, so scoring a
 frame on ten metrics is still one replay. LPIPS is
 capturable because the trunk is loaded and moved to the device during the
-pre-capture warm-up, leaving convolutions and nothing else inside the captured
+pre-capture warm-up, leaving kernels and nothing else inside the captured
 region.
 
 When `iw_ssim` is selected, scoring uses eager CUDA operations because its
