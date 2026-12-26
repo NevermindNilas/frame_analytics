@@ -5,24 +5,31 @@
 // Gaussians (or derivatives) and compare the results pixel by pixel. A block
 // owns a strip of BW columns and marches down SEG rows of it, S rows a step:
 //
-//   stage   decode the next rows, BW + 2R wide, into shared memory
-//   rows    NC row filters of them, appended to NC column buffers
-//   cols    the column filters, S / 8 output rows per thread, and the
-//           metric's epilogue straight into the thread's accumulator
-//   slide   move the last 2R rows of each column buffer back to its start
+//   slide   move the history of each of the NC column buffers to its start
+//   stage   decode the next S rows, BW + 2R wide, into shared memory
+//   rows    the NC row filters of them, appended to the column buffers
+//   cols    the column filters, Q output rows per thread, and the metric's
+//           epilogue straight into the thread's accumulator
 //
-// so a source row is decoded and row-filtered once per strip. Shared-memory
-// traffic, not arithmetic, is what limits such a kernel; hence
-//   * the two images travel as one float2: 64-bit loads, and both see exactly
+// so a source row is decoded and row-filtered once per strip. The buffers fill
+// the shared memory of an SM: one block runs there at a time and nothing else
+// hides its stalls, and that memory's bandwidth is as scarce as arithmetic.
+// Hence
+//   * the staged rows live in the very space their filtered rows will take: a
+//     thread keeps its results in registers until all have read their input.
+//     That leaves room for 32 rows a step, so few barriers and full warps;
+//   * the two images travel as one float2: wide loads, and both see exactly
 //     the same instructions (identical images then score exactly 0);
 //   * a thread filters PX neighbouring columns, or Q neighbouring rows, from
-//     one window held in registers: 2r + Q loads for Q outputs, not Q (2r + 1).
+//     one window held in registers: 2r + Q loads for Q outputs, not Q (2r + 1);
+//   * any eight consecutive lanes touch all 32 banks (see `lane` below);
+//   * input is read four pixels at a time, a whole step ahead of its use.
 //
 // The metric M supplies (all static constexpr where possible):
-//   R, BW, S, SUB       lead radius, strip width, rows per step, rows staged at once
+//   R, BW, S            lead radius, strip width, rows per step
 //   NC, src(c), rad(c), odd(c)    row filters: source plane, radius, antisymmetric?
-//   NF, vsrc(f), out(f), vodd(f)  column filters: row filter they read, output
-//                                 they add to, antisymmetric?
+//   NF, vsrc(f), out(f), vodd(f), first(f)   column filters: row filter they
+//                       read, output they add to, antisymmetric?, first to add?
 //   NOUT, REFLECT       outputs per image; reflect or replicate at the border
 //   Par                 its constants, with float h[NC][R + 1], v[NF][R + 1]
 //   front(r, g, b, par, out[3]), error(const float2 (&)[NOUT], par)
@@ -38,28 +45,37 @@ namespace fa {
 namespace iqa {
 namespace sep {
 
-constexpr int NT = 256, PX = 2;
+constexpr int NT = 256;          // threads
+constexpr int PX = 4;            // columns a thread row-filters at once
 
 #define FA_HDC static __host__ __device__ constexpr
 
 template <class M>
 struct Layout {
-  static constexpr int BW = M::BW, S = M::S, SUB = M::SUB, R = M::R;
-  static constexpr int GROUPS = NT / BW;         // of output rows
-  static constexpr int Q = S / GROUPS;           // output rows per thread
-  static constexpr int SW = (BW + 2 * R + 1) & ~1;   // staged width
+  static constexpr int BW = M::BW, S = M::S, R = M::R;
+  static constexpr int Q = S * BW / NT;          // output rows per thread
+  // column buffers, offsets in float2: hist(c) rows of history, then S new ones
   FA_HDC int hist(int c) { return R + M::rad(c); }
-  FA_HDC int rows(int c) { return hist(c) + S; }
-  FA_HDC int off(int c) { int o = 0; for (int i = 0; i < c; ++i) o += rows(i) * BW; return o; }
-  static constexpr int STAGE = (off(M::NC) + 1) & ~1;    // offsets in float2
-  static constexpr int LUT = STAGE + 3 * SUB * SW;
-  static constexpr int BYTES = (LUT + 128) * 8;
+  FA_HDC int hists(int c) { int h = 0; for (int i = 0; i < c; ++i) h += hist(i); return h; }
+  FA_HDC int off(int c) { return (hists(c) + c * S) * BW; }
+  FA_HDC int fresh(int c) { return off(c) + hist(c) * BW; }
+  // Stage: plane p has a halo of ra(p) columns. A row is cut in two, its first
+  // BW columns in the new rows of buffer 2p and the rest in those of 2p + 1.
+  // Odd rows are 16 bytes to the right: PX columns apart, the lanes of one row
+  // only reach every other 16 bytes.
   FA_HDC int plane_rad(int p) {
     int r = 0;
     for (int c = 0; c < M::NC; ++c) if (M::src(c) == p && M::rad(c) > r) r = M::rad(c);
     return r;
   }
-  static_assert(BW * GROUPS == NT && Q * GROUPS == S && S % SUB == 0 && S % (NT / BW) == 0, "");
+  FA_HDC int ra(int p) { return (plane_rad(p) + 1) & ~1; }
+  static constexpr int RA = (R + 3) & ~3, GW = (BW + 2 * RA) / 4;   // quads across the widest
+  static constexpr int ROUNDS = (S * GW + NT - 1) / NT;             // quads per thread
+  static constexpr int LUT = off(M::NC);
+  static constexpr int BYTES = (LUT + 128) * 8;
+  static_assert(BW * S == NT * PX && Q * NT == S * BW && M::NC >= 6 && 2 * RA + 2 <= BW + 2, "");
+  static_assert(BW + 2 * ra(0) + 2 <= 2 * BW && BW + 2 * ra(1) + 2 <= 2 * BW &&
+                BW + 2 * ra(2) + 2 <= 2 * BW, "");
 };
 
 __device__ __forceinline__ float2 fma2(float k, float2 a, float2 b) {
@@ -81,32 +97,67 @@ __device__ __forceinline__ float2 fir(const float* k, const float2* w) {
   return s;
 }
 
+// where columns col, col + 1 (col even) of row r of plane P are staged
+template <class M, int P>
+__device__ __forceinline__ float4* staged(float2* buf, int r, int col) {
+  using L = Layout<M>;
+  constexpr int A = L::fresh(2 * P), B = L::fresh(2 * P + 1) - L::BW;
+  col += 2 * (r & 1);
+  return reinterpret_cast<float4*>(buf + r * L::BW + col + (col < L::BW ? A : B));
+}
+
 template <class M, int C, int P>
-__device__ __forceinline__ void row_filter(const typename M::Par& par, const float2* ctr, float4* out) {
+__device__ __forceinline__ void row_filter(const typename M::Par& par, const float2* ctr,
+                                           float2 (&v)[M::NC][PX]) {
   if constexpr (M::src(C) == P) {
-    const float2 a = fir<M::rad(C), M::odd(C)>(par.h[C], ctr);
-    const float2 b = fir<M::rad(C), M::odd(C)>(par.h[C], ctr + 1);
-    *out = make_float4(a.x, a.y, b.x, b.y);
+    #pragma unroll
+    for (int q = 0; q < PX; ++q) v[C][q] = fir<M::rad(C), M::odd(C)>(par.h[C], ctr + q);
   }
 }
 
-// every row filter of plane P, for the column pair at x; dst: row of buffer 0
+// every row filter of plane P for stage row r and PX columns from x
 template <class M, int P, int... C>
-__device__ __forceinline__ void row_plane(const typename M::Par& par, const float2* stage_row, int x,
-                                          float2* buf, int row, std::integer_sequence<int, C...>) {
+__device__ __forceinline__ void row_plane(const typename M::Par& par, float2* buf, int r, int x,
+                                          float2 (&v)[M::NC][PX], std::integer_sequence<int, C...>) {
   using L = Layout<M>;
-  constexpr int RP = L::plane_rad(P), LO = (M::R - RP) & ~1, SH = (M::R - RP) - LO;
-  constexpr int N4 = (SH + 2 * RP + PX + 1) / 2;
-  const float4* src = reinterpret_cast<const float4*>(stage_row + P * L::SUB * L::SW + x + LO);
+  constexpr int RP = L::plane_rad(P), SH = L::ra(P) - RP, N4 = (SH + 2 * RP + PX + 1) / 2;
   float2 w[2 * N4];
   #pragma unroll
   for (int i = 0; i < N4; ++i) {
-    const float4 v = src[i];
-    w[2 * i] = make_float2(v.x, v.y);
-    w[2 * i + 1] = make_float2(v.z, v.w);
+    const float4 t = *staged<M, P>(buf, r, x + 2 * i);
+    w[2 * i] = make_float2(t.x, t.y);
+    w[2 * i + 1] = make_float2(t.z, t.w);
   }
-  (row_filter<M, C, P>(par, w + SH + RP,
-                       reinterpret_cast<float4*>(buf + L::off(C) + (L::hist(C) + row) * L::BW + x)), ...);
+  (row_filter<M, C, P>(par, w + SH + RP, v), ...);
+}
+
+// append them to the column buffers; odd rows start with the second half, for
+// the same rhythm as the stage
+template <class M, int... C>
+__device__ __forceinline__ void row_store(float2* buf, int r, int x, const float2 (&v)[M::NC][PX],
+                                          std::integer_sequence<int, C...>) {
+  using L = Layout<M>;
+  const int s = r & 1;
+  const auto put = [&](float2* to, const float2 (&u)[PX]) {
+    const float2 a = s ? u[2] : u[0], b = s ? u[3] : u[1], c = s ? u[0] : u[2], d = s ? u[1] : u[3];
+    float4* t = reinterpret_cast<float4*>(to);
+    t[s] = make_float4(a.x, a.y, b.x, b.y);
+    t[1 - s] = make_float4(c.x, c.y, d.x, d.y);
+  };
+  (put(buf + L::fresh(C) + r * L::BW + x, v[C]), ...);
+}
+
+// four neighbouring pixels of plane P into stage row r; gx: their column
+// relative to the strip
+template <class M, int P>
+__device__ __forceinline__ void put_quad(float2* buf, int r, int gx, const float2 (&v)[4]) {
+  using L = Layout<M>;
+  #pragma unroll
+  for (int i = 0; i < 4; i += 2) {
+    const int c = gx + L::ra(P) + i;
+    if (c >= 0 && c < L::BW + 2 * L::ra(P))
+      *staged<M, P>(buf, r, c) = make_float4(v[i].x, v[i].y, v[i + 1].x, v[i + 1].y);
+  }
 }
 
 template <class M, int C, int F>
@@ -142,34 +193,43 @@ __device__ __forceinline__ void all_cols(const typename M::Par& par, const float
   (col_buffer<M, C>(par, buf, x, row, acc, std::make_integer_sequence<int, M::NF>()), ...);
 }
 
-template <class M, int C>
-__device__ __forceinline__ void slide_one(float2* buf, int tid) {
-  using L = Layout<M>;
-  #pragma unroll
-  for (int i = 0; i < L::hist(C) * L::BW; i += NT)
-    if (tid + i < L::hist(C) * L::BW) buf[L::off(C) + tid + i] = buf[L::off(C) + L::S * L::BW + tid + i];
+// the buffer that a row of the list of all histories belongs to
+template <class M, int... K>
+__device__ __forceinline__ int buffer_of(int row, std::integer_sequence<int, K...>) {
+  return ((row >= std::integral_constant<int, Layout<M>::hists(K + 1)>::value) + ...);
 }
-template <class M, int... C>
-__device__ __forceinline__ void slide(float2* buf, int tid, std::integer_sequence<int, C...>) {
-  (slide_one<M, C>(buf, tid), ...);
+
+// Move the last hist(c) rows of every buffer to its start. The rows of all
+// buffers are dealt out as one list, so that each thread has the same share.
+// The barrier inside is also what lets the caller reuse the new rows' space.
+template <class M>
+__device__ __forceinline__ void slide(float2* buf, int tid) {
+  using L = Layout<M>;
+  constexpr int W4 = L::BW / 2, PER = NT / W4;       // float4 per row, rows per round
+  constexpr int ROWS = L::hists(M::NC), ROUNDS = (ROWS + PER - 1) / PER;
+  const int x = tid % W4, g = tid / W4;
+  float4* to[ROUNDS];
+  float4 v[ROUNDS];
+  #pragma unroll
+  for (int i = 0; i < ROUNDS; ++i) {
+    // past the end: the last row again, by a thread that has no other share
+    const int row = i + 1 < ROUNDS ? g + i * PER : min(g + i * PER, ROWS - 1);
+    const int c = buffer_of<M>(row, std::make_integer_sequence<int, M::NC - 1>());
+    to[i] = reinterpret_cast<float4*>(buf) + (row + c * L::S) * W4 + x;
+    v[i] = to[i][L::S * W4];
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int i = 0; i < ROUNDS; ++i) *to[i] = v[i];
 }
 
 template <bool REFLECT>
 __device__ __forceinline__ int border(int i, int n) {
-  if (REFLECT) {                    // |overshoot| < n is the caller's business
+  if (REFLECT) {
     i = i < 0 ? -i : i;
-    return i >= n ? 2 * (n - 1) - i : i;
+    i = i >= n ? 2 * (n - 1) - i : i;
   }
-  return min(max(i, 0), n - 1);
-}
-
-// one input value as scaled linear light, whatever the dtype
-__device__ __forceinline__ float fetch(const void* p, int dtype, long o, float inv_l, const float* lut) {
-  if (dtype == FA_U8) return lut[static_cast<const unsigned char*>(p)[o]];
-  const float v = dtype == FA_F32 ? static_cast<const float*>(p)[o]
-                : dtype == FA_F16 ? ld(static_cast<const half_t*>(p), o)
-                                  : ld(static_cast<const bf16_t*>(p), o);
-  return srgb_eotf(__saturatef(v * inv_l));
+  return min(max(i, 0), n - 1);     // the clamp also covers taps that are zero
 }
 
 struct Input {
@@ -178,63 +238,138 @@ struct Input {
   int dtype;
   float inv_l;
   Shape s;
+  bool aligned;      // whole quads can be read at once
 };
 
-template <class M>
-__global__ __launch_bounds__(NT) void strip_kernel(Input in, int seg, typename M::Par par, SrgbTable tab,
-                                                   double* __restrict__ partial) {
+// Four neighbouring pixels of both images as they come from memory.
+template <bool U8> struct Raw;
+template <> struct Raw<true> { unsigned int w[6]; };
+template <> struct Raw<false> { float4 v[6]; };
+
+// PLAIN: an aligned quad inside the image
+template <bool REFLECT, bool PLAIN>
+__device__ __forceinline__ void load_quad(const Input& in, long row, int gx, Raw<true>& raw) {
+  #pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const unsigned char* p = static_cast<const unsigned char*>(i < 3 ? in.x : in.y) + row + (i % 3) * in.s.sc;
+    if (PLAIN) {
+      raw.w[i] = *reinterpret_cast<const unsigned int*>(p + gx);
+    } else {
+      unsigned int w = 0;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) w |= static_cast<unsigned int>(p[border<REFLECT>(gx + j, in.s.w)]) << (8 * j);
+      raw.w[i] = w;
+    }
+  }
+}
+
+template <class T, bool REFLECT>
+__device__ __forceinline__ void load_floats(const Input& in, long row, int gx, Raw<false>& raw) {
+  #pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const T* p = static_cast<const T*>(i < 3 ? in.x : in.y) + row + (i % 3) * in.s.sc;
+    raw.v[i] = make_float4(ld(p, border<REFLECT>(gx, in.s.w)), ld(p, border<REFLECT>(gx + 1, in.s.w)),
+                           ld(p, border<REFLECT>(gx + 2, in.s.w)), ld(p, border<REFLECT>(gx + 3, in.s.w)));
+  }
+}
+
+template <bool REFLECT, bool PLAIN>
+__device__ __forceinline__ void load_quad(const Input& in, long row, int gx, Raw<false>& raw) {
+  if (PLAIN) {
+    #pragma unroll
+    for (int i = 0; i < 6; ++i)
+      raw.v[i] = *reinterpret_cast<const float4*>(static_cast<const float*>(i < 3 ? in.x : in.y) + row +
+                                                  (i % 3) * in.s.sc + gx);
+  } else if (in.dtype == FA_F32) {
+    load_floats<float, REFLECT>(in, row, gx, raw);
+  } else if (in.dtype == FA_F16) {
+    load_floats<half_t, REFLECT>(in, row, gx, raw);
+  } else {
+    load_floats<bf16_t, REFLECT>(in, row, gx, raw);
+  }
+}
+
+// scaled linear light of the four pixels, channel i (x: 0..2, y: 3..5)
+__device__ __forceinline__ float4 value(const Raw<true>& raw, int i, float, const float* lut) {
+  const unsigned int w = raw.w[i];
+  return make_float4(lut[w & 255u], lut[(w >> 8) & 255u], lut[(w >> 16) & 255u], lut[w >> 24]);
+}
+__device__ __forceinline__ float4 value(const Raw<false>& raw, int i, float inv_l, const float*) {
+  const float4 v = raw.v[i];
+  return make_float4(srgb_eotf(__saturatef(v.x * inv_l)), srgb_eotf(__saturatef(v.y * inv_l)),
+                     srgb_eotf(__saturatef(v.z * inv_l)), srgb_eotf(__saturatef(v.w * inv_l)));
+}
+
+template <class M, bool U8>
+__device__ __forceinline__ void stage_quad(float2* buf, const Raw<U8>& raw, int r, int gx, float inv_l,
+                                           const float* lut, const typename M::Par& par) {
+  float4 v[6];
+  #pragma unroll
+  for (int i = 0; i < 6; ++i) v[i] = value(raw, i, inv_l, lut);
+  float2 o[3][4];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const auto at = [j](const float4& t) { return j == 0 ? t.x : j == 1 ? t.y : j == 2 ? t.z : t.w; };
+    float a[3], b[3];
+    M::front(at(v[0]), at(v[1]), at(v[2]), par, a);
+    M::front(at(v[3]), at(v[4]), at(v[5]), par, b);
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) o[k][j] = make_float2(a[k], b[k]);
+  }
+  put_quad<M, 0>(buf, r, gx, o[0]);
+  put_quad<M, 1>(buf, r, gx, o[1]);
+  put_quad<M, 2>(buf, r, gx, o[2]);
+}
+
+// one strip segment; the caller's threads return their share of its error
+template <class M, bool U8, bool PLAIN>
+__device__ __forceinline__ FF march(const Input& in, int x0, int y0, int rows, long base,
+                                    const typename M::Par& par, float2* buf, const float* lut) {
   using L = Layout<M>;
-  extern __shared__ __align__(16) float2 sm[];
-  float2* const buf = sm;
-  float2* const stage = sm + L::STAGE;
-  float* const lut = reinterpret_cast<float*>(sm + L::LUT);
+  const auto cs = std::make_integer_sequence<int, M::NC>();
   const Shape& s = in.s;
   const int tid = threadIdx.x;
-  const int x0 = blockIdx.x * L::BW, y0 = blockIdx.y * seg;
-  const int rows = min(seg, s.h - y0);
-  const long base = blockIdx.z * s.sn;
-  if (in.dtype == FA_U8) lut[tid] = tab.lin[tid];
+  // `lane`: four lanes of one row, then four of the next
+  const int hr = tid / (2 * L::BW / PX) * 2 + (tid / 4) % 2;
+  const int hx = PX * (tid % 4 + tid % (2 * L::BW / PX) / 8 * 4);
+  const int x = tid % L::BW, row = tid / L::BW * L::Q;
   FF sum = {0.0f, 0.0f};
 
+  int next = y0 - M::R;                          // the next row to read
+  Raw<U8> raw[L::ROUNDS];
+  const auto read = [&]() {
+    #pragma unroll
+    for (int i = 0; i < L::ROUNDS; ++i) {
+      const int k = tid + i * NT, r = k / L::GW;
+      if (r < L::S)
+        load_quad<M::REFLECT, PLAIN>(in, base + border<M::REFLECT>(next + r, s.h) * s.sh,
+                                     x0 - L::RA + 4 * (k % L::GW), raw[i]);
+    }
+    next += L::S;
+  };
+  read();
+
   // `top`: the output row that slot 0 of this step computes, relative to y0
+  __syncthreads();                               // the table is written
   for (int top = -2 * M::R; top < rows; top += L::S) {
-    #pragma unroll 1
-    for (int sub = 0; sub < L::S; sub += L::SUB) {
-      __syncthreads();
-      for (int i = tid; i < L::SUB * L::SW; i += NT) {
-        const int r = i / L::SW, c = i % L::SW;
-        const int gy = border<M::REFLECT>(y0 + top + M::R + sub + r, s.h);
-        const int gx = border<M::REFLECT>(min(x0 - M::R + c, s.w - 1 + M::R), s.w);
-        // rows below the image's last useful one are never read
-        if (top + sub + r >= rows) continue;
-        const long o = base + gy * s.sh + gx;
-        float v[6];
-        #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-          v[k] = fetch(in.x, in.dtype, o + k * s.sc, in.inv_l, lut);
-          v[3 + k] = fetch(in.y, in.dtype, o + k * s.sc, in.inv_l, lut);
-        }
-        float a[3], b[3];
-        M::front(v[0], v[1], v[2], par, a);
-        M::front(v[3], v[4], v[5], par, b);
-        #pragma unroll
-        for (int k = 0; k < 3; ++k) stage[k * L::SUB * L::SW + i] = make_float2(a[k], b[k]);
-      }
-      __syncthreads();
-      if (tid < L::SUB * L::BW / PX) {
-        const int r = tid / (L::BW / PX), x = PX * (tid % (L::BW / PX));
-        const auto cs = std::make_integer_sequence<int, M::NC>();
-        const float2* row = stage + r * L::SW;
-        row_plane<M, 0>(par, row, x, buf, sub + r, cs);
-        row_plane<M, 1>(par, row, x, buf, sub + r, cs);
-        row_plane<M, 2>(par, row, x, buf, sub + r, cs);
-      }
+    slide<M>(buf, tid);
+    #pragma unroll
+    for (int i = 0; i < L::ROUNDS; ++i) {
+      const int k = tid + i * NT, r = k / L::GW;
+      if (r < L::S) stage_quad<M, U8>(buf, raw[i], r, 4 * (k % L::GW) - L::RA, in.inv_l, lut, par);
     }
     __syncthreads();
-    const int x = tid % L::BW, row = tid / L::BW * L::Q;
+    float2 v[M::NC][PX];
+    row_plane<M, 0>(par, buf, hr, hx, v, cs);
+    row_plane<M, 1>(par, buf, hr, hx, v, cs);
+    row_plane<M, 2>(par, buf, hr, hx, v, cs);
+    __syncthreads();
+    row_store<M>(buf, hr, hx, v, cs);
+    __syncthreads();
+    if (top + L::S < rows) read();   // (a barrier would wait for these)
     if (x0 + x < s.w && top + row + L::Q > 0 && top + row < rows) {
       float2 acc[L::Q][M::NOUT];
-      all_cols<M>(par, buf, x, row, acc, std::make_integer_sequence<int, M::NC>());
+      all_cols<M>(par, buf, x, row, acc, cs);
       #pragma unroll
       for (int q = 0; q < L::Q; ++q) {
         const float e = M::error(acc[q], par);
@@ -242,46 +377,82 @@ __global__ __launch_bounds__(NT) void strip_kernel(Input in, int seg, typename M
         if (o >= 0 && o < rows) sum.add(e);
       }
     }
-    __syncthreads();
-    if (top + L::S < rows) slide<M>(buf, tid, std::make_integer_sequence<int, M::NC>());
   }
+  return sum;
+}
+
+// How a strip is cut: `count` segments of `steps` steps, the first `longer` of
+// them one step more. Each spends 2R rows on filling its histories.
+struct Cut {
+  int count, longer, steps;
+  __host__ __device__ int start(int i, int S, int R) const { return i * (steps * S - 2 * R) + min(i, longer) * S; }
+};
+
+template <class M, bool U8>
+__global__ __launch_bounds__(NT) void strip_kernel(Input in, Cut cut, typename M::Par par, SrgbTable tab,
+                                                   double* __restrict__ partial) {
+  using L = Layout<M>;
+  extern __shared__ __align__(16) float2 sm[];
+  float* const lut = reinterpret_cast<float*>(sm + L::LUT);
+  const Shape& s = in.s;
+  const int x0 = blockIdx.x * L::BW, y0 = cut.start(blockIdx.y, L::S, L::R);
+  const int rows = min(cut.start(blockIdx.y + 1, L::S, L::R), s.h) - y0;
+  const long base = blockIdx.z * s.sn;
+  if (U8) lut[threadIdx.x] = tab.lin[threadIdx.x];
+  const bool plain = in.aligned && x0 >= L::RA && x0 + L::BW + L::RA <= s.w;
+  const FF sum = plain ? march<M, U8, true>(in, x0, y0, rows, base, par, sm, lut)
+                       : march<M, U8, false>(in, x0, y0, rows, base, par, sm, lut);
 
   __syncthreads();
   double v[1] = {sum.value()};
   block_sum(v, reinterpret_cast<double*>(sm));
-  if (tid == 0)
+  if (threadIdx.x == 0)
     partial[(static_cast<long>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] = v[0];
 }
 
-// Output rows per block: whole steps (the first one only fills the 2R rows of
-// history), and short enough on a small batch to keep every SM busy.
+static inline bool aligned_quads(const void* x, const void* y, int dtype, const Shape& s) {
+  const int size = dtype == FA_U8 ? 1 : 4;
+  return (dtype == FA_U8 || dtype == FA_F32) &&
+         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & (4 * size - 1)) == 0 &&
+         ((s.sn | s.sc | s.sh) & 3) == 0;
+}
+
+// the cut with the least steps times waves of blocks over the SMs
 template <class M>
-static inline int segment_rows(int N, int H, int W) {
-  const int strips = N * div_up(W, M::BW);
-  int steps = 5;
-  while (steps > div_up(2 * M::R + 1, M::S) && strips * div_up(H, steps * M::S - 2 * M::R) < 328) --steps;
-  return steps * M::S - 2 * M::R;
+static inline Cut cut_strips(int N, int H, int W, int sms) {
+  const long strips = static_cast<long>(N) * div_up(W, M::BW);
+  Cut best = {0, 0, 0};
+  double cost = 0.0;
+  for (int k = 1; k <= 64; ++k) {
+    const int total = max(div_up(H + 2 * M::R * k, M::S), k * div_up(2 * M::R + 1, M::S));
+    const double c = static_cast<double>((strips * k + sms - 1) / sms) * total / k;
+    if (!best.count || c < cost) { best = {k, total % k, total / k}; cost = c; }
+    if (M::S * k >= H) break;
+  }
+  return best;
 }
 
 template <class M>
 static inline int run(const Input& in, const typename M::Par& par, double inv_range, double* out,
                       void* work, int64_t* work_bytes, cudaStream_t st) {
   const Shape& s = in.s;
-  const int seg = segment_rows<M>(s.n, s.h, s.w);
-  const dim3 grid(div_up(s.w, M::BW), div_up(s.h, seg), s.n);
+  int dev = 0, room = 0, sms = 1;
+  cudaGetDevice(&dev);
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+  const Cut cut = cut_strips<M>(s.n, s.h, s.w, sms);
+  const dim3 grid(div_up(s.w, M::BW), cut.count, s.n);
   if (!work) {
     if (!work_bytes) return FA_E_ARG;
     *work_bytes = 8L * grid.x * grid.y * grid.z;
     return FA_OK;
   }
   if (!in.x || !in.y || !out) return FA_E_ARG;
-  int dev = 0, room = 0;
-  cudaGetDevice(&dev);
   cudaDeviceGetAttribute(&room, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
   if (room < Layout<M>::BYTES) return FA_E_SHAPE;
-  cudaFuncSetAttribute(strip_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize, Layout<M>::BYTES);
   double* partial = static_cast<double*>(work);
-  strip_kernel<M><<<grid, NT, Layout<M>::BYTES, st>>>(in, seg, par, srgb_table(inv_range), partial);
+  const auto kernel = in.dtype == FA_U8 ? strip_kernel<M, true> : strip_kernel<M, false>;
+  cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Layout<M>::BYTES);
+  kernel<<<grid, NT, Layout<M>::BYTES, st>>>(in, cut, par, srgb_table(inv_range), partial);
   FA_LAUNCH_CHECK();
   mean_rows_kernel<<<s.n + 1, 128, 0, st>>>(partial, static_cast<int>(grid.x * grid.y), s.n,
                                             static_cast<double>(s.h) * s.w, out);

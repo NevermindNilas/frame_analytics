@@ -12,9 +12,9 @@ namespace fa {
 namespace iqa {
 namespace {
 
-template <int R_, int RN, int RF, int BW_, int S_, int SUB_>
+template <int R_, int RN, int RF, int BW_, int S_>
 struct Flip {
-  static constexpr int R = R_, BW = BW_, S = S_, SUB = SUB_;
+  static constexpr int R = R_, BW = BW_, S = S_;
   static constexpr bool REFLECT = false;
   // row filters: A, RG, the two Gaussians of BY, then on y the edge and point
   // derivatives and their Gaussian
@@ -90,7 +90,7 @@ struct Flip {
   }
 };
 
-typedef Flip<10, 6, 9, 32, 32, 8> Flip67;     // up to about 73 pixels per degree
+typedef Flip<10, 6, 9, 32, 32> Flip67;     // up to about 73 pixels per degree
 
 template <class M>
 int launch(const sep::Input& in, double gain, double eps, double cmax, double pc, double pt, int R,
@@ -134,7 +134,8 @@ FA_API int fa_iqa_cuda_flip(const void* x, const void* y, int dtype, int N, int 
   if (!taps) return FA_E_ARG;
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
-  const sep::Input in{x, y, dtype, (float)inv_range, {N, 3, H, W, sn, sc, sh}};
+  const Shape s{N, 3, H, W, sn, sc, sh};
+  const sep::Input in{x, y, dtype, (float)inv_range, s, sep::aligned_quads(x, y, dtype, s)};
   if (R <= 10 && rn <= 6 && rf <= 9)
     return launch<Flip67>(in, gain, eps, cmax, pc, pt, R, taps, inv_range, out, work, work_bytes, st);
   return FA_E_ARG;

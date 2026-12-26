@@ -7,9 +7,9 @@ namespace fa {
 namespace iqa {
 namespace {
 
-template <int R_, int R0, int R3, int R5, int BW_, int S_, int SUB_>
+template <int R_, int R0, int R3, int R5, int BW_, int S_>
 struct Scielab {
-  static constexpr int R = R_, BW = BW_, S = S_, SUB = SUB_;
+  static constexpr int R = R_, BW = BW_, S = S_;
   static constexpr bool REFLECT = true;
   // three Gaussians on the achromatic plane, two each on RG and BY; the first
   // of each plane is narrow, the others reach the full radius
@@ -60,7 +60,7 @@ struct Scielab {
   }
 };
 
-typedef Scielab<14, 2, 3, 5, 32, 24, 8> Scielab30;    // up to 30 pixels per degree
+typedef Scielab<14, 2, 3, 5, 32, 32> Scielab30;    // up to 30 pixels per degree
 
 template <class M>
 int launch(const sep::Input& in, int R, const double* taps, double inv_range, double* out, void* work,
@@ -95,7 +95,8 @@ FA_API int fa_iqa_cuda_scielab(const void* x, const void* y, int dtype, int N, i
   if (!taps) return FA_E_ARG;
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
-  const sep::Input in{x, y, dtype, (float)inv_range, {N, 3, H, W, sn, sc, sh}};
+  const Shape s{N, 3, H, W, sn, sc, sh};
+  const sep::Input in{x, y, dtype, (float)inv_range, s, sep::aligned_quads(x, y, dtype, s)};
   if (R <= 14 && r0 <= 2 && r3 <= 3 && r5 <= 5)
     return launch<Scielab30>(in, R, taps, inv_range, out, work, work_bytes, st);
   return FA_E_ARG;
