@@ -46,7 +46,7 @@ __device__ __forceinline__ float sqrt_fast(float x) {
 }
 
 template <int RUN, typename T>
-__device__ __forceinline__ float sum_run(const T* p, long o) {
+__device__ __forceinline__ float sum_run(const T* p, int64_t o) {
   float v[RUN];
 #pragma unroll
   for (int i = 0; i < RUN; ++i) v[i] = ld(p, o + i);
@@ -61,13 +61,13 @@ __device__ __forceinline__ float sum_run(const T* p, long o) {
 // after the other, a run of a row at a time: that is the order DRAM likes, and
 // walking the six planes of a 4K float32 pair in step takes twice as long.
 template <typename T, int P>
-__device__ __forceinline__ void boxes(const T* const (&plane)[P], long sh, int y0, int y1, int x0,
+__device__ __forceinline__ void boxes(const T* const (&plane)[P], int64_t sh, int y0, int y1, int x0,
                                       int x1, float (&out)[P]) {
 #pragma unroll
   for (int j = 0; j < P; ++j) {
     float s = 0.0f;
     for (int y = y0; y < y1; ++y) {
-      const long o = y * sh;
+      const int64_t o = y * sh;
       int i = x0;
       for (; i + 8 <= x1; i += 8) s += sum_run<8>(plane[j], o + i);
       if (i + 4 <= x1) { s += sum_run<4>(plane[j], o + i); i += 4; }
@@ -78,7 +78,7 @@ __device__ __forceinline__ void boxes(const T* const (&plane)[P], long sh, int y
 }
 // uint8 is not short of bandwidth: the planes' loads share one latency.
 template <int P>
-__device__ __forceinline__ void boxes(const unsigned char* const (&plane)[P], long sh, int y0, int y1,
+__device__ __forceinline__ void boxes(const unsigned char* const (&plane)[P], int64_t sh, int y0, int y1,
                                       int x0, int x1, float (&out)[P]) {
   unsigned int s[P] = {};
   for (int y = y0; y < y1; ++y)
@@ -88,7 +88,7 @@ __device__ __forceinline__ void boxes(const unsigned char* const (&plane)[P], lo
 #pragma unroll
       for (int j = 0; j < P; ++j) v[j] = load_bytes(plane[j] + y * sh + i, nb);
 #pragma unroll
-      for (int j = 0; j < P; ++j) s[j] = sum_bytes(v[j], s[j]);
+      for (int j = 0; j < P; ++j) s[j] = sum_bytes(v[j], 0x01010101u, s[j]);
     }
 #pragma unroll
   for (int j = 0; j < P; ++j) out[j] = static_cast<float>(static_cast<int>(s[j]));
@@ -114,7 +114,7 @@ __device__ __forceinline__ void packed_boxes(const unsigned char* const (&plane)
     for (int r = 0; r < 4; ++r) {
       const int y = y0 + 4 * half + r, cy = min(max(y, 0), p.s.h - 1);
       live[r] = in && y == cy ? ~0u : 0u;
-      const long o = cy * p.s.sh + cx;
+      const int64_t o = cy * p.s.sh + cx;
 #pragma unroll
       for (int j = 0; j < P; ++j) v[j][r] = *reinterpret_cast<const word_t*>(plane[j] + o);
     }
@@ -123,9 +123,9 @@ __device__ __forceinline__ void packed_boxes(const unsigned char* const (&plane)
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
         const unsigned int* w = reinterpret_cast<const unsigned int*>(&v[j][r]);
-        if (K == 8) s[j] = __dp4a(w[0], ONES & live[r], s[j]);
-        s[j] = __dp4a(w[K / 8], OWN & live[r], s[j]);
-        next[j] = __dp4a(w[K / 8], (ONES - OWN) & live[r], next[j]);
+        if (K == 8) s[j] = sum_bytes(w[0], ONES & live[r], s[j]);
+        s[j] = sum_bytes(w[K / 8], OWN & live[r], s[j]);
+        next[j] = sum_bytes(w[K / 8], (ONES - OWN) & live[r], next[j]);
       }
   }
 #pragma unroll
@@ -140,7 +140,7 @@ __device__ __forceinline__ void packed_boxes(const T* const (&)[P], const Params
 
 // K = 1: the samples themselves
 template <int P, typename T>
-__device__ __forceinline__ void samples(const T* const (&plane)[P], long o, float (&out)[P]) {
+__device__ __forceinline__ void samples(const T* const (&plane)[P], int64_t o, float (&out)[P]) {
   float v[P];
 #pragma unroll
   for (int j = 0; j < P; ++j) v[j] = ld(plane[j], o);
@@ -254,7 +254,7 @@ __global__ __launch_bounds__(NT) void map_kernel(const T* __restrict__ x, const 
     const float gs = fmaf(ab * ab, rcp_fast(a2 + b2 + p.c1),
                      fmaf(af * af, rcp_fast(a2 + f2 + p.c2), -(bf * bf * rcp_fast(b2 + f2 + p.c2))));
     const float D = fmaf(p.alpha, gs - dc, dc), v = encode(D, p.q);
-    map[(static_cast<long>(n) * p.hd + gy) * p.wd + gx] = v;
+    map[(static_cast<int64_t>(n) * p.hd + gy) * p.wd + gx] = v;
     decode(v, p.cosq, p.sinq, acc[0], acc[1]);
     if (D != D) acc[0] = D;                // a NaN's bit 30 says nothing; the mean carries it
   }
@@ -285,7 +285,7 @@ __global__ __launch_bounds__(PT) void pool_kernel(const float* __restrict__ map,
   __shared__ float red[2 * 32];
   __shared__ float mean[2];
   const int tid = threadIdx.x, n = blockIdx.y;
-  const float* q = map + static_cast<long>(n) * count + static_cast<long>(blockIdx.x) * PER_BLOCK + tid;
+  const float* q = map + static_cast<int64_t>(n) * count + static_cast<int64_t>(blockIdx.x) * PER_BLOCK + tid;
   const int left = count - static_cast<int>(blockIdx.x) * PER_BLOCK - tid;
   float v[PER_BLOCK / PT];
 #pragma unroll
@@ -293,7 +293,7 @@ __global__ __launch_bounds__(PT) void pool_kernel(const float* __restrict__ map,
 
   float m[2] = {0.0f, 0.0f};
   for (int i = tid; i < cols; i += PT) {
-    const float2 a = partial[static_cast<long>(n) * cols + i];
+    const float2 a = partial[static_cast<int64_t>(n) * cols + i];
     m[0] += a.x;
     m[1] += a.y;
   }
@@ -319,7 +319,7 @@ __global__ __launch_bounds__(PT) void pool_kernel(const float* __restrict__ map,
   block_sum_f(s, red);
 
   // every sum is in memory before its block is counted
-  float* d = dev + static_cast<long>(n) * gridDim.x;
+  float* d = dev + static_cast<int64_t>(n) * gridDim.x;
   if (tid == 0) {
     d[blockIdx.x] = s[0];
     __threadfence();
@@ -358,7 +358,7 @@ FA_API int fa_iqa_cuda_mdsi(const void* x, const void* y, const FaMdsiArgs* a, d
   if (grid.y > 65535 || static_cast<int64_t>(p.hd) * p.wd > (1 << 30)) return FA_E_SHAPE;
   const int cols = grid.x * grid.y, count = p.hd * p.wd;
   const dim3 pool(div_up(count, PER_BLOCK), N);
-  const int64_t n_map = static_cast<int64_t>(N) * count, n_part = 2L * N * cols;
+  const int64_t n_map = static_cast<int64_t>(N) * count, n_part = static_cast<int64_t>(2) * N * cols;
   const int64_t n_dev = static_cast<int64_t>(N) * pool.x;
   if (!work) {
     if (!work_bytes) return FA_E_ARG;

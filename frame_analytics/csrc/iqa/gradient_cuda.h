@@ -19,8 +19,8 @@ __device__ __forceinline__ float rcp_fast(float x) {
   return r;
 }
 
-// e^x - 1 for 0 <= x < 80, to ~1e-7 of the result
-__device__ __forceinline__ float expm1_pos(float x) {
+// w (e^x - 1) for 0 <= x < 80, to ~1e-7 of the result
+__device__ __forceinline__ float expm1_pos(float x, float w) {
   const float magic = 12582912.0f;                       // 1.5 * 2^23: rounds to an integer
   const float t = fmaf(x, 1.44269504f, magic);
   const float k = t - magic;
@@ -30,8 +30,8 @@ __device__ __forceinline__ float expm1_pos(float x) {
   q = fmaf(q, r, 1.6666576e-1f);
   q = fmaf(q, r, 0.5f);
   q = fmaf(q * r, r, r);
-  const float s = __int_as_float((__float_as_int(t) << 23) + 0x3f800000);
-  return fmaf(q, s, s - 1.0f);
+  const float s = __int_as_float((__float_as_int(t) << 23) + 0x3f800000) * w;
+  return fmaf(q, s, s - w);
 }
 
 // Sum K per-thread floats over the block with a float tree (error ~1e-7 of the
@@ -106,11 +106,12 @@ __device__ __forceinline__ unsigned int add_pair(unsigned int v, unsigned int w,
 #endif
 }
 
-// acc + the four bytes of v
-__device__ __forceinline__ unsigned int sum_bytes(unsigned int v, unsigned int acc) {
+// acc + the four bytes of v, each times a weight byte of w (0 or 1)
+__device__ __forceinline__ unsigned int sum_bytes(unsigned int v, unsigned int w, unsigned int acc) {
 #if __CUDA_ARCH__ >= 610
-  return __dp4a(v, 0x01010101u, acc);
+  return __dp4a(v, w, acc);
 #else
+  v &= w * 0xffu;
   v = (v & 0x00ff00ffu) + ((v >> 8) & 0x00ff00ffu);
   return acc + (v & 0xffffu) + (v >> 16);
 #endif

@@ -35,8 +35,8 @@ struct Params {
   int hd, wd;           // subsampled size
   float m[9];           // YIQ rows (float input)
   float c1, c2, cc;     // C over the squared gain of scale 1, 2 and chroma
-  float alpha, K;       // K = 1 + exp(alpha)
-  bool aligned;         // Raw<S>::load_fast may be used
+  float alpha, iK;      // iK = 1 / (1 + exp(alpha))
+  bool aligned;         // uint8 rows start on 8 bytes: load whole words
 };
 
 // ---------------------------------------------------------------------------
@@ -58,7 +58,7 @@ struct Raw {
     for (int ch = 0; ch < CHANS; ++ch)
 #pragma unroll
       for (int r = 0; r < F; ++r) {
-        const S* q = p + ch * s.sc + (static_cast<long>(F) * gy + r) * s.sh + F * gx;
+        const S* q = p + ch * s.sc + (static_cast<int64_t>(F) * gy + r) * s.sh + F * gx;
 #pragma unroll
         for (int i = 0; i < F * CELLS; ++i)
           v[ch][r][i] = F * gy + r < s.h && F * gx + i < s.w ? ld(q, i) : 0.0f;
@@ -83,7 +83,7 @@ struct Raw<unsigned char> {
                                        bool aligned) {
     constexpr int F = DOWN ? 2 : 1;
     const int nb = s.w - F * gx;         // bytes left in the row
-    p += static_cast<long>(F) * gy * s.sh + F * gx;
+    p += static_cast<int64_t>(F) * gy * s.sh + F * gx;
     if (aligned && DOWN && nb >= 8 && 2 * gy + 1 < s.h) {
 #pragma unroll
       for (int ch = 0; ch < CHANS; ++ch, p += s.sc)
@@ -132,7 +132,7 @@ struct Frac {
 };
 // (a + b) / 2
 __device__ __forceinline__ float half_sum(const Frac& a, const Frac& b) {
-  return 0.5f * fmaf(a.num, b.den, b.num * a.den) * rcp_fast(a.den * b.den);
+  return 0.5f * fmaf(a.num, rcp_fast(a.den), b.num * rcp_fast(b.den));
 }
 
 // j-th sample of the frame of width G around the tile
@@ -290,12 +290,12 @@ __global__ __launch_bounds__(Raw<S>::NT) void tile_kernel(const S* __restrict__ 
       v[im] = fabsf((tr_ - tl) + (br - bl));
     }
     const float wh = fmaxf(h[0], h[1]), wv = fmaxf(v[0], v[1]), w = wh + wv;
-    const float xh = expm1_pos(p.alpha * dh[k]), xv = expm1_pos(p.alpha * dv[k]);
-    const float a = xh + p.K, b = xv + p.K;
-    // the terms w x / (x + K) over one common denominator
+    const float xh = expm1_pos(p.alpha * dh[k], p.iK), xv = expm1_pos(p.alpha * dv[k], p.iK);
+    const float a = xh + 1.0f, b = xv + 1.0f;
+    // the terms w x / (x + K) = w (x / K) / (x / K + 1) over one common denominator
     float num = wh * xh * b + wv * xv * a, flat = xh * b + xv * a, den = a * b;
     if (RGB) {
-      const float xc = expm1_pos(p.alpha * dc[k]), e = xc + p.K;
+      const float xc = expm1_pos(p.alpha * dc[k], p.iK), e = xc + 1.0f;
       num = fmaf(num, e, 0.5f * w * xc * den);
       flat = fmaf(flat, e, xc * den);
       den *= e;
@@ -307,7 +307,7 @@ __global__ __launch_bounds__(Raw<S>::NT) void tile_kernel(const S* __restrict__ 
   }
   block_sum_f(acc, red);
   if (tid == 0)
-    partial[(static_cast<long>(n) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] =
+    partial[(static_cast<int64_t>(n) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] =
         make_float4(acc[0], acc[1], acc[2], 0.0f);
 }
 
@@ -315,7 +315,7 @@ __global__ __launch_bounds__(Raw<S>::NT) void tile_kernel(const S* __restrict__ 
 __global__ void finish_kernel(const float4* __restrict__ partial, int cols, double dscale,
                               double fscale, double alpha, double einv, double* __restrict__ out) {
   __shared__ float smem[3 * 64];
-  const float4* q = partial + static_cast<long>(blockIdx.x) * cols;
+  const float4* q = partial + static_cast<int64_t>(blockIdx.x) * cols;
   FF v[3] = {};
   for (int j = threadIdx.x; j < cols; j += blockDim.x) {
     const float4 a = q[j];
@@ -325,7 +325,7 @@ __global__ void finish_kernel(const float4* __restrict__ partial, int cols, doub
   }
   block_sum_ff(v, smem);
   if (threadIdx.x == 0) {
-    const double t = v[1].hi > 0.0f ? v[0].value() / (v[1].value() * dscale) : v[2].value() * fscale;
+    const double t = v[1].hi == 0.0f ? v[2].value() * fscale : v[0].value() / (v[1].value() * dscale);
     const double l = 1.0 + log((1.0 - t) / (1.0 + t * einv)) * alpha;
     out[blockIdx.x] = l * l > 1.0 ? 1.0 : l * l;        // keeps a NaN
   }
@@ -360,17 +360,19 @@ FA_API int fa_iqa_cuda_haarpsi(const void* x, const void* y, const FaHaarpsiArgs
   if (!x || !y || !out || !(alpha > 0.0) || alpha > 24.0) return FA_E_ARG;
   static const double yiq[9] = {0.299, 0.587, 0.114, 0.596, -0.274, -0.322, 0.211, -0.523, 0.312};
   // uint8: an integer matrix (x1000), and C in those units
-  const double gain = a->scale * (subsample ? 0.25 : 1.0), unit = a->dtype == FA_U8 ? gain / 1000.0 : 1.0;
+  const double gain = a->scale * (subsample ? 0.25 : 1.0);
+  const bool integer = a->dtype == FA_U8 && gain > 0.0;
+  const double unit = integer ? gain / 1000.0 : 1.0;
   const double cu = a->C / (unit * unit);
   for (int i = 0; i < 9; ++i) {
     const double v = gain / unit * (C == 3 ? yiq[i] : 1.0);
-    p.m[i] = static_cast<float>(a->dtype == FA_U8 ? nearbyint(v) : v);
+    p.m[i] = static_cast<float>(integer ? nearbyint(v) : v);
   }
   p.c1 = static_cast<float>(cu * 4.0);         // taps 1/2
   p.c2 = static_cast<float>(cu * 16.0);        // taps 1/4
   p.cc = static_cast<float>(cu * 16.0);        // a 2x2 mean
   p.alpha = static_cast<float>(alpha);
-  p.K = static_cast<float>(1.0 + exp(alpha));
+  p.iK = static_cast<float>(1.0 / (1.0 + exp(alpha)));
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   float4* partial = static_cast<float4*>(work);

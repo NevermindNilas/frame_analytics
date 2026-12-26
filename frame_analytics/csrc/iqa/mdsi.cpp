@@ -186,8 +186,8 @@ void colour_row(const S* x, const S* y, const Params& P, int j, float* lx, float
 // pass 2 and 3
 // ---------------------------------------------------------------------------
 
-FA_INLINE vf power(vf a, float q) {      // a^q for a >= 0
-  return mask_and(a > vf(1e-37f), vexp(vf(q) * vlog(vmax(a, vf(1e-37f)))));
+FA_INLINE vf power(vf a, float q) {      // a^q for a >= 0; a NaN stays one
+  return mask_and(a > vf(1e-37f), vexp(vf(q) * vlog(vmax(a, vf(1e-37f))))) + (a - a);
 }
 
 // u = 1 - G^q, complex where G < 0. What it returns is u, or |G|^q with bit 30
@@ -201,7 +201,12 @@ FA_INLINE vf encode(vf D, const Params& P, vf& re, vf& im) {
     u = D / ((one + p) * (one + r2));
   } else {
     p = power(a, P.q);
-    u = one - p + (a - a);               // keeps a NaN
+    // near a match from the binomial series, 1 - p has no digits left there
+    const vf q(P.q);
+    vf s = fmadd((vf(3.0f) - q) * vf(0.25f), D, one);
+    s = fmadd((vf(2.0f) - q) * vf(1.0f / 3.0f) * D, s, one);
+    s = fmadd((one - q) * vf(0.5f) * D, s, one);
+    u = select(vabs(D) < vf(0.03125f), q * D * s, one - p);
   }
   re = u;
   im = vf(0.0f);
@@ -239,9 +244,12 @@ void similarity_row(const float* lx, const float* ly, int pitch, const Params& P
     const vf f2 = fmadd(fx, fx, fy * fy);
     const vf a = vsqrt(a2), b = vsqrt(b2), f = vsqrt(f2);
     const vf ab = a - b, af = a - f, bf = b - f;
-    // ab^2 / A + af^2 / B - bf^2 / F in one division
-    const vf A = a2 + b2 + c1, B = a2 + f2 + c2, F = b2 + f2 + c2;
-    const vf gs = fmadd(ab * ab, B * F, (af * af * F - bf * bf * B) * A) / (A * B * F);
+    // ab^2 / A + af^2 / B - bf^2 / F: in one division, unless the product of the
+    // denominators leaves float32 (samples a thousand times the data range)
+    const vf A = a2 + b2 + c1, B = a2 + f2 + c2, F = b2 + f2 + c2, den = A * B * F;
+    vf gs = fmadd(ab * ab, B * F, (af * af * F - bf * bf * B) * A) / den;
+    const vf safe = mask_and(den > vf(1e-30f), den < vf(1e30f));
+    if (movemask(safe) != 0xFF) gs = select(safe, gs, ab * ab / A + (af * af / B - bf * bf / F));
     const vf dc = vf::load(v + c);
     vf re, im;
     encode(fmadd(alpha, gs - dc, dc), P, re, im).store(v + c);

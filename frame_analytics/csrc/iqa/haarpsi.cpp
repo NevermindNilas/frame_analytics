@@ -22,7 +22,7 @@ struct Params {
   int c, h, w;          // input
   int hd, wd;           // subsampled
   float m[9];           // YIQ rows, scaled to 0..255 and by the box weight
-  float C, alpha, K;    // K = 1 + exp(alpha)
+  float C, alpha, iK;   // iK = 1 / (1 + exp(alpha))
 };
 
 // Eight sums of two horizontally adjacent elements.
@@ -67,15 +67,8 @@ FA_INLINE vf distance(vf a, vf b, vf C) {
   return d * d / (fmadd(a, a, C) + b * b);
 }
 
-// distance(a, b) + distance(c, d) in one division
-FA_INLINE vf distances(vf a, vf b, vf c, vf d, vf C) {
-  const vf p = vabs(a) - vabs(b), q = vabs(c) - vabs(d);
-  const vf m = fmadd(a, a, C) + b * b, n = fmadd(c, c, C) + d * d;
-  return fmadd(p * p, n, q * q * m) / (m * n);
-}
-
-// e^x - 1 for 0 <= x <= 24, to ~1e-7 of the result; NaN stays NaN
-FA_INLINE vf expm1_pos(vf x) {
+// w (e^x - 1) for 0 <= x <= 24, to ~1e-7 of the result; NaN stays NaN
+FA_INLINE vf expm1_pos(vf x, vf w) {
   const vf k = vround(x * vf(1.4426950216f));
   const vf r = fnmadd(k, vf(1.4286067653e-6f), fnmadd(k, vf(6.9314575195e-1f), x));
   vf q = fmadd(r, vf(1.3933823e-3f), vf(8.3632953e-3f));
@@ -83,8 +76,8 @@ FA_INLINE vf expm1_pos(vf x) {
   q = fmadd(q, r, vf(1.6666576e-1f));
   q = fmadd(q, r, vf(0.5f));
   q = fmadd(q * r, r, r);
-  const vf s = as_float(shl<23>(to_int(k) + vi(127)));
-  return fmadd(q, s, s - vf(1.0f));
+  const vf s = as_float(shl<23>(to_int(k) + vi(127))) * w;
+  return fmadd(q, s, s - w);
 }
 
 // Haar responses from four adjacent boxes: h across rows, v across columns
@@ -114,7 +107,7 @@ void tile(const S* const* img, const S* zeros, const Params& p, int x0, int x1, 
   const auto S2 = [&](int im, int r) { return row(12 + 3 * im + (r + 6) % 3); };
   const auto S4 = [&](int im, int r) { return row(18 + 5 * im + (r + 10) % 5); };
   const auto D = [&](int k, int r) { return row(28 + 4 * k + (r & 3)); };
-  const vf C(p.C), K(p.K), half(0.5f), ha(0.5f * p.alpha);
+  const vf C(p.C), iK(p.iK), one(1.0f), half(0.5f), ha(0.5f * p.alpha);
 
   // the zero padding left of the image is never written again
   const int first = std::max(x0 - 4, 0);
@@ -189,7 +182,7 @@ void tile(const S* const* img, const S* zeros, const Params& p, int x0, int x1, 
             const float *t = IQ(im, k, r) + c, *b = IQ(im, k, j) + c;
             return ((vf::load(t) + vf::load(t + 1)) + (vf::load(b) + vf::load(b + 1))) * q;
           };
-          distances(box(0, 0), box(1, 0), box(0, 1), box(1, 1), C).store(dc + c);
+          (distance(box(0, 0), box(1, 0), C) + distance(box(0, 1), box(1, 1), C)).store(dc + c);
         }
       }
     }
@@ -218,18 +211,18 @@ void tile(const S* const* img, const S* zeros, const Params& p, int x0, int x1, 
       const Boxes a(S4(0, r - 3) + c - 3, S4(0, r + 1) + c - 3, 4, 0.125f);
       const Boxes b(S4(1, r - 3) + c - 3, S4(1, r + 1) + c - 3, 4, 0.125f);
       const vf wh = vmax(vabs(a.h), vabs(b.h)), wv = vmax(vabs(a.v), vabs(b.v));
-      // the weighted terms x / (x + K) over one common denominator
-      const vf xh = expm1_pos(ha * vf::load(dh + c)), xv = expm1_pos(ha * vf::load(dv + c));
-      const vf eh = xh + K, ev = xv + K;
+      // the weighted terms x / (x + K) = (x / K) / (x / K + 1) over one denominator
+      const vf xh = expm1_pos(ha * vf::load(dh + c), iK), xv = expm1_pos(ha * vf::load(dv + c), iK);
+      const vf eh = xh + one, ev = xv + one;
       const vf hv = xh * ev, vh = xv * eh;
       vf w = wh + wv, t = fmadd(wh, hv, wv * vh), f = hv + vh, e = eh * ev;
       if (RGB) {
-        const vf xc = expm1_pos(ha * vf::load(dc + c)), ec = xc + K, xe = xc * e;
+        const vf xc = expm1_pos(ha * vf::load(dc + c), iK), ec = xc + one, xe = xc * e;
         t = fmadd(t, ec, half * w * xe);
         f = fmadd(f, ec, xe);
         e = e * ec;
       }
-      const vf inv = vf(1.0f) / e;
+      const vf inv = one / e;
       t = t * inv;
       f = mask_and(w <= vf(0.0f), f * inv);      // only used if every weight is zero
       if (c + VL > n) {
@@ -280,7 +273,7 @@ int run(const S* x, const S* y, int N, const Params& p, bool down, double alpha,
   for (int i = 0; i < N; ++i) {
     double v[3] = {0.0, 0.0, 0.0};
     for (int k = 0; k < 3 * per; ++k) v[k % 3] += sums[3 * static_cast<size_t>(i) * per + k];
-    const double t = v[1] > 0.0 ? v[0] / (v[1] * dscale) : v[2] / (maps * p.hd * p.wd);
+    const double t = v[1] == 0.0 ? v[2] / (maps * p.hd * p.wd) : v[0] / (v[1] * dscale);
     const double l = 1.0 + std::log((1.0 - t) / (1.0 + t * std::exp(alpha))) / alpha;
     out[i] = std::min(l * l, 1.0);
   }
@@ -314,7 +307,7 @@ FA_API int fa_iqa_cpu_haarpsi(const void* x, const void* y, const FaHaarpsiArgs*
   for (int i = 0; i < 9; ++i) p.m[i] = static_cast<float>(f * (C == 3 ? yiq[i] : 1.0));
   p.C = static_cast<float>(a->C);
   p.alpha = static_cast<float>(a->alpha);
-  p.K = static_cast<float>(1.0 + std::exp(a->alpha));
+  p.iK = static_cast<float>(1.0 / (1.0 + std::exp(a->alpha)));
   FA_IQA_TRY(FA_IQA_DISPATCH(a->dtype, {
     return run(static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), a->n, p,
                subsample, a->alpha, out);

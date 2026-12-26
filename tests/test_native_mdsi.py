@@ -1,13 +1,16 @@
 """The native MDSI kernels against the PyTorch path in float64."""
 
+import contextlib
 import math
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
 
 import frame_analytics as fa
 from frame_analytics import _iqa_native
+from frame_analytics import functional as _fn
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -26,7 +29,8 @@ def kernel_calls(monkeypatch):
 
     def counted(t, name, sig, *args):
         call(t, name, sig, *args)
-        seen.append(name)
+        if args[0] is not None:                # not the scratch size query
+            seen.append(name)
 
     monkeypatch.setattr(_iqa_native, "call", counted)
     return seen
@@ -51,8 +55,13 @@ def L(x):
 
 
 def ref(x, y, **kw):
-    with _iqa_native.disabled():
-        return fa.mdsi(x, y, dtype=torch.float64, **kw)
+    on = _fn._COMPILE_ENABLED
+    fa.set_compile_enabled(False)      # the same numbers without the compile time
+    try:
+        with _iqa_native.disabled():
+            return fa.mdsi(x, y, dtype=torch.float64, **kw)
+    finally:
+        fa.set_compile_enabled(on)
 
 
 def check(x, y, tol=5e-8, **kw):
@@ -147,11 +156,54 @@ def test_reductions(dev):
     assert fa.mdsi(x[0], y[0], data_range=1.0) == each[0]
 
 
-def test_non_finite(dev):
-    x, y = images((2, 3, 40, 50), 10, torch.float32, dev)
-    x[1, 0, 20, 20] = math.nan
-    out = fa.mdsi(x, y, data_range=1.0, reduction="none")
-    assert out[0].isfinite() and out[1].isnan()
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("hw", [(40, 50), (65, 131), (400, 411), (641, 645)])
+def test_non_finite(dev, value, hw):
+    """In either image or in both, wherever it sits: finite only where PyTorch is."""
+    h, w = hw
+    spots = [(0, 0), (0, w - 1), (h - 1, 0), (h - 1, w - 1), (h // 2, w // 2), (31, 32)]
+    x0, y0 = images((1, 3, h, w), 10, torch.float32, dev)
+    options = ({}, dict(rho=2.0), dict(q=0.5), dict(q=0.3, rho=0.5))
+    for where in ("x", "y", "xy"):
+        x, y = x0.repeat(len(spots) + 1, 1, 1, 1), y0.repeat(len(spots) + 1, 1, 1, 1)
+        for i, (r, c) in enumerate(spots):
+            for t, name in ((x, "x"), (y, "y")):
+                if name in where:
+                    t[i, 1, r, c] = value
+        for kw in options:
+            out = fa.mdsi(x, y, data_range=1.0, reduction="none", **kw)
+            assert torch.equal(out.isnan(), ref(x, y, data_range=1.0, reduction="none", **kw).isnan()), (
+                where, kw, out)
+            assert out[0].isnan() and out[-1].isfinite()
+
+
+@pytest.mark.parametrize("gain", [4e3, 65535.0, 1e8, 1e14])
+def test_far_out_of_range(dev, kernel_calls, gain):
+    """Float samples far above the data range do not overflow the kernel."""
+    x, y = images((1, 3, 90, 110), 13, torch.float32, dev)
+    check(x * gain, y * gain, tol=2e-7)
+    assert kernel_calls
+
+
+def test_near_match(dev, kernel_calls):
+    """1 - G^q keeps its digits when the images differ in the fifth decimal."""
+    x, y = images((1, 3, 120, 131), 14, torch.float64)
+    y = x + 1e-4 * (y - x)
+    x, y = x.to(dev, torch.float32), y.to(dev, torch.float32)
+    for kw in (dict(), dict(q=0.5), dict(q=0.3, rho=0.5), dict(q=1.0)):
+        check(x, y, tol=5e-6, **kw)
+    assert len(kernel_calls) == 4
+
+
+def test_rho_range(dev, kernel_calls):
+    """Powers float32 cannot hold go to the PyTorch path."""
+    x, y = images((1, 3, 60, 70), 15, torch.float32, dev)
+    y = x + 1e-2 * (y - x)
+    for rho in (8.0, 20.0, 1e-3):
+        check(x, y, tol=1e-3, rho=rho)
+    assert not kernel_calls
+    check(x, y, tol=1e-6, rho=2.0)
+    assert kernel_calls
 
 
 def test_pytorch_path_stays(dev, kernel_calls):
@@ -166,6 +218,39 @@ def test_pytorch_path_stays(dev, kernel_calls):
     with torch.no_grad():
         fa.mdsi(x, y.clone().requires_grad_(), data_range=1.0)
     assert kernel_calls
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32], ids=["u8", "f32"])
+def test_graph_capture(dev, kernel_calls, dtype):
+    if dev == "cpu":
+        pytest.skip("CUDA only")
+    shape = (1, 3, 1030, 1024)
+    sm = fa.StreamingMetrics(shape, dtype=dtype, metrics=("mdsi",))
+    assert sm._graph is not None and set(kernel_calls) == {"mdsi"}
+    for seed in range(3):
+        x, y = images(shape, seed, dtype)
+        torch.full((1 << 20,), math.nan, device="cuda")      # reuses whatever was freed
+        want = fa.mdsi(x.cuda(), y.cuda(), data_range=L(x))
+        assert float(sm.update(x, y)["mdsi"]) == float(want)
+
+
+def test_threads(dev):
+    """Concurrent calls with different shapes, dtypes and options, each on its
+    own stream."""
+    jobs = []
+    for i, kw in enumerate((dict(), dict(alpha=0.3), dict(rho=2.0), dict(q=0.5))):
+        x, y = images((1 + i % 2, 3, 100 + 140 * i, 411), i, (torch.uint8, torch.float32)[i % 2], dev)
+        kw = dict(kw, data_range=L(x), reduction="none")
+        jobs.append((x, y, kw, fa.mdsi(x, y, **kw)))
+
+    def work(t):
+        with torch.cuda.stream(torch.cuda.Stream()) if dev == "cuda" else contextlib.nullcontext():
+            got = [(fa.mdsi(x, y, **kw), want)
+                   for x, y, kw, want in (jobs[(t + k) % 4] for k in range(40))]
+            return all(torch.equal(a, b) for a, b in got)
+
+    with ThreadPoolExecutor(4) as ex:
+        assert all(ex.map(work, range(4)))
 
 
 def test_declined_falls_back(dev, monkeypatch):

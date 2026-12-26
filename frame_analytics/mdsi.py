@@ -9,10 +9,10 @@ with complex fractional powers and float64 accumulation.
 
 MDSI is a *distortion*: 0 for identical inputs, larger for worse quality.
 
-Scoring without a gradient in float32 (``combination="sum"``, ``q <= 1``) runs
-the native kernels of ``csrc/iqa/mdsi.{cu,cpp}``. The PyTorch code is their
-reference and serves gradients, float64, :func:`gcs_map`, the remaining options
-and machines without a compiler.
+Scoring without a gradient in float32 (``combination="sum"``, ``q <= 1``,
+``0.1 <= rho <= 2``) runs the native kernels of ``csrc/iqa/mdsi.{cu,cpp}``. The
+PyTorch code is their reference and serves gradients, float64, :func:`gcs_map`,
+the remaining options and machines without a compiler.
 """
 
 from __future__ import annotations
@@ -335,6 +335,11 @@ class _Args(ctypes.Structure):
                 + [(f, ctypes.c_int32) for f in ("dtype", "n", "c", "h", "w", "k", "sobel")])
 
 
+# The kernels raise deviations to the power rho in float32, the PyTorch path in
+# float64: a larger rho underflows on near-identical images, and a smaller one
+# magnifies the rounding by o / rho.
+_NATIVE_RHO = (0.1, 2.0)
+
 _plans: dict = {}        # (device type, shape, options) -> (_Args, address, scratch bytes)
 
 
@@ -425,7 +430,8 @@ def _fused_sum(x, y, data_range, c1, c2, c3, alpha, rho, q, o, gradient,
             f"MDSI needs 1- or 3-channel input, got {x4.shape[1]} channels")
     wdt = _fn._work_dtype(x4, dtype)
     grey, lum = x4.shape[1] == 1, luma not in (None, False)
-    if 0.0 < q <= 1.0 and not (grey and lum) and _iqa_native.usable(x4, y4, wdt):
+    if (0.0 < q <= 1.0 and _NATIVE_RHO[0] <= rho <= _NATIVE_RHO[1] and not (grey and lum)
+            and _iqa_native.usable(x4, y4, wdt)):
         # one channel stands for three equal ones
         nx, ny = _fn._apply_luma(x4, y4, _fn._resolve_luma(luma), L, wdt) if lum else (x4, y4)
         try:

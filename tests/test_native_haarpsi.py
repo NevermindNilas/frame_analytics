@@ -1,13 +1,16 @@
 """The native HaarPSI kernels against the PyTorch path in float64."""
 
+import contextlib
 import math
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
 
 import frame_analytics as fa
 from frame_analytics import _iqa_native
+from frame_analytics import functional as _fn
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -26,7 +29,8 @@ def kernel_calls(monkeypatch):
 
     def counted(t, name, sig, *args):
         call(t, name, sig, *args)
-        seen.append(name)
+        if args[0] is not None:                # not the scratch size query
+            seen.append(name)
 
     monkeypatch.setattr(_iqa_native, "call", counted)
     return seen
@@ -51,14 +55,19 @@ def L(x):
 
 
 def ref(x, y, **kw):
-    with _iqa_native.disabled():
-        return fa.haarpsi(x, y, dtype=torch.float64, **kw)
+    on = _fn._COMPILE_ENABLED
+    fa.set_compile_enabled(False)      # the same numbers without the compile time
+    try:
+        with _iqa_native.disabled():
+            return fa.haarpsi(x, y, dtype=torch.float64, **kw)
+    finally:
+        fa.set_compile_enabled(on)
 
 
-def check(x, y, **kw):
+def check(x, y, tol=None, **kw):
     # a handful of samples does not average float32 rounding out (the PyTorch
     # float32 path is off by up to 3.3e-7 on these)
-    tol = 1e-7 if x[0, 0].numel() > 2000 else 6e-7
+    tol = tol or (1e-7 if x[0, 0].numel() > 2000 else 6e-7)
     kw = dict(dict(data_range=L(x), reduction="none"), **kw)
     out, want = fa.haarpsi(x, y, **kw), ref(x, y, **kw)
     assert out.shape == want.shape and out.dtype == want.dtype == torch.float64
@@ -145,11 +154,49 @@ def test_reductions(dev):
     assert fa.haarpsi(x[0], y[0], data_range=1.0) == each[0]
 
 
-def test_non_finite(dev):
-    x, y = images((2, 3, 40, 50), 10, torch.float32, dev)
-    x[1, 0, 20, 20] = math.nan
-    out = fa.haarpsi(x, y, data_range=1.0, reduction="none")
-    assert out[0].isfinite() and out[1].isnan()
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("hw", [(40, 50), (65, 131)])
+def test_non_finite(dev, value, hw):
+    """In either image or in both, wherever it sits: finite only where PyTorch is."""
+    h, w = hw
+    spots = [(0, 0), (0, w - 1), (h - 1, 0), (h - 1, w - 1), (h // 2, w // 2), (31, 32)]
+    x0, y0 = images((1, 3, h, w), 10, torch.float32, dev)
+    for where in ("x", "y", "xy"):
+        x, y = x0.repeat(len(spots) + 1, 1, 1, 1), y0.repeat(len(spots) + 1, 1, 1, 1)
+        for i, (r, c) in enumerate(spots):
+            for t, name in ((x, "x"), (y, "y")):
+                if name in where:
+                    t[i, 1, r, c] = value
+        for kw in ({}, dict(subsample=False)):
+            out = fa.haarpsi(x, y, data_range=1.0, reduction="none", **kw)
+            assert torch.equal(out.isnan(), ref(x, y, data_range=1.0, reduction="none", **kw).isnan()), (
+                where, kw, out)
+            assert out[0].isnan() and out[-1].isfinite()
+
+
+@pytest.mark.parametrize("gain", [1e4, 1e8, 1e14])
+def test_far_out_of_range(dev, kernel_calls, gain):
+    """Float samples far above the data range do not overflow the kernel."""
+    x, y = images((1, 3, 90, 110), 13, torch.float32, dev)
+    check(x * gain, y * gain, tol=2e-7)
+    assert kernel_calls
+
+
+def test_infinite_data_range(dev):
+    """Scales every sample to zero: a perfect score, not 0 / 0."""
+    for dtype in (torch.uint8, torch.float32):
+        check(*images((1, 3, 40, 50), 15, dtype, dev), data_range=math.inf)
+
+
+def test_large_alpha(dev, kernel_calls):
+    """The logistic's terms stay in range at full contrast and beyond it."""
+    x = (images((1, 3, 64, 64), 14)[0] > 0.6).to(dev)
+    for a in (17.0, 24.0):
+        for t in (x.byte() * 255, x.float()):
+            for sub in (True, False):
+                check(t, t.max() - t, tol=1e-6, alpha=a, subsample=sub)
+        check(x * 1e5, (~x) * 1e5, tol=1e-6, data_range=1.0, alpha=a)
+    assert len(kernel_calls) == 10
 
 
 def test_pytorch_path_stays(dev, kernel_calls):
@@ -164,6 +211,39 @@ def test_pytorch_path_stays(dev, kernel_calls):
     with torch.no_grad():
         fa.haarpsi(x, y.clone().requires_grad_(), data_range=1.0)
     assert kernel_calls
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32], ids=["u8", "f32"])
+def test_graph_capture(dev, kernel_calls, dtype):
+    if dev == "cpu":
+        pytest.skip("CUDA only")
+    shape = (1, 3, 130, 201)
+    sm = fa.StreamingMetrics(shape, dtype=dtype, metrics=("haarpsi",))
+    assert sm._graph is not None and set(kernel_calls) == {"haarpsi"}
+    for seed in range(3):
+        x, y = images(shape, seed, dtype)
+        torch.full((1 << 20,), math.nan, device="cuda")      # reuses whatever was freed
+        want = fa.haarpsi(x.cuda(), y.cuda(), data_range=L(x))
+        assert float(sm.update(x, y)["haarpsi"]) == float(want)
+
+
+def test_threads(dev):
+    """Concurrent calls with different shapes, dtypes and options, each on its
+    own stream."""
+    jobs = []
+    for i, kw in enumerate((dict(), dict(C=5.0), dict(subsample=False), dict(alpha=2.0))):
+        x, y = images((1 + i % 2, 3, 100 + 40 * i, 211), i, (torch.uint8, torch.float32)[i % 2], dev)
+        kw = dict(kw, data_range=L(x), reduction="none")
+        jobs.append((x, y, kw, fa.haarpsi(x, y, **kw)))
+
+    def work(t):
+        with torch.cuda.stream(torch.cuda.Stream()) if dev == "cuda" else contextlib.nullcontext():
+            got = [(fa.haarpsi(x, y, **kw), want)
+                   for x, y, kw, want in (jobs[(t + k) % 4] for k in range(40))]
+            return all(torch.equal(a, b) for a, b in got)
+
+    with ThreadPoolExecutor(4) as ex:
+        assert all(ex.map(work, range(4)))
 
 
 def test_declined_falls_back(dev, monkeypatch):
