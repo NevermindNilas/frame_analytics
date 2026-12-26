@@ -32,14 +32,14 @@ typedef FftFixed<16, 16> FFT;
 struct Args {
   Shape s;
   float q[3][4];             // input channels -> r, g, b in 0 ... 1
-  int h, w;
+  int f, h, w;
   // tables, see _plan in vsi.py
   const float *lg, *centre, *cell_y, *cell_x, *dec_y, *dec_x;
   const float2* roots;
   int* counters;             // ticket, steps done, pool blocks done per pair
   unsigned int *ab_ext, *map_ext;   // [image][A, B][2], [image][2]
   float *planes, *lab, *map, *part; // lab: [image][L, A, B][256][256]
-  float2 *X, *Y;             // [pair][line][kx + 64][ky], [pair][line][y][kx + 64]
+  float2 *X, *Y;             // [pair][line][kx + 64][y]
   double* out;
 };
 
@@ -211,7 +211,7 @@ __device__ __forceinline__ void columns_task(int n, int task, const Args& a, con
     return k < KX ? V[l * KX + k] : float2{0.0f, 0.0f};
   }, [&](int l, int i, float2 v) {
     const int k = 2 * task + l / LINES;
-    if (k < KX) a.Y[((static_cast<long>(n) * LINES + l % LINES) * S + i) * KX + k] = v;
+    if (k < KX) a.Y[((static_cast<long>(n) * LINES + l % LINES) * KX + k) * S + i] = v;
   });
 }
 
@@ -255,7 +255,7 @@ __device__ __forceinline__ void saliency_task(int n, int task, const Args& a, co
   const FftPlan none{};
   FFT::run<true, L>(none, tw, S1, S2, [&](int l, int i) {
     const int k = (i + B) & (S - 1), y = y0 + l / LINES;
-    return k < KX && y < S ? a.Y[((static_cast<long>(n) * LINES + l % LINES) * S + y) * KX + k] : float2{0.0f, 0.0f};
+    return k < KX && y < S ? a.Y[((static_cast<long>(n) * LINES + l % LINES) * KX + k) * S + y] : float2{0.0f, 0.0f};
   }, KeepInShared{});
   float v[2][R];
 #pragma unroll
@@ -305,7 +305,7 @@ __device__ __forceinline__ void saliency_task(int n, int task, const Args& a, co
 // All blocks of the usual sizes run at once, and all loads of a block are in
 // flight together: the latency of memory is paid once.
 constexpr int BW = 32, BH = 16, SW = BW + 2, SH = BH + 2, ROUNDS = BW * BH / THREADS;
-constexpr int MH = BH + 4, MW = BW + 4;      // saliency nodes under a tile, unless the picture is small
+constexpr int MH = 24, MW = 39;              // saliency nodes under a tile, unless the picture is small
 
 struct PoolShared {
   float ys[2 * SH * SW];
@@ -323,15 +323,16 @@ __global__ void __launch_bounds__(THREADS) pool_kernel(Args a) {
   const long px = static_cast<long>(h) * w;
   const float* pl = a.planes + 2L * n * 3 * px;
   const float* map = a.map + 2L * n * S * S;
-  // where the decimated saliency comes from: first node, four weights
-  const int m0 = static_cast<int>(a.dec_y[5 * y0]), l0 = static_cast<int>(a.dec_x[5 * x0]);
-  const int mh = static_cast<int>(a.dec_y[5 * (min(y0 + BH, h) - 1)]) + 4 - m0;
-  const int mw = static_cast<int>(a.dec_x[5 * (min(x0 + BW, w) - 1)]) + 4 - l0;
-  const int cells = mh * mw;
-  const bool small = mh > MH || mw > MW;
+  // the patch does for 203 x 239 decimated samples and more; the nodes under a
+  // smaller picture's tile are read as needed
+  const bool small = (BH - 1) * S > (MH - 5) * h || (BW - 1) * S > (MW - 5) * w;
+  // first row and column of the patch, as in _axis_tables of vsi.py
+  const auto first_node = [](int o, int in) { return min(max((2 * o + 1) * S - in, 0) / (2 * in), S - 4); };
+  const int m0 = first_node(y0 * a.f, a.s.h), l0 = first_node(x0 * a.f, a.s.w);
 
   // every load of the tile, then every store
-  constexpr int HALO = (2 * SH * SW + THREADS - 1) / THREADS, PATCH = (2 * MH * MW + THREADS - 1) / THREADS;
+  constexpr int HALO = (2 * SH * SW + THREADS - 1) / THREADS, CELLS = MH * MW;
+  constexpr int PATCH = (2 * CELLS + THREADS - 1) / THREADS;
   float v[HALO], u[PATCH], c[ROUNDS][4], wx[5], wy[ROUNDS][5], mn[2], rng[2];
 #pragma unroll
   for (int j = 0; j < HALO; ++j) {
@@ -342,8 +343,8 @@ __global__ void __launch_bounds__(THREADS) pool_kernel(Args a) {
   }
 #pragma unroll
   for (int j = 0; j < PATCH; ++j) {
-    const int e = tid + j * THREADS, im = e >= cells, i = e - im * cells;
-    u[j] = i < cells && !small ? map[(im * S + m0 + i / mw) * S + l0 + i % mw] : 0.0f;
+    const int e = tid + j * THREADS, im = e >= CELLS, i = e - im * CELLS;
+    u[j] = i < CELLS && !small ? map[(im * S + min(m0 + i / MW, S - 1)) * S + min(l0 + i % MW, S - 1)] : 0.0f;
   }
 #pragma unroll
   for (int j = 0; j < ROUNDS; ++j) {
@@ -366,14 +367,14 @@ __global__ void __launch_bounds__(THREADS) pool_kernel(Args a) {
 #pragma unroll
   for (int j = 0; j < HALO; ++j) if (tid + j * THREADS < 2 * SH * SW) sm.ys[tid + j * THREADS] = v[j];
 #pragma unroll
-  for (int j = 0; j < PATCH; ++j) if (tid + j * THREADS < 2 * cells) sm.patch[tid + j * THREADS] = u[j];
+  for (int j = 0; j < PATCH; ++j) if (tid + j * THREADS < 2 * CELLS) sm.patch[tid + j * THREADS] = u[j];
 #pragma unroll
   for (int im = 0; im < 2; ++im) rng[im] = 1.0f / ((rng[im] - mn[im]) + EPS);
   __syncthreads();
   if (!small)
-    for (int e = tid; e < 2 * mh * BW; e += THREADS) {
-      const int im = e >= mh * BW, i = e - im * mh * BW;
-      const float* row = sm.patch + im * cells + i / BW * mw + static_cast<int>(wx[0]) - l0;
+    for (int e = tid; e < 2 * MH * BW; e += THREADS) {    // the same column every time
+      const int im = e >= MH * BW, i = e - im * MH * BW;
+      const float* row = sm.patch + im * CELLS + i / BW * MW + static_cast<int>(wx[0]) - l0;
       sm.mid[im][i] = wx[1] * row[0] + wx[2] * row[1] + (wx[3] * row[2] + wx[4] * row[3]);
     }
   __syncthreads();
@@ -463,6 +464,7 @@ FA_API int fa_iqa_cuda_vsi(const void* x, const void* y, int dtype, int N, int C
   if (H > (1 << 21) || W > (1 << 21) || N > 16383) return FA_E_SHAPE;
   const int I = 2 * N;
   Args a{};
+  a.f = f;
   a.h = H / f;
   a.w = W / f;
   const long px = static_cast<long>(a.h) * a.w;

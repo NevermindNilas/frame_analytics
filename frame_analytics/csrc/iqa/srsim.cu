@@ -226,8 +226,8 @@ __device__ __forceinline__ void lines_task(int im, int task, const float2* __res
 constexpr int BLUR_W = 32, BLUR_H = 8;
 
 __device__ __forceinline__ void blur_task(int im, int task, const float* __restrict__ rows,
-                                          const Dims& d, const float* win, float* __restrict__ sal, unsigned int* __restrict__ extrema,
-                                          unsigned int* smem) {
+                                          const Dims& d, const float* win, float* __restrict__ sal,
+                                          unsigned int* __restrict__ extrema, unsigned int* smem) {
   const int w1 = d.ws + 1, across = (d.ws + BLUR_W) / BLUR_W, tid = threadIdx.x;
   const int y = task / across * BLUR_H + tid / BLUR_W, x = task % across * BLUR_W + tid % BLUR_W;
   Extrema ext[1];
@@ -252,7 +252,7 @@ __device__ __forceinline__ void blur_task(int im, int task, const float* __restr
 // flight together: the latency of memory is paid once.
 constexpr int BW = 32, BH = 16, SW = BW + 2, SH = BH + 2;
 constexpr int THREADS = 256, ROUNDS = BW * BH / THREADS;
-constexpr int MH = BH + 4, MW = BW + 4;      // saliency samples under a tile, at most
+constexpr int MH = 10, MW = 14;              // saliency samples under a tile, see patch_fits
 
 struct PoolShared {
   float ys[2 * SH * SW];
@@ -261,6 +261,11 @@ struct PoolShared {
   float2 sums[2 * 32];
   int flag;
 };
+
+// Do `held` samples of a map of m reach under any `tile` of its resize to n?
+__host__ inline bool patch_fits(int held, int tile, int m, int n) {
+  return static_cast<long>((n < tile ? n : tile) - 1) * m <= static_cast<long>(held - 5) * n;
+}
 
 template <int P>
 __global__ void __launch_bounds__(THREADS)
@@ -273,15 +278,12 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ sal,
   const int x0 = task % across * BW, y0 = task / across * BH;
   const long px = d.px();
   const float* pl = planes + 2L * n * P * px;
-  const int m0 = resize_taps(y0, h1, d.h, d.ih, d.cubic).i - 1;
-  const int mh = resize_taps(min(y0 + BH, d.h) - 1, h1, d.h, d.ih, d.cubic).i + 3 - m0;
+  const int m0 = resize_taps(y0, h1, d.h, d.ih, d.cubic).i - 1;    // first row and column of the patch
   const int l0 = resize_taps(x0, w1, d.w, d.iw, d.cubic).i - 1;
-  const int mw = resize_taps(min(x0 + BW, d.w) - 1, w1, d.w, d.iw, d.cubic).i + 3 - l0;
-
-  const int cells = mh * mw;
 
   // every load of the tile, then every store
-  constexpr int HALO = (2 * SH * SW + THREADS - 1) / THREADS, PATCH = (2 * MH * MW + THREADS - 1) / THREADS;
+  constexpr int HALO = (2 * SH * SW + THREADS - 1) / THREADS, CELLS = MH * MW;
+  constexpr int PATCH = (2 * CELLS + THREADS - 1) / THREADS;
   float v[HALO], u[PATCH], c[ROUNDS][4], mn[2], inv[2];
 #pragma unroll
   for (int j = 0; j < HALO; ++j) {           // luma, edges repeated
@@ -291,9 +293,9 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ sal,
   }
 #pragma unroll
   for (int j = 0; j < PATCH; ++j) {
-    const int e = tid + j * THREADS, side = e >= cells, i = e - side * cells;
-    const int my = clampi(m0 + i / mw, h1), mx = clampi(l0 + i % mw, w1);
-    u[j] = i < cells ? sal[(static_cast<long>(2 * n + side) * h1 + my) * w1 + mx] : 0.0f;
+    const int e = tid + j * THREADS, side = e >= CELLS, i = e - side * CELLS;
+    const int my = clampi(m0 + i / MW, h1), mx = clampi(l0 + i % MW, w1);
+    u[j] = i < CELLS ? sal[(static_cast<long>(2 * n + side) * h1 + my) * w1 + mx] : 0.0f;
   }
   if (P == 3)
 #pragma unroll
@@ -313,18 +315,17 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ sal,
 #pragma unroll
   for (int j = 0; j < HALO; ++j) if (tid + j * THREADS < 2 * SH * SW) sm.ys[tid + j * THREADS] = v[j];
 #pragma unroll
-  for (int j = 0; j < PATCH; ++j) if (tid + j * THREADS < 2 * cells) sm.patch[tid + j * THREADS] = u[j];
+  for (int j = 0; j < PATCH; ++j) if (tid + j * THREADS < 2 * CELLS) sm.patch[tid + j * THREADS] = u[j];
 #pragma unroll
   for (int side = 0; side < 2; ++side) inv[side] = 1.0f / fmaxf(inv[side] - mn[side], 1e-12f);
   __syncthreads();
-  for (int e = tid; e < 2 * mh * BW; e += THREADS) {
-    const int side = e >= mh * BW, i = e - side * mh * BW, x = x0 + i % BW;
-    if (x >= d.w) continue;
-    const Taps t = resize_taps(x, w1, d.w, d.iw, d.cubic);
-    const float* row = sm.patch + side * cells + i / BW * mw + t.i - 1 - l0;
+  const Taps tx = resize_taps(min(x0 + tid % BW, d.w - 1), w1, d.w, d.iw, d.cubic);
+  for (int e = tid; e < 2 * MH * BW; e += THREADS) {      // the same column every time
+    const int side = e >= MH * BW, i = e - side * MH * BW;
+    const float* row = sm.patch + side * CELLS + i / BW * MW + tx.i - 1 - l0;
     float r = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) r = fmaf(t.w[k], (row[k] - mn[side]) * inv[side], r);
+    for (int k = 0; k < 4; ++k) r = fmaf(tx.w[k], (row[k] - mn[side]) * inv[side], r);
     sm.mid[side][i] = r;
   }
   __syncthreads();
@@ -444,7 +445,8 @@ FA_API int fa_iqa_cuda_srsim(const void* x, const void* y, int dtype, int N, int
   d.cubic = cubic;
   // (one pixel: PyTorch pairs a 2 x 2 saliency map with it)
   if ((d.h == 1 && d.w == 1) || hs > d.h || ws > d.w || d.px() > (1 << 30)
-      || d.h > 16384 || d.w > 16384) return FA_E_SHAPE;
+      || d.h > 16384 || d.w > 16384 || !patch_fits(MH, BH, hs + 1, d.h) || !patch_fits(MW, BW, ws + 1, d.w))
+    return FA_E_SHAPE;
   const FftPlan ph = fft_plan(hs), pw = fft_plan(ws);
   if (ph.stages < 0 || pw.stages < 0 || 2 * N > 16383) return FA_E_SHAPE;
   const int I = 2 * N, P = lambda >= 0.0 && C == 3 ? 3 : 1;
