@@ -37,8 +37,8 @@ OPTIONS = {
     "nlpd": [dict(scales=3)],
     "fsim": [], "fsimc": [], "srsim": [], "srsimc": [], "vsi": [],
     "mdsi": [], "haarpsi": [], "adm_like": [dict(wavelet="db2_like")],
-    "psnr_hvs": [], "psnr_hvs_m": [], "ciede2000": [],
-    "scielab": [dict(ppd=60)], "flip": [dict(ppd=40)], "lpips": [],
+    "psnr_hvs": [], "psnr_hvs_m": [], "ciede2000": [dict(kL=2.0, kC=0.5)],
+    "scielab": [dict(ppd=60), dict(ppd=40)], "flip": [dict(ppd=40), dict(ppd=120, exposure=0.5)], "lpips": [],
     "ssimulacra2": [], "butteraugli": [dict(pnorm=3), dict(intensity_target=250.0)],
     "cvvdp": [dict(display="standard_fhd")],
 }
