@@ -32,12 +32,18 @@ parameters.  Two things to know when comparing:
   the one plane into all three *opponent* channels, i.e. scores it as if it
   were also strongly coloured, and so reports something else.
 
+Forward scoring in float32 runs in fused native kernels (``csrc/iqa/cvvdp.cu``,
+``csrc/iqa/cvvdp.cpp``), images and clips alike.  The PyTorch code below is the
+same metric: it does gradients and float64, and is what the kernels are tested
+against.
+
 The parameters, sensitivity table and display models in ``weights/cvvdp`` are
 upstream's, unmodified (MIT, ``weights/LICENSE.cvvdp``).
 """
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 from functools import lru_cache
@@ -47,6 +53,7 @@ from typing import List, NamedTuple, Optional, Tuple, Union
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from ._metric_utils import _no_autocast, per_image_pair
 from .butteraugli import _compiled_copy, _mirror2
 from .functional import _prep, _separable_conv, _work_dtype
@@ -486,6 +493,126 @@ def _score_bands(test: torch.Tensor, ref: torch.Tensor, ppd: float) -> torch.Ten
 
 
 # --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/cvvdp.cu, csrc/iqa/cvvdp.cpp
+# --------------------------------------------------------------------------- #
+
+_EOTF_CODE = {"linear": 0, "sRGB": 1, "PQ": 2, "HLG": 3}       # else a gamma: 4
+_IN_DKL = 5                 # no code values: what the display model made of them
+_SIG = "ppi iiii lll i ppp ip pp iii p"
+
+
+@lru_cache(maxsize=64)
+def _native_params(d: CVVDPDisplay, inv_l: float, dkl: bool = False, past_dkl: bool = False):
+    """``CvParams`` of ``csrc/iqa/cvvdp_params.h``."""
+    p = _json("cvvdp_parameters")
+    eotf = _EOTF_CODE.get(d.eotf, 4)
+    v = [c for row in d.rgb_to_dkl for c in row]
+    v += [inv_l, _IN_DKL if dkl else eotf, _IN_DKL if dkl or past_dkl else eotf,
+          float(d.eotf) if eotf == 4 else d.hlg_gamma - 1.0,
+          d.exposure, d.peak, d.peak - d.black, d.black + d.reflected,
+          max(0.005, d.black), d.reflected]
+    v += _luminance_axis()
+    v += p["mask_q"] + [2.0 ** x for x in p["xcm_weights"]]
+    v += _mask_constants()
+    v += _BLUR_TAPS[_BLUR_R:]
+    v += p["baseband_weight"] + [1.0, p["ch_chrom_w"], p["ch_chrom_w"], p["ch_trans_w"]]
+    v += [p["image_int"], p["jod_a"], p["jod_exp"]]
+    return (ctypes.c_double * len(v))(*v)
+
+
+def _native_csf(freqs: Tuple[float, ...], nch: int, device) -> torch.Tensor:
+    """``(bands, 32, nch, 2)``: log2 of sensitivity times channel gain times
+    band multiplier at each luminance node, and the step to the next node."""
+    def build():
+        t = _sensitivity_tables(freqs, torch.device("cpu"), torch.float64)[:, :nch].clone()
+        last = len(freqs) - 1
+        for c in range(nch):
+            t[:last, c] += math.log(_CH_GAIN[c])
+        t[1:last] += math.log(2.0)
+        t = (t / math.log(2.0)).transpose(1, 2)
+        step = torch.cat([t[:, 1:] - t[:, :-1], torch.zeros_like(t[:, :1])], dim=1)
+        return torch.stack([t, step], dim=-1).float().contiguous().to(device)
+    return _cached(("ncsf", freqs, nch, device), build)
+
+
+def _native_lut(d: CVVDPDisplay, inv_l: float, device) -> torch.Tensor:
+    """uint8 code -> cd/m^2, or for HLG, whose OOTF mixes the channels, -> scene light."""
+    def build():
+        v = torch.arange(256, dtype=torch.float64) * inv_l
+        if d.eotf == "HLG":
+            a = 0.17883277
+            b, c = 1.0 - 4.0 * a, 0.5 - a * math.log(4.0 * a)
+            v = v.clamp(0.0, 1.0)
+            t = torch.where(v <= 0.5, v * v / 3.0, (torch.exp((v - c) / a) + b) / 12.0)
+        else:
+            t = _emit(v, d)
+        return t.float().to(device)
+    return _cached(("nlut", d, inv_l, device), build)
+
+
+@lru_cache(maxsize=16)
+def _native_taps(fps: float):
+    f = _temporal_filters(fps)
+    return (ctypes.c_double * (4 * len(f[0])))(*[f[c][i] for i in range(len(f[0]))
+                                                 for c in range(4)])
+
+
+def _kept_as_dkl(t: torch.Tensor) -> bool:
+    """Does a stream keep frames like ``t`` as DKL? On the CPU the display model
+    of a dozen past frames would cost more than all the rest of a new one; DKL
+    takes no more memory than float32 RGB."""
+    return t.is_cpu and t.dtype is torch.float32 and t.shape[1] == 3
+
+
+def _native(x4, y4, L: float, d: CVVDPDisplay, fps: Optional[float] = None,
+            past=None, dkl: bool = False) -> torch.Tensor:
+    """``x4`` the reference. Images: each one's JOD ``(N,)``. A clip (``fps``):
+    each frame's pooled difference ``(N,)``, for :func:`_jod` or
+    :func:`_clip_jod`. ``past``, the frames before ``x4[0]``:
+    ``(ref ring, test ring, oldest slot, frames present)``. ``dkl``: the pair
+    comes out of a :func:`_kept_as_dkl` ring."""
+    x4, y4, code, (n, c, h, w), strides = _iqa_native.pair(x4, y4)
+    dev, inv_l = x4.device, 1.0 / L
+    freqs = _levels(h, w, d.ppd)
+    d = d._replace(name="", ppd=0.0)
+    lut = _native_lut(d, inv_l, dev) if code == 0 else None
+    csf = _native_csf(freqs, 3 if fps is None else 4, dev)
+    taps = None if fps is None else _native_taps(fps)
+    rx, ry, at, have = past or (None, None, 0, 0)
+    params = _native_params(d, inv_l, dkl, rx is not None and _kept_as_dkl(rx))
+    out = torch.empty(n, dtype=torch.float64, device=dev)
+    args = (x4, y4, code, n, c, h, w, *strides, len(freqs) - 1,
+            ctypes.addressof(params), csf, lut,
+            0 if taps is None else len(taps) // 4,
+            None if taps is None else ctypes.addressof(taps),
+            rx, ry, 1 if rx is None else rx.shape[0], at, have, out)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "cvvdp", _SIG, *args)
+    return out
+
+
+def _native_keep(x4, y4, L: float, d: CVVDPDisplay, rx, ry, at: int) -> None:
+    """Write the last frames of ``x4``, ``y4`` to the rings; ``at``, how many
+    frames of the clip came before ``x4[0]``."""
+    cap, n = rx.shape[0], x4.shape[0]
+    if not x4.is_cuda:
+        x4, y4, _, (n, c, h, w), (_, sc, sh) = _iqa_native.pair(x4, y4)
+        params = _native_params(d._replace(name="", ppd=0.0), 1.0 / L) if _kept_as_dkl(x4) else None
+        for i in range(max(0, n - cap), n):
+            _iqa_native.call(x4, "cvvdp_keep", "pppp ii iii ll p", x4[i], y4[i], rx, ry,
+                             (at + i) % cap, x4.element_size(), c, h, w, sc, sh,
+                             None if params is None else ctypes.addressof(params))
+        return
+    i = max(0, n - cap)
+    while i < n:
+        slot = (at + i) % cap
+        k = min(n - i, cap - slot)
+        rx[slot:slot + k].copy_(x4[i:i + k])
+        ry[slot:slot + k].copy_(y4[i:i + k])
+        i += k
+
+
+# --------------------------------------------------------------------------- #
 # pooling
 # --------------------------------------------------------------------------- #
 
@@ -558,9 +685,10 @@ def _clip_jod(q: torch.Tensor) -> torch.Tensor:
 class CVVDPState:
     """The part of a clip's score that carries over between frames.
 
-    ``push`` takes the next frames as DKL tensors; ``score()`` is the JOD of
-    everything pushed so far.  Holds the last ~250 ms of both clips on the
-    device: 24 bytes a pixel a frame, so 0.85 GB for 1080p60.
+    ``push`` takes the next frames as DKL tensors, ``push_codes`` as code
+    values; ``score()`` is the JOD of everything pushed so far.  Holds the last
+    ~250 ms of both clips on the device: as many bytes as they came in where the
+    native kernels run (uint8 1080p60: 0.2 GB), else as DKL, 24 a pixel a frame.
     """
 
     def __init__(self, fps: float, ppd: float):
@@ -570,12 +698,67 @@ class CVVDPState:
         self.reset()
 
     def reset(self) -> None:
-        self._ring: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._ring: Optional[Tuple[torch.Tensor, torch.Tensor]] = None   # DKL
+        self._codes: Optional[tuple] = None         # ref ring, test ring, data range, display
         self._q: List[torch.Tensor] = []
         self.frames = 0
 
     @torch.no_grad()
+    def push_codes(self, x4: torch.Tensor, y4: torch.Tensor, L: float, wdt,
+                   d: CVVDPDisplay) -> bool:
+        """The next frames, reference first, through the native kernel; False
+        (and nothing done) if they need the PyTorch path."""
+        if self._ring is not None or not _iqa_native.usable(x4, y4, wdt):
+            return False
+        cap = len(_native_taps(self.fps)) // 4 - 1
+        if self._codes is None:
+            rings = None, None
+        else:
+            *rings, L0, d0 = self._codes
+            self._check(rings[0], x4)
+            if (rings[0].dtype != x4.dtype or rings[0].shape[1] != x4.shape[1]
+                    or L0 != L or d0 != d):
+                return False
+        have = min(self.frames, cap)
+        try:
+            q = _native(x4, y4, L, d, self.fps, (*rings, (self.frames - have) % cap, have))
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("cvvdp", exc)
+            return False
+        if rings[0] is None:
+            with torch.inference_mode(False):       # written to by every later call
+                rings = [torch.empty((cap,) + tuple(x4.shape[1:]), device=x4.device,
+                                     dtype=x4.dtype) for _ in range(2)]
+            self._codes = (*rings, L, d)
+        _native_keep(x4, y4, L, d, *rings, self.frames)
+        self.frames += x4.shape[0]
+        self._q.append(q)
+        return True
+
+    @staticmethod
+    def _check(ring: torch.Tensor, new: torch.Tensor) -> None:
+        if ring.shape[-2:] != new.shape[-2:] or ring.device != new.device:
+            raise ValueError("frame size, device or dtype changed mid-clip; call reset()")
+
+    def _to_dkl_ring(self) -> None:
+        """Carry on in PyTorch from the frames the native kernel left."""
+        x, y, L, d = self._codes
+        cap, n = x.shape[0], x.shape[0] + 1
+        with torch.inference_mode(False):
+            ring = tuple(torch.empty((n, 3) + tuple(x.shape[2:]), device=x.device)
+                         for _ in range(2))
+        for j in range(max(0, self.frames - cap), self.frames):
+            k = j % cap
+            pair = x[k:k + 1], y[k:k + 1]
+            pair = pair[::-1] if _kept_as_dkl(x) else _prepare(*pair, d, L, torch.float32)
+            for r, new in zip(ring, pair):
+                (r[j % n:j % n + 1] if j else r).copy_(new)
+        self._ring, self._codes = ring, None
+
+    @torch.no_grad()
     def push(self, test: torch.Tensor, ref: torch.Tensor) -> None:
+        if self._codes is not None:
+            self._to_dkl_ring()
         taps = _ring_taps(self.fps, test.device, test.dtype)
         n = taps.shape[0]
         if self._ring is None:
@@ -583,9 +766,8 @@ class CVVDPState:
                 self._ring = tuple(torch.empty((n,) + tuple(test.shape[1:]),
                                                device=test.device, dtype=test.dtype)
                                    for _ in range(2))
-        r = self._ring[0]
-        if (r.shape[1:] != test.shape[1:] or r.device != test.device
-                or r.dtype != test.dtype):
+        self._check(self._ring[0], test)
+        if self._ring[0].dtype != test.dtype or self._ring[0].shape[1] != test.shape[1]:
             raise ValueError("frame size, device or dtype changed mid-clip; call reset()")
         # whole batches, then single frames: two shapes to compile, however the
         # caller cuts the clip
@@ -608,6 +790,9 @@ class CVVDPState:
     def per_frame(self) -> torch.Tensor:
         """Each frame's own JOD, ``(T,)``.  The clip's score is not their mean."""
         if self.frames == 1:                        # upstream scores it as an image
+            if self._codes is not None:
+                x, y, L, d = self._codes
+                return _native(x[:1], y[:1], L, d, dkl=_kept_as_dkl(x))
             return _image_jod(self._ring[0][:1], self._ring[1][:1], self.ppd)
         return _jod(torch.cat(self._q))
 
@@ -618,22 +803,26 @@ class CVVDPState:
         return self.per_frame()[0] if self.frames == 1 else _clip_jod(torch.cat(self._q))
 
 
-def _prepare(x, y, d: CVVDPDisplay, data_range, dtype, crop_border):
-    """Validated ``(test, reference)`` DKL tensors; ``x`` is the reference."""
+def _validate(x, y, data_range, dtype, crop_border):
+    """``(x4, y4, data range, compute dtype)``, cropped, still code values."""
     x4, y4, L, _ = _prep(x, y, None, crop_border, data_range)
     if not L > 0:
         raise ValueError(f"data_range must be > 0, got {L!r}")
     wdt = _work_dtype(x4, dtype)
     if wdt not in (torch.float32, torch.float64):
         raise ValueError(f"cvvdp needs a float32 or float64 compute dtype, got {wdt}")
-    c = x4.shape[1]
-    if c == 1:
-        x4, y4 = x4.expand(-1, 3, -1, -1), y4.expand(-1, 3, -1, -1)
-    elif c != 3:
-        raise ValueError(f"cvvdp needs 1- or 3-channel RGB, got {c} channels")
+    if x4.shape[1] not in (1, 3):
+        raise ValueError(f"cvvdp needs 1- or 3-channel RGB, got {x4.shape[1]} channels")
     if min(x4.shape[-2:]) < _MIN_SIDE:
         raise ValueError(f"cvvdp needs at least {_MIN_SIDE}x{_MIN_SIDE}, "
                          f"got {tuple(x4.shape[-2:])}")
+    return x4, y4, L, wdt
+
+
+def _prepare(x4, y4, d: CVVDPDisplay, L: float, wdt):
+    """``(test, reference)`` DKL tensors of a validated pair; ``x4`` is the reference."""
+    if x4.shape[1] == 1:
+        x4, y4 = x4.expand(-1, 3, -1, -1), y4.expand(-1, 3, -1, -1)
     cols = _dkl_columns(d, x4.device, wdt)
     fn = _to_dkl
     if x4.shape[0] * x4.shape[2] * x4.shape[3] >= _COMPILE_MIN_PX:
@@ -643,17 +832,24 @@ def _prepare(x, y, d: CVVDPDisplay, data_range, dtype, crop_border):
     return per_image_pair(lambda t: fn(t, 1.0 / L, d, cols, wdt), y4, x4)
 
 
-def _push_clip(st: CVVDPState, x, y, d: CVVDPDisplay, data_range, dtype, crop_border):
-    """Feed code values to ``st``, never the whole clip in float at once."""
+def _check_clip(x, y) -> None:
     if x.shape != y.shape:
         raise ValueError(f"shape mismatch: {tuple(x.shape)} vs {tuple(y.shape)}")
     if x.ndim != 4:
         raise ValueError(f"a clip is (N,C,H,W), got shape {tuple(x.shape)}")
+
+
+def _push_clip(st: CVVDPState, x, y, d: CVVDPDisplay, data_range, dtype, crop_border):
+    """Feed code values to ``st``, never the whole clip in float at once."""
+    _check_clip(x, y)
+    if x.shape[0] and st.push_codes(*_validate(x, y, data_range, dtype, crop_border), d):
+        return
     h, w = (max(1, s - 2 * int(crop_border)) for s in x.shape[-2:])
     n = _batch_frames(h, w)
     with _no_autocast(x):
         for i in range(0, x.shape[0], n):
-            st.push(*_prepare(x[i:i + n], y[i:i + n], d, data_range, dtype, crop_border))
+            v = _validate(x[i:i + n], y[i:i + n], data_range, dtype, crop_border)
+            st.push(*_prepare(*v[:2], d, *v[2:]))
 
 
 def cvvdp(
@@ -709,14 +905,24 @@ def cvvdp(
         raise ValueError(f"fps must be > 0 or None, got {fps!r}")
     d = cvvdp_display(display, ppd=ppd)
     if fps is None or x.ndim < 4 or x.shape[0] == 1:
-        test, ref = _prepare(x, y, d, data_range, dtype, crop_border)
+        x4, y4, L, wdt = _validate(x, y, data_range, dtype, crop_border)
+        if _iqa_native.usable(x4, y4, wdt):
+            try:
+                score = _native(x4, y4, L, d)
+                if reduction == "none":
+                    return score
+                return score.mean() if score.shape[0] > 1 else score[0]
+            except _iqa_native.Declined as exc:
+                _iqa_native.warn_once("cvvdp", exc)
+        test, ref = _prepare(x4, y4, d, L, wdt)
         with _no_autocast(ref):
             score = _image_jod(test, ref, d.ppd)
         return score if reduction == "none" else score.mean()
 
     if torch.is_grad_enabled() and (x.requires_grad or y.requires_grad):
         with _no_autocast(x):
-            both = _prepare(x, y, d, data_range, dtype, crop_border)
+            x4, y4, L, wdt = _validate(x, y, data_range, dtype, crop_border)
+            both = _prepare(x4, y4, d, L, wdt)
             taps = _ring_taps(float(fps), x.device, both[0].dtype)
             n = taps.shape[0]
             wt, wr = (torch.cat([t[:1].expand(n - 1, -1, -1, -1), t]) for t in both)
@@ -725,6 +931,15 @@ def cvvdp(
                 for i in range(x.shape[0])])
         return _jod(q) if reduction == "none" else _clip_jod(q)
 
+    _check_clip(x, y)
+    if x.shape[0]:
+        x4, y4, L, wdt = _validate(x, y, data_range, dtype, crop_border)
+        if _iqa_native.usable(x4, y4, wdt):
+            try:
+                q = _native(x4, y4, L, d, float(fps))
+                return _jod(q) if reduction == "none" else _clip_jod(q)
+            except _iqa_native.Declined as exc:
+                _iqa_native.warn_once("cvvdp", exc)
     st = CVVDPState(fps, d.ppd)
     _push_clip(st, x, y, d, data_range, dtype, crop_border)
     return st.per_frame() if reduction == "none" else st.score()

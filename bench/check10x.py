@@ -42,7 +42,7 @@ OPTIONS = {
     "psnr_hvs": [], "psnr_hvs_m": [], "ciede2000": [],
     "scielab": [dict(ppd=60)], "flip": [dict(ppd=40)], "lpips": [],
     "ssimulacra2": [], "butteraugli": [dict(pnorm=3), dict(intensity_target=250.0)],
-    "cvvdp": [dict(display="standard_fhd")],
+    "cvvdp": [dict(display=d) for d in ("standard_fhd", "standard_hdr_pq", "standard_hdr_hlg")],
 }
 MIN_SIDE = {"iw_ssim": 176, "cvvdp": 64}
 RGB_ONLY = {"fsimc", "srsimc", "vsi", "mdsi", "ciede2000", "scielab", "flip"}
