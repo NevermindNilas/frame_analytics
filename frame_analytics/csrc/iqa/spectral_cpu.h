@@ -1,0 +1,388 @@
+// Shared by the spectral metrics (FSIM, SR-SIM, VSI) on the CPU:
+//
+//   Front / box_row   box-mean decimation straight from the input, a row at a
+//                     time, with the colour transform folded in (it is linear,
+//                     so it runs on the window sums)
+//   Fft               complex FFTs of any length, eight lines at once (one per
+//                     lane): Stockham, radices 2 3 4 5, a folded direct DFT for
+//                     any other prime factor
+//   transpose8        between "lanes are columns" and "lanes are rows"
+
+#ifndef FRAME_ANALYTICS_SPECTRAL_CPU_H
+#define FRAME_ANALYTICS_SPECTRAL_CPU_H
+
+#include "iqa_cpu.h"
+
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define FA_INLINE_LAMBDA
+#else
+#define FA_INLINE_LAMBDA __attribute__((always_inline))
+#endif
+
+namespace fa {
+namespace iqa {
+namespace {      // every metric is its own translation unit
+
+// --------------------------------------------------------------------------
+// decimated planes
+// --------------------------------------------------------------------------
+
+constexpr int EDGE_ZERO = 0, EDGE_CLAMP = 1;
+
+// Output sample (oy, ox) is the mean over rows oy*f - off ... + f - 1 and the
+// same columns; beyond the image lies zero or the edge pixel.
+struct Front {
+  int c, H, W;
+  int64_t sc, sh;
+  int f, off, edge;
+  int h, w;
+  int planes;
+  float k[3][4];         // r, g, b, constant; the window mean's 1/f^2 folded in
+  size_t scratch() const { return static_cast<size_t>(4) * (W + h_pad()); }
+  int h_pad() const { return 2 * f + 64; }
+};
+
+inline Front make_front(int c, int H, int W, int64_t sc, int64_t sh, int f, int off, int edge, int h,
+                        int w, int planes, const double* k) {
+  Front F{};
+  F.c = c; F.H = H; F.W = W; F.sc = sc; F.sh = sh;
+  F.f = f; F.off = off; F.edge = edge; F.h = h; F.w = w; F.planes = planes;
+  for (int p = 0; p < planes; ++p)
+    for (int j = 0; j < 4; ++j)
+      F.k[p][j] = static_cast<float>(j < 3 ? k[4 * p + j] / (static_cast<double>(f) * f) : k[4 * p + j]);
+  return F;
+}
+
+template <typename T> struct Acc { typedef float type; };
+template <> struct Acc<uint8_t> { typedef uint16_t type; };      // f <= 257
+
+// b[i] = b[2i] + b[2i + 1], i < n, in place
+FA_INLINE void halve_row(float* b, int n) {
+  int i = 0;
+#if defined(FA_AVX2)
+  for (; i + 8 <= n; i += 8) {
+    const __m256 s = _mm256_hadd_ps(_mm256_loadu_ps(b + 2 * i), _mm256_loadu_ps(b + 2 * i + 8));
+    _mm256_storeu_ps(b + i, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(s), 0xD8)));
+  }
+#endif
+  for (; i < n; ++i) b[i] = b[2 * i] + b[2 * i + 1];
+}
+
+// Row oy of the decimated planes of one image (its first element at p).
+// scratch: F.scratch() floats. out[plane]: F.w floats.
+template <typename T>
+void box_row(const T* p, const Front& F, int oy, float* FA_RESTRICT scratch, float* const* out) {
+  typedef typename Acc<T>::type A;
+  const int f = F.f, y0 = oy * f - F.off, use = std::min(F.W, F.w * f - F.off);
+  const size_t pitch = static_cast<size_t>(F.W + F.h_pad());
+  for (int c = 0; c < F.c; ++c) {
+    A* FA_RESTRICT acc = reinterpret_cast<A*>(scratch + 3 * pitch);
+    bool any = false;
+    for (int y = y0; y < y0 + f; ++y) {
+      int yc = std::min(std::max(y, 0), F.H - 1);
+      if (yc != y && F.edge == EDGE_ZERO) continue;
+      const T* FA_RESTRICT r = p + c * F.sc + yc * F.sh;
+      if (any) for (int x = 0; x < use; ++x) acc[x] = static_cast<A>(acc[x] + r[x]);
+      else for (int x = 0; x < use; ++x) acc[x] = static_cast<A>(r[x]);
+      any = true;
+    }
+    float* FA_RESTRICT b = scratch + c * pitch;
+    for (int x = 0; x < F.off; ++x) b[x] = 0.0f;
+    for (int x = 0; x < use; ++x) b[F.off + x] = static_cast<float>(acc[x]);
+    const float fill = F.edge == EDGE_CLAMP ? static_cast<float>(acc[use - 1]) : 0.0f;
+    for (int x = F.off + use; x < F.w * f; ++x) b[x] = fill;
+    int g = f;
+    for (; g % 2 == 0; g /= 2) halve_row(b, F.w * (g / 2));
+    if (g == 3) {
+      for (int x = 0; x < F.w; ++x) b[x] = b[3 * x] + b[3 * x + 1] + b[3 * x + 2];
+    } else if (g > 1) {
+      for (int x = 0; x < F.w; ++x) {
+        float s = 0.0f;
+        for (int i = 0; i < g; ++i) s += b[g * x + i];
+        b[x] = s;
+      }
+    }
+  }
+  const float* FA_RESTRICT r = scratch;
+  const float* FA_RESTRICT g = scratch + pitch;
+  const float* FA_RESTRICT b = scratch + 2 * pitch;
+  for (int q = 0; q < F.planes; ++q) {
+    float* FA_RESTRICT o = out[q];
+    const float k0 = F.k[q][0], k1 = F.k[q][1], k2 = F.k[q][2], k3 = F.k[q][3];
+    if (F.c == 1) for (int x = 0; x < F.w; ++x) o[x] = k0 * r[x] + k3;
+    else for (int x = 0; x < F.w; ++x) o[x] = k0 * r[x] + (k1 * g[x] + (k2 * b[x] + k3));
+  }
+}
+
+// One sample of plane 0.
+template <typename T>
+float box_sample(const T* p, const Front& F, int oy, int ox) {
+  double v = F.k[0][3];
+  for (int c = 0; c < F.c; ++c) {
+    double s = 0.0;
+    for (int y = oy * F.f - F.off; y < oy * F.f - F.off + F.f; ++y)
+      for (int x = ox * F.f - F.off; x < ox * F.f - F.off + F.f; ++x)
+        if (y >= 0 && y < F.H && x >= 0 && x < F.W) s += static_cast<float>(p[c * F.sc + y * F.sh + x]);
+    v += F.k[0][c] * s;
+  }
+  return static_cast<float>(v);
+}
+
+// A level most of plane 0 is near, whatever single samples do: the median of
+// the centre and the quarter points. Taking it off before an FFT whose DC is
+// not used cuts the rounding error.
+template <typename T>
+float plane_level(const T* p, const Front& F) {
+  float v[5];
+  for (int i = 0; i < 5; ++i)
+    v[i] = box_sample(p, F, i == 4 ? F.h / 2 : (1 + 2 * (i & 1)) * F.h / 4,
+                      i == 4 ? F.w / 2 : (1 + (i & 2)) * F.w / 4);
+  std::nth_element(v, v + 2, v + 5);
+  return v[2];
+}
+
+// --------------------------------------------------------------------------
+// complex vectors
+// --------------------------------------------------------------------------
+
+struct cv { vf r, i; };
+FA_INLINE cv operator+(const cv& a, const cv& b) { return {a.r + b.r, a.i + b.i}; }
+FA_INLINE cv operator-(const cv& a, const cv& b) { return {a.r - b.r, a.i - b.i}; }
+// a * (+i for INV, -i otherwise)
+template <bool INV> FA_INLINE cv rot90(const cv& a) {
+  return INV ? cv{vf(0.0f) - a.i, a.r} : cv{a.i, vf(0.0f) - a.r};
+}
+// a + s * i * b, a - s * i * b with s = +1 (INV) or -1: no negation needed
+template <bool INV> FA_INLINE cv add_i(const cv& a, const cv& b) {
+  return INV ? cv{a.r - b.i, a.i + b.r} : cv{a.r + b.i, a.i - b.r};
+}
+template <bool INV> FA_INLINE cv sub_i(const cv& a, const cv& b) { return add_i<!INV>(a, b); }
+// a * (c + i s), conjugated root for INV
+template <bool INV> FA_INLINE cv twiddle(const cv& a, const float* w) {
+  const vf c(w[0]), s(w[1]);
+  return INV ? cv{fmadd(a.r, c, a.i * s), fnmadd(a.r, s, a.i * c)}
+             : cv{fnmadd(a.i, s, a.r * c), fmadd(a.r, s, a.i * c)};
+}
+
+FA_INLINE void transpose8(vf (&m)[8]) {
+#if defined(FA_AVX2)
+  __m256 t[8], u[8];
+  for (int i = 0; i < 4; ++i) {
+    t[2 * i] = _mm256_unpacklo_ps(m[2 * i].v, m[2 * i + 1].v);
+    t[2 * i + 1] = _mm256_unpackhi_ps(m[2 * i].v, m[2 * i + 1].v);
+  }
+  for (int i = 0; i < 2; ++i) {
+    u[4 * i] = _mm256_shuffle_ps(t[4 * i], t[4 * i + 2], 0x44);
+    u[4 * i + 1] = _mm256_shuffle_ps(t[4 * i], t[4 * i + 2], 0xEE);
+    u[4 * i + 2] = _mm256_shuffle_ps(t[4 * i + 1], t[4 * i + 3], 0x44);
+    u[4 * i + 3] = _mm256_shuffle_ps(t[4 * i + 1], t[4 * i + 3], 0xEE);
+  }
+  for (int i = 0; i < 4; ++i) {
+    m[i] = _mm256_permute2f128_ps(u[i], u[i + 4], 0x20);
+    m[i + 4] = _mm256_permute2f128_ps(u[i], u[i + 4], 0x31);
+  }
+#else
+  float a[8][8], b[8][8];
+  for (int i = 0; i < 8; ++i) m[i].store(a[i]);
+  for (int i = 0; i < 8; ++i) for (int j = 0; j < 8; ++j) b[j][i] = a[i][j];
+  for (int i = 0; i < 8; ++i) m[i] = vf::load(b[i]);
+#endif
+}
+
+// --------------------------------------------------------------------------
+// FFT
+// --------------------------------------------------------------------------
+
+class Fft {
+ public:
+  explicit Fft(int n) : n_(n) {
+    const double tau = 6.283185307179586476925286766559;
+    int m = n;
+    std::vector<int> r;
+    // big primes first (no twiddles there), then 5, 3, 4, 2
+    for (int p = 7; p <= m; p += 2) while (m % p == 0) { r.push_back(p); m /= p; }
+    std::reverse(r.begin(), r.end());
+    while (m % 5 == 0) { r.push_back(5); m /= 5; }
+    while (m % 3 == 0) { r.push_back(3); m /= 3; }
+    while (m % 4 == 0) { r.push_back(4); m /= 4; }
+    if (m == 2) r.push_back(2);
+    int Ns = 1;
+    for (int q : r) {
+      Stage s;
+      s.r = q;
+      s.ns = Ns;
+      for (int k = 0; k < Ns; ++k)
+        for (int i = 1; i < q; ++i) {
+          const double a = tau * static_cast<double>((static_cast<int64_t>(i) * k) % (static_cast<int64_t>(Ns) * q)) / (static_cast<double>(Ns) * q);
+          s.tw.push_back(static_cast<float>(std::cos(a)));
+          s.tw.push_back(static_cast<float>(-std::sin(a)));
+        }
+      if (q > 5)
+        for (int k = 0; k < q; ++k) {
+          s.root.push_back(static_cast<float>(std::cos(tau * k / q)));
+          s.root.push_back(static_cast<float>(std::sin(tau * k / q)));
+        }
+      st_.push_back(std::move(s));
+      Ns *= q;
+    }
+  }
+
+  int size() const { return n_; }
+
+  // Transform the n vectors load(i); a and b are n-long work arrays, the
+  // result is in the one returned. INV: e^{+i...}, no scaling.
+  template <bool INV, class Load>
+  cv* run(const Load& load, cv* a, cv* b) const {
+    if (st_.empty()) {
+      a[0] = load(0);
+      return a;
+    }
+    stage<INV>(st_[0], load, a);
+    for (size_t s = 1; s < st_.size(); ++s) {
+      const cv* src = a;
+      stage<INV>(st_[s], [src](int i) -> const cv& { return src[i]; }, b);
+      std::swap(a, b);
+    }
+    return a;
+  }
+
+  static std::shared_ptr<const Fft> get(int n) {      // plans are kept: few sizes, small tables
+    static std::mutex mu;
+    static std::map<int, std::shared_ptr<const Fft>> cache;
+    std::lock_guard<std::mutex> g(mu);
+    if (cache.size() > 64) cache.clear();
+    auto& p = cache[n];
+    if (!p) p = std::make_shared<Fft>(n);
+    return p;
+  }
+
+ private:
+  struct Stage {
+    int r, ns;
+    std::vector<float> tw, root;
+  };
+
+  template <bool INV, class Load>
+  void stage(const Stage& s, const Load& load, cv* FA_RESTRICT out) const {
+    if (s.ns == 1) pick<INV, true>(s, load, out);
+    else pick<INV, false>(s, load, out);
+  }
+  template <bool INV, bool FIRST, class Load>
+  void pick(const Stage& s, const Load& load, cv* FA_RESTRICT out) const {
+    switch (s.r) {
+      case 2: pass<INV, FIRST, 2>(s, load, out); break;
+      case 3: pass<INV, FIRST, 3>(s, load, out); break;
+      case 4: pass<INV, FIRST, 4>(s, load, out); break;
+      case 5: pass<INV, FIRST, 5>(s, load, out); break;
+      default: direct<INV, FIRST>(s, load, out);
+    }
+  }
+
+  template <bool INV, bool FIRST, int R, class Load>
+  void pass(const Stage& s, const Load& load, cv* FA_RESTRICT out) const {
+    const int m = n_ / R, Ns = s.ns;
+    for (int q = 0; q < m; q += Ns) {
+      const float* w = s.tw.data();
+      cv* o = out + static_cast<int64_t>(q) * R;
+      for (int k = 0; k < Ns; ++k, w += 2 * (R - 1), ++o) {
+        const int j = q + k;
+        const auto in = [&](int i) FA_INLINE_LAMBDA {
+          const cv v = load(j + i * m);
+          return FIRST ? v : twiddle<INV>(v, w + 2 * (i - 1));
+        };
+        if (R == 2) {
+          const cv x0 = load(j), x1 = in(1);
+          o[0] = x0 + x1;
+          o[Ns] = x0 - x1;
+        } else if (R == 3) {
+          const cv x0 = load(j), x1 = in(1), x2 = in(2);
+          const cv t = x1 + x2, d = x1 - x2;
+          const vf h(-0.5f), sn(0.86602540378443864676f);
+          const cv c = {fmadd(t.r, h, x0.r), fmadd(t.i, h, x0.i)};
+          const cv e = {d.r * sn, d.i * sn};
+          o[0] = x0 + t;
+          o[Ns] = add_i<INV>(c, e);
+          o[2 * Ns] = sub_i<INV>(c, e);
+        } else if (R == 4) {
+          const cv x0 = load(j), x2 = in(2);
+          const cv a = x0 + x2, b = x0 - x2;
+          const cv x1 = in(1), x3 = in(3);
+          const cv c = x1 + x3, d = x1 - x3;
+          o[0] = a + c;
+          o[2 * Ns] = a - c;
+          o[Ns] = add_i<INV>(b, d);
+          o[3 * Ns] = sub_i<INV>(b, d);
+        } else {
+          const cv x0 = load(j), x1 = in(1), x4 = in(4);
+          const cv a1 = x1 + x4, b1 = x1 - x4;
+          const cv x2 = in(2), x3 = in(3);
+          const cv a2 = x2 + x3, b2 = x2 - x3;
+          const vf c1(0.30901699437494742410f), c2(-0.80901699437494742410f);
+          const vf s1(0.95105651629515357212f), s2(0.58778525229247312917f);
+          o[0] = {x0.r + a1.r + a2.r, x0.i + a1.i + a2.i};
+          const cv p1 = {fmadd(a2.r, c2, fmadd(a1.r, c1, x0.r)), fmadd(a2.i, c2, fmadd(a1.i, c1, x0.i))};
+          const cv p2 = {fmadd(a2.r, c1, fmadd(a1.r, c2, x0.r)), fmadd(a2.i, c1, fmadd(a1.i, c2, x0.i))};
+          const cv q1 = {fmadd(b1.r, s1, b2.r * s2), fmadd(b1.i, s1, b2.i * s2)};
+          const cv q2 = {fnmadd(b2.r, s1, b1.r * s2), fnmadd(b2.i, s1, b1.i * s2)};
+          o[Ns] = add_i<INV>(p1, q1);
+          o[4 * Ns] = sub_i<INV>(p1, q1);
+          o[2 * Ns] = add_i<INV>(p2, q2);
+          o[3 * Ns] = sub_i<INV>(p2, q2);
+        }
+      }
+    }
+  }
+
+  // odd prime radix, conjugate pairs folded: about p fused multiply-adds per
+  // output, which up to p of a few hundred beats a chirp transform
+  template <bool INV, bool FIRST, class Load>
+  void direct(const Stage& s, const Load& load, cv* FA_RESTRICT out) const {
+    const int p = s.r, m = n_ / p, Ns = s.ns, hp = (p - 1) / 2;
+    struct Tag { };
+    cv* a = reinterpret_cast<cv*>(thread_scratch<Tag, float>(static_cast<size_t>(2) * hp * 2 * VL));
+    cv* b = a + hp;
+    for (int q = 0; q < m; q += Ns) {
+      for (int k = 0; k < Ns; ++k) {
+        const int j = q + k;
+        const float* w = s.tw.data() + static_cast<int64_t>(k) * 2 * (p - 1);
+        const cv x0 = load(j);
+        cv sum = x0;
+        for (int i = 1; i <= hp; ++i) {
+          cv u = load(j + i * m), v = load(j + (p - i) * m);
+          if (!FIRST) { u = twiddle<INV>(u, w + 2 * (i - 1)); v = twiddle<INV>(v, w + 2 * (p - i - 1)); }
+          a[i - 1] = u + v;
+          b[i - 1] = u - v;
+          sum = sum + a[i - 1];
+        }
+        cv* o = out + static_cast<int64_t>(q) * p + k;
+        o[0] = sum;
+        for (int i = 1; i <= hp; ++i) {
+          cv c = x0, d = {vf(0.0f), vf(0.0f)};
+          for (int e = 0, x = 0; e < hp; ++e) {
+            x += i;
+            if (x >= p) x -= p;
+            const vf cs(s.root[2 * x]), sn(s.root[2 * x + 1]);
+            c = {fmadd(a[e].r, cs, c.r), fmadd(a[e].i, cs, c.i)};
+            d = {fmadd(b[e].r, sn, d.r), fmadd(b[e].i, sn, d.i)};
+          }
+          o[i * Ns] = add_i<INV>(c, d);
+          o[(p - i) * Ns] = sub_i<INV>(c, d);
+        }
+      }
+    }
+  }
+
+  int n_;
+  std::vector<Stage> st_;
+};
+
+}  // namespace
+}  // namespace iqa
+}  // namespace fa
+
+#endif

@@ -1,0 +1,656 @@
+// Shared by the spectral metrics (FSIM, SR-SIM, VSI) on CUDA:
+//
+//   Front / box_planes   box-mean decimation straight from the input, with the
+//                        colour transform folded in (it is linear, so it runs
+//                        on the window sums)
+//   fft_lines            1-D FFTs of any length in shared memory, a batch of
+//                        lines per block
+//   last_block           "am I the block that finishes this image?", so a
+//                        reduction needs no launch of its own
+
+#ifndef FRAME_ANALYTICS_SPECTRAL_CUDA_H
+#define FRAME_ANALYTICS_SPECTRAL_CUDA_H
+
+#include "iqa_cuda.h"
+
+#include <type_traits>
+
+namespace fa {
+namespace iqa {
+
+// Single instructions, about one ulp; denormals count as zero. The IEEE ones the
+// library is compiled for cost ten times that where a kernel is full of them.
+__device__ __forceinline__ float fast_sqrt(float x) {
+  float r;
+  asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+__device__ __forceinline__ float fast_rcp(float x) {
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+// A level most of an h x w plane is near, whatever single samples do: the median
+// of the centre and the quarter points. Taking it off before an FFT whose DC is
+// not used cuts the rounding error.
+__device__ __forceinline__ float plane_level(const float* __restrict__ p, int h, int w) {
+  const long y0 = h / 4, y1 = 3 * h / 4;
+  const int x0 = w / 4, x1 = 3 * w / 4;
+  const float a = p[y0 * w + x0], b = p[y0 * w + x1], c = p[y1 * w + x0], d = p[y1 * w + x1];
+  const float e = p[static_cast<long>(h / 2) * w + w / 2];
+  const float lo = fmaxf(fminf(a, b), fminf(c, d)), hi = fminf(fmaxf(a, b), fmaxf(c, d));
+  return fmaxf(fminf(lo, hi), fminf(fmaxf(lo, hi), e));
+}
+
+// f(integral_constant<0>) ... f(integral_constant<N-1>), unrolled
+template <int I, int N, class F>
+__device__ __forceinline__ void cfor(const F& f) {
+  if constexpr (I < N) {
+    f(std::integral_constant<int, I>{});
+    cfor<I + 1, N>(f);
+  }
+}
+
+// --------------------------------------------------------------------------
+// decimated planes
+// --------------------------------------------------------------------------
+
+constexpr int EDGE_ZERO = 0, EDGE_CLAMP = 1;
+
+// Output sample (oy, ox) is the mean over rows oy*f - off ... + f - 1 and the
+// same columns; beyond the image lies zero or the edge pixel.
+struct Front {
+  Shape s;
+  int f, off, edge;
+  int h, w;
+  int planes;            // how many rows of k are used
+  float k[3][4];         // r, g, b, constant; the window mean's 1/f^2 folded in
+};
+
+static inline Front make_front(const Shape& s, int f, int off, int edge, int h, int w, int planes,
+                               const double* k) {
+  Front F{};
+  F.s = s;
+  F.f = f;
+  F.off = off;
+  F.edge = edge;
+  F.h = h;
+  F.w = w;
+  F.planes = planes;
+  for (int p = 0; p < planes; ++p)
+    for (int c = 0; c < 4; ++c)
+      F.k[p][c] = static_cast<float>(c < 3 ? k[4 * p + c] / (static_cast<double>(f) * f)
+                                           : k[4 * p + c]);
+  return F;
+}
+
+// Sums over a 4 x 4 (or smaller) piece of the window: rows y ... y + ny - 1,
+// columns x ... x + nx - 1, three channels. All loads are issued before the
+// first is used -- one DRAM latency per piece, not one per pixel. The piece
+// overlaps the image; rows and columns off it count as zero or as the edge.
+template <typename T>
+__device__ __forceinline__ void piece_sum(const T* const (&p)[3], int C, const Front& F, long base,
+                                          int y, int ny, int x, int nx, float (&s)[3]) {
+  float v[4][3][4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int yi = y + r, yc = min(max(yi, 0), F.s.h - 1);
+    const bool on_y = r < ny && (F.edge == EDGE_CLAMP || yc == yi);
+#pragma unroll
+    for (int c = 0; c < 3; ++c)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int xi = x + i, xc = min(max(xi, 0), F.s.w - 1);
+        const bool on = c < C && on_y && i < nx && (F.edge == EDGE_CLAMP || xc == xi);
+        v[r][c][i] = on ? ld(p[c], base + yc * F.s.sh + xc) : 0.0f;
+      }
+  }
+#pragma unroll
+  for (int r = 0; r < 4; ++r)
+#pragma unroll
+    for (int c = 0; c < 3; ++c) s[c] += (v[r][c][0] + v[r][c][1]) + (v[r][c][2] + v[r][c][3]);
+}
+// bytes by the aligned word: the word a valid byte lives in is always readable
+__device__ __forceinline__ void piece_sum(const unsigned char* const (&p)[3], int C, const Front& F,
+                                          long base, int y, int ny, int x, int nx, float (&s)[3]) {
+  const int xa = min(max(x, 0), F.s.w - 1), xb = max(min(x + nx, F.s.w), xa + 1);
+  const int extra = F.edge == EDGE_CLAMP ? x + nx - xb : 0;
+  unsigned int lo[4][3], hi[4][3], lead[4][3];
+  bool on[4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int yi = y + r, yc = min(max(yi, 0), F.s.h - 1);
+    on[r] = r < ny && (F.edge == EDGE_CLAMP || yc == yi);
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+      lo[r][c] = hi[r][c] = lead[r][c] = 0;
+      if (on[r] && c < C) {
+        const unsigned long a = reinterpret_cast<unsigned long>(p[c] + base + yc * F.s.sh + xa);
+        lead[r][c] = static_cast<unsigned int>(a) & 3u;
+        lo[r][c] = *reinterpret_cast<const unsigned int*>(a & ~3ul);
+        hi[r][c] = *reinterpret_cast<const unsigned int*>((a + (xb - xa - 1)) & ~3ul);
+      }
+    }
+  }
+  const unsigned int mask = 0xffffffffu >> (8 * (4 - (xb - xa)));
+#pragma unroll
+  for (int c = 0; c < 3; ++c) {
+    unsigned int t = 0, edge = 0;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const unsigned int v = __funnelshift_r(lo[r][c], hi[r][c], 8 * lead[r][c]) & mask;
+      t += (v & 0x00ff00ffu) + ((v >> 8) & 0x00ff00ffu);
+      edge += v >> (8 * (xb - xa - 1));
+    }
+    s[c] += static_cast<float>((t & 0xffffu) + (t >> 16) + extra * edge);
+  }
+}
+
+// Channel sums of the window of output sample (oy, ox).
+template <typename T>
+__device__ __forceinline__ void box_sums(const T* p, const Front& F, int in, int oy, int ox,
+                                         float (&s)[3]) {
+  const int y0 = oy * F.f - F.off, x0 = ox * F.f - F.off;
+  const T* const pc[3] = {p, p + F.s.sc, p + 2 * F.s.sc};
+  s[0] = s[1] = s[2] = 0.0f;
+  for (int j = 0; j < F.f; j += 4)
+    for (int i = 0; i < F.f; i += 4) {
+      const int ny = min(4, F.f - j), nx = min(4, F.f - i);
+      if (F.edge == EDGE_ZERO && (y0 + j >= F.s.h || x0 + i >= F.s.w || y0 + j + ny <= 0 || x0 + i + nx <= 0))
+        continue;
+      piece_sum(pc, F.s.c, F, in * F.s.sn, y0 + j, ny, x0 + i, nx, s);
+    }
+}
+
+template <int P>
+__device__ __forceinline__ void mix_planes(const Front& F, const float (&s)[3], float (&out)[P]) {
+#pragma unroll
+  for (int i = 0; i < P; ++i)
+    out[i] = F.s.c == 1 ? fmaf(F.k[i][0], s[0], F.k[i][3])
+                        : fmaf(F.k[i][0], s[0], fmaf(F.k[i][1], s[1], fmaf(F.k[i][2], s[2], F.k[i][3])));
+}
+
+// The decimated planes of both images: planes[2 n + side][p][y][x].
+constexpr int FRONT_W = 32, FRONT_H = 8;
+template <typename T, int P>
+__global__ void front_kernel(const T* __restrict__ x, const T* __restrict__ y, Front F,
+                             float* __restrict__ planes, int* __restrict__ zero, long nzero) {
+  const long bid = (static_cast<long>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+  const long all = static_cast<long>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
+  for (long i = bid * blockDim.x + threadIdx.x; i < nzero; i += all) zero[i] = 0;
+  const int n = blockIdx.z >> 1, side = blockIdx.z & 1, t = threadIdx.x;
+  const int oy = blockIdx.y * FRONT_H + t / FRONT_W, ox = blockIdx.x * FRONT_W + t % FRONT_W;
+  if (oy >= F.h || ox >= F.w) return;
+  float s[3], v[P];
+  box_sums(side ? y : x, F, n, oy, ox, s);
+  mix_planes<P>(F, s, v);
+  const long px = static_cast<long>(F.h) * F.w;
+  float* out = planes + (2L * n + side) * P * px + static_cast<long>(oy) * F.w + ox;
+#pragma unroll
+  for (int p = 0; p < P; ++p) out[p * px] = v[p];
+}
+
+// --------------------------------------------------------------------------
+// small DFTs in registers; INV: e^{+i...}, no scaling
+// --------------------------------------------------------------------------
+
+constexpr double PI_D = 3.14159265358979323846;
+
+// Taylor series on [-pi/4, pi/4], evaluated by the compiler
+constexpr double sin_small(double x) {
+  double t = x, s = x;
+  for (int k = 1; k < 12; ++k) { t *= -x * x / ((2 * k) * (2 * k + 1)); s += t; }
+  return s;
+}
+constexpr double cos_small(double x) {
+  double t = 1.0, s = 1.0;
+  for (int k = 1; k < 12; ++k) { t *= -x * x / ((2 * k - 1) * (2 * k)); s += t; }
+  return s;
+}
+// cos / sin of 2 pi k / n, exact at multiples of pi/2
+constexpr double cos2pi(int k, int n) {
+  k %= n;
+  const int quad = (4 * k + n / 2) / n;             // nearest multiple of pi/2
+  const double r = 2.0 * PI_D * (4.0 * k - static_cast<double>(quad) * n) / (4.0 * n);
+  return quad % 4 == 0 ? cos_small(r) : quad % 4 == 1 ? -sin_small(r)
+       : quad % 4 == 2 ? -cos_small(r) : sin_small(r);
+}
+constexpr double sin2pi(int k, int n) { return cos2pi(4 * k + 3 * n, 4 * n); }   // cos(a - pi/2)
+
+__device__ __forceinline__ float2 operator+(float2 a, float2 b) { return {a.x + b.x, a.y + b.y}; }
+__device__ __forceinline__ float2 operator-(float2 a, float2 b) { return {a.x - b.x, a.y - b.y}; }
+__device__ __forceinline__ float2 operator*(float s, float2 a) { return {s * a.x, s * a.y}; }
+__device__ __forceinline__ float2 cmul(float2 a, float2 b) {
+  return {a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
+}
+__device__ __forceinline__ float2 cmulc(float2 a, float2 b) {   // a * conj(b)
+  return {a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y};
+}
+// a * (+i for INV, -i otherwise)
+template <bool INV>
+__device__ __forceinline__ float2 rot90(float2 a) {
+  return INV ? float2{-a.y, a.x} : float2{a.y, -a.x};
+}
+
+// a * e^{-+2 pi i K / N}
+template <bool INV, int K, int N>
+__device__ __forceinline__ float2 ctw(float2 a) {
+  constexpr int k = K % N;
+  if constexpr (k == 0) return a;
+  else if constexpr (4 * k == N) return rot90<INV>(a);
+  else if constexpr (2 * k == N) return {-a.x, -a.y};
+  else {
+    constexpr float c = static_cast<float>(cos2pi(k, N));
+    constexpr float s = static_cast<float>(INV ? sin2pi(k, N) : -sin2pi(k, N));
+    return {a.x * c - a.y * s, a.x * s + a.y * c};
+  }
+}
+
+constexpr int radix_first(int r) {     // the A of a composite r = A * B
+  return r == 6 || r == 9 || r == 12 ? 3 : r == 8 || r == 16 ? 4 : r == 10 || r == 15 || r == 20 ? 5
+       : r == 18 ? 6 : r == 24 ? 8 : 0;
+}
+
+template <bool INV, int R>
+__device__ __forceinline__ void dft(float2 (&v)[R]) {
+  if constexpr (R == 2) {
+    const float2 a = v[0];
+    v[0] = a + v[1];
+    v[1] = a - v[1];
+  } else if constexpr (R == 4) {
+    const float2 a = v[0] + v[2], b = v[0] - v[2], c = v[1] + v[3], d = rot90<INV>(v[1] - v[3]);
+    v[0] = a + c;
+    v[1] = b + d;
+    v[2] = a - c;
+    v[3] = b - d;
+  } else if constexpr (radix_first(R) == 0) {   // odd prime, conjugate pairs folded
+    constexpr int H = (R - 1) / 2;
+    float2 a[H], b[H];
+    float2 s = v[0];
+    cfor<0, H>([&](auto q) {
+      a[q] = v[q + 1] + v[R - 1 - q];
+      b[q] = v[q + 1] - v[R - 1 - q];
+      s = s + a[q];
+    });
+    const float2 x0 = v[0];
+    v[0] = s;
+    cfor<0, H>([&](auto i) {
+      float2 c = x0, d = {0.0f, 0.0f};
+      cfor<0, H>([&](auto q) {
+        constexpr int e = ((decltype(i)::value + 1) * (decltype(q)::value + 1)) % R;
+        constexpr float cs = static_cast<float>(cos2pi(e, R));
+        constexpr float sn = static_cast<float>(sin2pi(e, R));
+        c = {fmaf(cs, a[q].x, c.x), fmaf(cs, a[q].y, c.y)};
+        d = {fmaf(sn, b[q].x, d.x), fmaf(sn, b[q].y, d.y)};
+      });
+      const float2 r = rot90<INV>(d);
+      v[i + 1] = c + r;
+      v[R - 1 - i] = c - r;
+    });
+  } else {
+    constexpr int A = radix_first(R), B = R / A;
+    float2 y[R];
+    cfor<0, B>([&](auto n2) {
+      float2 t[A];
+      cfor<0, A>([&](auto n1) { t[n1] = v[n1 * B + n2]; });
+      dft<INV, A>(t);
+      cfor<0, A>([&](auto k1) {
+        y[k1 * B + n2] = ctw<INV, decltype(k1)::value * decltype(n2)::value, R>(t[k1]);
+      });
+    });
+    cfor<0, A>([&](auto k1) {
+      float2 t[B];
+      cfor<0, B>([&](auto n2) { t[n2] = y[k1 * B + n2]; });
+      dft<INV, B>(t);
+      cfor<0, B>([&](auto k2) { v[k1 + A * k2] = t[k2]; });
+    });
+  }
+}
+
+// --------------------------------------------------------------------------
+// Stockham FFT of `lines` lines in shared memory
+// --------------------------------------------------------------------------
+
+constexpr int FFT_MAX_STAGES = 8;
+constexpr int FFT_RADICES[] = {10, 9, 8, 7, 6, 5, 4, 3, 2};
+
+// Radices listed above run in registers; any other (odd prime) factor is a
+// direct DFT through shared memory, which needs a second buffer.
+struct FftPlan {
+  int n, stages, generic;     // generic: how many leading stages are direct
+  int r[FFT_MAX_STAGES];
+  int span;                   // most butterflies per line in any stage
+};
+
+static inline bool fft_search(int n, int left, int top, int* r, int depth, int& best, int* out) {
+  if (n == 1) {
+    if (depth < best) { best = depth; for (int i = 0; i < depth; ++i) out[i] = r[i]; return true; }
+    return false;
+  }
+  if (depth + 1 >= best || left == 0) return false;
+  bool ok = false;
+  for (int f : FFT_RADICES) {
+    if (f > top || n % f) continue;
+    r[depth] = f;
+    ok |= fft_search(n / f, left - 1, f, r, depth + 1, best, out);
+  }
+  return ok;
+}
+
+static inline FftPlan fft_plan(int n) {
+  FftPlan p{};
+  p.n = n;
+  int m = n;
+  for (int q = 11; q <= m; q += 2) {
+    bool prime = true;
+    for (int d = 3; d * d <= q; d += 2) prime &= q % d != 0;
+    while (prime && m % q == 0 && p.generic < 3) { p.r[p.generic++] = q; m /= q; }
+  }
+  int best = FFT_MAX_STAGES - p.generic + 1, tmp[FFT_MAX_STAGES], out[FFT_MAX_STAGES] = {0};
+  if (m > 1) {
+    fft_search(m, FFT_MAX_STAGES - p.generic, 10, tmp, 0, best, out);
+    // the smallest radix first: its short strides collide least in the banks
+    for (int i = 0; i < best; ++i) p.r[p.generic + i] = out[best - 1 - i];
+  } else {
+    best = 0;
+  }
+  p.stages = p.generic + best;
+  if (m > 1 && best > FFT_MAX_STAGES - p.generic) p.stages = -1;     // four primes > 7 and more
+  p.span = 1;
+  for (int i = 0; i < p.stages; ++i) p.span = p.span > n / p.r[i] ? p.span : n / p.r[i];
+  return p;
+}
+
+struct KeepInShared {};
+
+template <bool INV, int R, class Load, class Store>
+__device__ __forceinline__ void fft_stage(int N, int L, int Ns, bool first, bool last,
+                                          const float2* __restrict__ tw, float2* S,
+                                          const Load& load, const Store& store) {
+  constexpr bool KEEP = std::is_same<Store, KeepInShared>::value;
+  const int T = blockDim.x, tid = threadIdx.x, m = N / R;
+  const int q = min(L, max(1, T / m));             // lines per round
+  const int step = m / Ns;
+  const bool to_out = !KEEP && last;
+  for (int l0 = 0; l0 < L; l0 += q) {
+    const int ql = min(q, L - l0);
+    const int j = tid / ql, line = l0 + tid % ql;
+    const bool on = j < m;
+    const int k = on ? j % Ns : 0;
+    float2 v[R];
+    if (on) {
+      if (first) {
+        cfor<0, R>([&](auto i) { v[i] = load(line, j + i * m); });
+      } else {
+        cfor<0, R>([&](auto i) { v[i] = S[(j + i * m) * L + line]; });
+        cfor<1, R>([&](auto i) {
+          const float2 w = tw[i * k * step];
+          v[i] = INV ? cmulc(v[i], w) : cmul(v[i], w);
+        });
+      }
+      dft<INV, R>(v);
+    }
+    if (!first && !to_out) __syncthreads();        // in place: everyone has read
+    if (on) {
+      const int o = (j - k) * R + k;
+      if constexpr (!KEEP) {
+        if (last) cfor<0, R>([&](auto i) { store(line, o + i * Ns, v[i]); });
+        else cfor<0, R>([&](auto i) { S[(o + i * Ns) * L + line] = v[i]; });
+      } else {
+        cfor<0, R>([&](auto i) { S[(o + i * Ns) * L + line] = v[i]; });
+      }
+    }
+  }
+  if (!to_out) __syncthreads();
+}
+
+// Direct radix-p stage, S -> S2: conjugate pairs folded, so p FMAs per output.
+template <bool INV>
+__device__ __forceinline__ void fft_stage_direct(int N, int L, int p, int Ns,
+                                                 const float2* __restrict__ tw,
+                                                 float2* S, float2* S2) {
+  const int T = blockDim.x, tid = threadIdx.x, m = N / p, hp = (p + 1) / 2;
+  const int step = m / Ns;
+  const int all = L * m;
+  for (int e = tid; e < all * hp; e += T) {
+    const int b = e % all, q = e / all, line = b % L, j = b / L, k = j % Ns;
+    float2* pa = S + (j + q * m) * L + line;
+    float2* pb = S + (j + (p - q) * m) * L + line;
+    if (q == 0) continue;
+    float2 a = *pa, c = *pb;
+    if (Ns > 1) {
+      const float2 wa = tw[q * k * step], wc = tw[(p - q) * k * step];
+      a = INV ? cmulc(a, wa) : cmul(a, wa);
+      c = INV ? cmulc(c, wc) : cmul(c, wc);
+    }
+    *pa = a + c;
+    *pb = a - c;
+  }
+  __syncthreads();
+  for (int e = tid; e < all * hp; e += T) {
+    const int b = e % all, i = e / all, line = b % L, j = b / L, k = j % Ns;
+    const float2* src = S + j * L + line;
+    const int ml = m * L;
+    float2 c = src[0], d = {0.0f, 0.0f};
+    int ix = 0;
+    for (int q = 1; q < hp; ++q) {
+      ix += i;
+      if (ix >= p) ix -= p;
+      const float2 w = tw[ix * m];               // cos, -sin
+      const float2 a = src[q * ml], s = src[(p - q) * ml];
+      c = {fmaf(w.x, a.x, c.x), fmaf(w.x, a.y, c.y)};
+      d = {fmaf(-w.y, s.x, d.x), fmaf(-w.y, s.y, d.y)};
+    }
+    const float2 r = rot90<INV>(d);
+    const int o = (j - k) * p + k;
+    S2[(o + i * Ns) * L + line] = c + r;
+    if (i) S2[(o + (p - i) * Ns) * L + line] = c - r;
+  }
+  __syncthreads();
+}
+
+// load(line, i) -> float2 supplies the input; store(line, i, v) takes the
+// result, or KeepInShared leaves it in S[i * L + line]. S and S2 (needed only
+// with direct stages) trade places. Needs blockDim.x >= plan.span. Ends with
+// S consistent across the block only if the result is kept there.
+// tw: e^{-2 pi i k / n}, k < n.
+template <bool INV, class Load, class Store>
+__device__ __forceinline__ void fft_lines(const FftPlan& p, int L, const float2* __restrict__ tw,
+                                          float2*& S, float2*& S2, const Load& load,
+                                          const Store& store) {
+  constexpr bool KEEP = std::is_same<Store, KeepInShared>::value;
+  bool first = true;
+  if (p.generic || p.stages == 0) {
+    for (int e = threadIdx.x; e < p.n * L; e += blockDim.x) S[e] = load(e % L, e / L);
+    __syncthreads();
+    first = false;
+  }
+  int Ns = 1;
+  for (int s = 0; s < p.stages; ++s) {
+    const bool last = s + 1 == p.stages;
+#define FA_RADIX(R) \
+    case R: fft_stage<INV, R>(p.n, L, Ns, first, last, tw, S, load, store); break;
+    if (s < p.generic) {
+      fft_stage_direct<INV>(p.n, L, p.r[s], Ns, tw, S, S2);
+      float2* t = S;
+      S = S2;
+      S2 = t;
+    } else {
+      switch (p.r[s]) {
+        FA_RADIX(2) FA_RADIX(3) FA_RADIX(4) FA_RADIX(5) FA_RADIX(6) FA_RADIX(7) FA_RADIX(8)
+        FA_RADIX(9) FA_RADIX(10)
+      }
+    }
+#undef FA_RADIX
+    Ns *= p.r[s];
+    first = false;
+  }
+  if constexpr (!KEEP) {
+    if (p.generic == p.stages)
+      for (int e = threadIdx.x; e < p.n * L; e += blockDim.x) store(e % L, e / L, S[e]);
+  }
+}
+
+// The two ways to run a batch of L lines, with one interface.
+//
+// FftAny: any length, planned at run time. FftFixed<R1, R2>: n = R1 * R2 in two
+// large radices with every stride a constant -- one trip through shared memory
+// and a third of the registers. Its scratch rows are padded to an odd length,
+// which spreads the strided side of the exchange over the banks. Its table is
+// laid out by butterfly: tw[j * R2 + i] = e^{-2 pi i (i j) / n}, j < R1.
+struct FftAny {
+  static constexpr int R1 = 0, FIXED = 0;
+  template <bool INV, int L, class Load, class Store>
+  __device__ __forceinline__ static void run(const FftPlan& p, const float2* tw, float2*& S,
+                                             float2*& S2, const Load& load, const Store& store) {
+    fft_lines<INV>(p, L, tw, S, S2, load, store);
+  }
+  static int cells(const FftPlan& p) { return p.generic ? 2 * p.n : p.n; }   // scratch per line
+  // one butterfly per thread and stage where 256 threads allow it
+  static constexpr int max_threads(int) { return 1024; }
+  static constexpr int min_blocks(int) { return 1; }
+  static int threads(const FftPlan& p, int L) {
+    const int want = p.span * L < 256 ? p.span * L : 256;
+    return div_up(want > p.span ? want : p.span, 32) * 32;
+  }
+};
+
+// v[i] *= w^i, i < R, from the row {w^0, w^1, ...} of a table: a third of the
+// powers are loaded, the others are products of two
+template <bool INV, int R>
+__device__ __forceinline__ void apply_twiddles(float2 (&v)[R], const float2* __restrict__ row) {
+  const auto mul = [](float2 a, float2 w) { return INV ? cmulc(a, w) : cmul(a, w); };
+  if constexpr (R <= 10) {
+    cfor<1, R>([&](auto i) { v[i] = mul(v[i], row[i]); });
+  } else {
+    float2 low[4];
+    cfor<1, 4>([&](auto b) { low[b] = row[b]; v[b] = mul(v[b], low[b]); });
+    cfor<1, (R + 3) / 4>([&](auto a) {
+      const float2 w = row[4 * a];
+      v[4 * a] = mul(v[4 * a], w);
+      cfor<1, 4>([&](auto b) {
+        if constexpr (4 * decltype(a)::value + decltype(b)::value < R)
+          v[4 * a + b] = mul(v[4 * a + b], cmul(w, low[b]));
+      });
+    });
+  }
+}
+
+template <int R1_, int R2>
+struct FftFixed {
+  static constexpr int R1 = R1_;
+  static constexpr int FIXED = R1 * R2, PAD = R2 | 1, SPAN = R1 > R2 ? R1 : R2;
+  template <bool INV, int L, class Load, class Store>
+  __device__ __forceinline__ static void run(const FftPlan&, const float2* __restrict__ tw, float2*& S,
+                                             float2*&, const Load& load, const Store& store) {
+    constexpr bool KEEP = std::is_same<Store, KeepInShared>::value;
+    const int tid = threadIdx.x, j = tid / L, line = tid % L;
+    if (tid < L * R2) {
+      float2 v[R1];
+      cfor<0, R1>([&](auto i) { v[i] = load(line, j + i * R2); });
+      dft<INV, R1>(v);
+      cfor<0, R1>([&](auto i) { S[(i * PAD + j) * L + line] = v[i]; });
+    }
+    __syncthreads();
+    float2 v[R2];
+    if (tid < L * R1) {
+      cfor<0, R2>([&](auto i) { v[i] = S[(j * PAD + i) * L + line]; });
+      apply_twiddles<INV>(v, tw + j * R2);
+      dft<INV, R2>(v);
+    }
+    if constexpr (KEEP) {
+      __syncthreads();
+      if (tid < L * R1) cfor<0, R2>([&](auto i) { S[(j + i * R1) * L + line] = v[i]; });
+      __syncthreads();
+    } else {
+      if (tid < L * R1) cfor<0, R2>([&](auto i) { store(line, j + i * R1, v[i]); });
+    }
+  }
+  static int cells(const FftPlan&) { return R1 * PAD; }
+  static constexpr int max_threads(int L) { return (L * SPAN + 31) / 32 * 32; }
+  static constexpr int min_blocks(int L) { return 600 / max_threads(L); }   // per SM: caps registers
+  static int threads(const FftPlan&, int L) { return max_threads(L); }
+};
+
+// --------------------------------------------------------------------------
+// reduction without a launch of its own
+// --------------------------------------------------------------------------
+
+// Is this the block that completes `blocks`? Call on every thread, after
+// thread 0 stored the block's partial result; the counter starts at zero. The
+// finisher must read the partials through a volatile pointer (no stale L1).
+__device__ __forceinline__ bool last_block(int* counter, int blocks, int* flag) {
+  if (threadIdx.x == 0) {
+    __threadfence();
+    *flag = atomicAdd(counter, 1) == blocks - 1;
+    __threadfence();
+  }
+  __syncthreads();
+  return *flag != 0;
+}
+
+__device__ __forceinline__ void ff_merge(FF& a, float hi, float lo) {
+  a.add(hi);
+  a.lo = __fadd_rn(a.lo, lo);
+}
+
+// block_sum without float64, which a block of 512 threads would wait on:
+// totals on thread 0. smem: K * 32 entries, blockDim.x a multiple of 32.
+template <int K>
+__device__ __forceinline__ void block_sum_ff(FF (&v)[K], float2* smem) {
+  const int tid = threadIdx.x;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float hi = __shfl_down_sync(0xffffffffu, v[k].hi, off);
+      const float lo = __shfl_down_sync(0xffffffffu, v[k].lo, off);
+      if ((tid & 31) < off) ff_merge(v[k], hi, lo);
+    }
+    if ((tid & 31) == 0) smem[k * 32 + (tid >> 5)] = {v[k].hi, v[k].lo};
+  }
+  __syncthreads();
+  if (tid == 0)
+#pragma unroll
+    for (int k = 0; k < K; ++k)
+      for (int i = 1; i < static_cast<int>(blockDim.x >> 5); ++i) ff_merge(v[k], smem[k * 32 + i].x, smem[k * 32 + i].y);
+}
+
+// Sum K accumulators over a block and, in the block that comes last, over all
+// `blocks` of them: true there, with the totals on thread 0.
+// partial: K entries per block.
+template <int K>
+__device__ __forceinline__ bool reduce_blocks(FF (&v)[K], volatile float* partial, int block, int blocks,
+                                              int* counter, float2* smem, int* flag) {
+  block_sum_ff(v, smem);
+  if (threadIdx.x == 0)
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      partial[2 * (block * K + k)] = v[k].hi;
+      partial[2 * (block * K + k) + 1] = v[k].lo;
+    }
+  if (!last_block(counter, blocks, flag)) return false;
+#pragma unroll
+  for (int k = 0; k < K; ++k) v[k] = {0.0f, 0.0f};
+  for (int i = threadIdx.x; i < blocks; i += blockDim.x)
+#pragma unroll
+    for (int k = 0; k < K; ++k) ff_merge(v[k], partial[2 * (i * K + k)], partial[2 * (i * K + k) + 1]);
+  block_sum_ff(v, smem);
+  return true;
+}
+
+// The sizes with an FftFixed; first_radix(n) tells Python the table layout.
+#define FA_FFT_DISPATCH(N_, ...)                                            \
+  switch (N_) {                                                             \
+    case 240: { using FFT = FftFixed<15, 16>; __VA_ARGS__ } break;          \
+    case 256: { using FFT = FftFixed<16, 16>; __VA_ARGS__ } break;          \
+    case 270: { using FFT = FftFixed<15, 18>; __VA_ARGS__ } break;          \
+    case 480: { using FFT = FftFixed<20, 24>; __VA_ARGS__ } break;          \
+    default:  { using FFT = FftAny; __VA_ARGS__ }                           \
+  }
+
+}  // namespace iqa
+}  // namespace fa
+
+#endif
