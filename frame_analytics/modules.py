@@ -36,7 +36,7 @@ from .perceptual import lpips
 from .ssimulacra2 import ssimulacra2
 from .ms_gmsd import ms_gmsd as _ms_gmsd
 from .vifp import vifp as _vifp
-from .iwssim import iw_ssim as _iw_ssim
+from .iwssim import _runs_native as _iw_ssim_runs_native, iw_ssim as _iw_ssim
 from .dss import dss as _dss
 from .nlpd import nlpd as _nlpd
 from .fsim import fsim as _fsim, fsimc as _fsimc
@@ -845,8 +845,9 @@ class StreamingMetrics:
     ``butteraugli`` (max-norm), ``butteraugli_3norm``, ``cvvdp`` (each frame as
     an image; :class:`CVVDP` scores a clip). They all
     share one CUDA graph when capturable, so scoring a frame on ten metrics
-    can still be one replay. IW-SSIM uses eager scoring because its eigenvalue
-    calculation synchronizes with the host.
+    can still be one replay. With IW-SSIM among them that takes its CUDA kernel:
+    without it (no compiler, float64 frames) every metric is scored eagerly,
+    because the eigenvalue calculation synchronizes with the host.
 
     ``lpips`` is capturable because the trunk weights are loaded and moved to
     the device during the pre-capture warm-up, so the captured region contains
@@ -975,11 +976,13 @@ class StreamingMetrics:
         return out
 
     def _try_capture(self):
-        # torch.linalg.eigh synchronizes with the host. Attempting to capture
-        # IW-SSIM can invalidate the CUDA stream before the fallback runs.
-        if "iw_ssim" in self.metrics:
-            return
         try:
+            # Outside its CUDA kernel IW-SSIM needs torch.linalg.eigh, which
+            # synchronizes with the host. Attempting to capture that can
+            # invalidate the CUDA stream before the fallback runs.
+            if "iw_ssim" in self.metrics and not _iw_ssim_runs_native(
+                    self.ref, self.dist, data_range=self._L):
+                return
             # Preload capturability hazards *before* the side stream so the
             # captured region holds convolutions/kernels only. NOTE: must NOT
             # run under inference_mode — caches (windows, weights, compiled
