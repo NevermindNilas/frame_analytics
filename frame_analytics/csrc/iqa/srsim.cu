@@ -1,4 +1,4 @@
-// SR-SIM / SR-SIMc on CUDA: three launches.
+// SR-SIM / SR-SIMc on CUDA: two launches.
 //
 //   front    colour transform and decimation straight from the input
 //   then, one step after the other within a launch (see draw_ticket):
@@ -8,8 +8,8 @@
 //            FFT, log amplitude minus its 3 x 3 mean, inverse FFT
 //   lines    inverse FFT of two rows, squared magnitude, horizontal blur
 //   blur     vertical blur and the extrema of the saliency map
-//   and last
-//   pool     bicubic saliency at the decimated size, gradients, similarity
+//   pool     gradients and chroma while the saliency is still under way, then
+//            its bicubic resize to the decimated size, similarity, weighted sums
 //
 // The 3 x 3 mean repeats the spectrum's edges instead of wrapping around, so
 // next to them it is not symmetric: the inverse transform is a complex one.
@@ -248,8 +248,8 @@ __device__ __forceinline__ void blur_task(int im, int task, const float* __restr
 // pool
 // --------------------------------------------------------------------------
 
-// All blocks of the usual sizes run at once, and all loads of a block are in
-// flight together: the latency of memory is paid once.
+// All blocks of the usual sizes fit on the device at once, so they fetch what
+// the front made before the saliency is there.
 constexpr int BW = 32, BH = 16, SW = BW + 2, SH = BH + 2;
 constexpr int THREADS = 256, ROUNDS = BW * BH / THREADS;
 constexpr int MH = 10, MW = 14;              // saliency samples under a tile, see patch_fits
@@ -267,13 +267,14 @@ __host__ inline bool patch_fits(int held, int tile, int m, int n) {
   return static_cast<long>((n < tile ? n : tile) - 1) * m <= static_cast<long>(held - 5) * n;
 }
 
+// step, steps: counter of the last saliency step and its tasks
 template <int P>
-__global__ void __launch_bounds__(THREADS)
-pool_kernel(const float* __restrict__ planes, const float* __restrict__ sal,
-            const unsigned int* __restrict__ extrema, Dims d, float c2, float c3, float lambda,
-            volatile float* partial, int* counter, double* __restrict__ out) {
-  __shared__ PoolShared sm;
-  const int n = blockIdx.y, task = blockIdx.x, tasks = gridDim.x;
+__device__ __forceinline__ void pool_task(int n, int task, int tasks, const float* __restrict__ planes,
+                                          const float* __restrict__ sal,
+                                          const unsigned int* __restrict__ extrema, const Dims& d,
+                                          float c2, float c3, float lambda, volatile float* partial,
+                                          int* counter, double* __restrict__ out, const int* step, int steps,
+                                          PoolShared& sm) {
   const int tid = threadIdx.x, h1 = d.hs + 1, w1 = d.ws + 1, across = (d.w + BW - 1) / BW;
   const int x0 = task % across * BW, y0 = task / across * BH;
   const long px = d.px();
@@ -281,21 +282,14 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ sal,
   const int m0 = resize_taps(y0, h1, d.h, d.ih, d.cubic).i - 1;    // first row and column of the patch
   const int l0 = resize_taps(x0, w1, d.w, d.iw, d.cubic).i - 1;
 
-  // every load of the tile, then every store
   constexpr int HALO = (2 * SH * SW + THREADS - 1) / THREADS, CELLS = MH * MW;
   constexpr int PATCH = (2 * CELLS + THREADS - 1) / THREADS;
-  float v[HALO], u[PATCH], c[ROUNDS][4], mn[2], inv[2];
+  float v[HALO], u[PATCH], c[ROUNDS][4], local[ROUNDS], mn[2], inv[2];
 #pragma unroll
   for (int j = 0; j < HALO; ++j) {           // luma, edges repeated
     const int e = tid + j * THREADS, side = e >= SH * SW, i = e - side * SH * SW;
     const int gy = clampi(y0 + i / SW - 1, d.h), gx = clampi(x0 + i % SW - 1, d.w);
     v[j] = i < SH * SW ? pl[side * P * px + static_cast<long>(gy) * d.w + gx] : 0.0f;
-  }
-#pragma unroll
-  for (int j = 0; j < PATCH; ++j) {
-    const int e = tid + j * THREADS, side = e >= CELLS, i = e - side * CELLS;
-    const int my = clampi(m0 + i / MW, h1), mx = clampi(l0 + i % MW, w1);
-    u[j] = i < CELLS ? sal[(static_cast<long>(2 * n + side) * h1 + my) * w1 + mx] : 0.0f;
   }
   if (P == 3)
 #pragma unroll
@@ -308,12 +302,30 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ sal,
       c[j][3] = q[5 * px];
     }
 #pragma unroll
+  for (int j = 0; j < HALO; ++j) if (tid + j * THREADS < 2 * SH * SW) sm.ys[tid + j * THREADS] = v[j];
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < ROUNDS; ++j) {
+    const float* g = sm.ys + (tid / BW + j * (THREADS / BW)) * SW + tid % BW;
+    local[j] = fast_sqrt(1.0f - dissim(scharr<SW>(g), scharr<SW>(g + SH * SW), c2));
+    if (P == 3 && lambda != 0.0f) {
+      const float sc = (1.0f - dissim(c[j][0], c[j][1], c3)) * (1.0f - dissim(c[j][2], c[j][3], c3));
+      local[j] *= sc > 0.0f ? expf(lambda * logf(sc)) : 0.0f;
+    }
+  }
+
+  wait_step(step, steps);
+#pragma unroll
+  for (int j = 0; j < PATCH; ++j) {
+    const int e = tid + j * THREADS, side = e >= CELLS, i = e - side * CELLS;
+    const int my = clampi(m0 + i / MW, h1), mx = clampi(l0 + i % MW, w1);
+    u[j] = i < CELLS ? sal[(static_cast<long>(2 * n + side) * h1 + my) * w1 + mx] : 0.0f;
+  }
+#pragma unroll
   for (int side = 0; side < 2; ++side) {
     mn[side] = key_value(~extrema[2 * (2 * n + side)]);
     inv[side] = key_value(extrema[2 * (2 * n + side) + 1]);
   }
-#pragma unroll
-  for (int j = 0; j < HALO; ++j) if (tid + j * THREADS < 2 * SH * SW) sm.ys[tid + j * THREADS] = v[j];
 #pragma unroll
   for (int j = 0; j < PATCH; ++j) if (tid + j * THREADS < 2 * CELLS) sm.patch[tid + j * THREADS] = u[j];
 #pragma unroll
@@ -342,15 +354,8 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ sal,
 #pragma unroll
       for (int k = 0; k < 4; ++k) s[side] = fmaf(t.w[k], sm.mid[side][(t.i - 1 + k - m0) * BW + x], s[side]);
     }
-    const float* g = sm.ys + r * SW + x;
-    float q = (1.0f - dissim(s[0], s[1], C1))
-              * fast_sqrt(1.0f - dissim(scharr<SW>(g), scharr<SW>(g + SH * SW), c2));
-    if (P == 3 && lambda != 0.0f) {
-      const float sc = (1.0f - dissim(c[j][0], c[j][1], c3)) * (1.0f - dissim(c[j][2], c[j][3], c3));
-      q *= sc > 0.0f ? expf(lambda * logf(sc)) : 0.0f;
-    }
     const float w = fmaxf(s[0], s[1]);
-    sum[0].add_prod(q, w);
+    sum[0].add_prod(local[j] * (1.0f - dissim(s[0], s[1], C1)), w);
     sum[1].add(w);
   }
   if (reduce_blocks(sum, partial + 4L * n * tasks, task, tasks, counter + n, sm.sums, &sm.flag) && tid == 0) {
@@ -360,24 +365,25 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ sal,
 }
 
 // --------------------------------------------------------------------------
-// saliency: all steps in one launch
+// the launch of all steps
 // --------------------------------------------------------------------------
 
-constexpr int STEPS = 4;
+constexpr int STEPS = 4;                     // before the pool
 
 struct Buffers {
   const float *planes, *win;
   const float2 *th, *tw;
   int* counters;                             // ticket, steps done, pool blocks done per pair
   unsigned int* extrema;
-  float *level, *rows, *sal;
+  float *level, *rows, *sal, *part;
   float2 *spec, *Q;
+  double* out;
 };
-struct Steps { int per_image[STEPS], tasks[STEPS]; };
+struct Steps { int per_image[STEPS], tasks[STEPS], tiles; };
 
-template <class FFTH, class FFTW>
+template <class FFTH, class FFTW, int P>
 __global__ void __launch_bounds__(THREADS)
-saliency_kernel(Dims d, int P, FftPlan ph, FftPlan pw, Steps st, int cells, Buffers b) {
+steps_kernel(Dims d, FftPlan ph, FftPlan pw, Steps st, int cells, float c2, float c3, float lambda, Buffers b) {
   extern __shared__ float2 tables[];
   __shared__ int held;
   // the tables are fetched while the ticket is on its way
@@ -387,8 +393,14 @@ saliency_kernel(Dims d, int P, FftPlan ph, FftPlan pw, Steps st, int cells, Buff
   if (threadIdx.x < WIN) win[threadIdx.x] = b.win[threadIdx.x];
   float2* smem = tables + d.hs + d.ws + WIN / 2 + ((d.hs + d.ws + WIN / 2) & 1);
   int task = draw_ticket(b.counters, &held), step = 0;
-  while (task >= st.tasks[step]) task -= st.tasks[step++];
+  while (step < STEPS && task >= st.tasks[step]) task -= st.tasks[step++];
   int* done = b.counters + 1;
+  if (step == STEPS) {
+    pool_task<P>(task / st.tiles, task % st.tiles, st.tiles, b.planes, b.sal, b.extrema, d, c2, c3, lambda,
+                 b.part, done + STEPS, b.out, done + STEPS - 1, st.tasks[STEPS - 1],
+                 *reinterpret_cast<PoolShared*>(smem));
+    return;
+  }
   if (step > 0) wait_step(done + step - 1, st.tasks[step - 1]);
   const int im = task / st.per_image[step], i = task % st.per_image[step];
   switch (step) {
@@ -454,7 +466,7 @@ FA_API int fa_iqa_cuda_srsim(const void* x, const void* y, int dtype, int N, int
 
   int ch = 0, cw = 0;
   FA_SRSIM_DISPATCH(hs, ws, { ch = FFTH::cells(ph); cw = FFTW::cells(pw); })
-  const long smem = std::max({(ws + static_cast<long>(cw)) * 8, 4L * (static_cast<long>(ch) + hs) * 8 + 4L * hs * 4,
+  const long smem = std::max({static_cast<long>(sizeof(PoolShared)), (ws + static_cast<long>(cw)) * 8, 4L * (static_cast<long>(ch) + hs) * 8 + 4L * hs * 4,
                               2L * cw * 8});
   const long tables = (hs + static_cast<long>(ws) + WIN / 2 + 1) * 8;
   if (tables + smem > 48 * 1024 - 64 || ph.span > THREADS || pw.span > THREADS) return FA_E_SHAPE;
@@ -467,11 +479,13 @@ FA_API int fa_iqa_cuda_srsim(const void* x, const void* y, int dtype, int N, int
     steps.per_image[i] = per_image[i];
     all += steps.tasks[i] = per_image[i] * I;
   }
-  const long tiles = static_cast<long>(div_up(d.w, BW)) * div_up(d.h, BH);
+  steps.tiles = div_up(d.w, BW) * div_up(d.h, BH);
+  if (static_cast<long>(steps.tiles) * N > (1 << 30)) return FA_E_SHAPE;
+  all += steps.tiles * N;
   const long n_zero = 1 + STEPS + N + 2L * I;
   long at = 0;
   const auto take = [&](long bytes) { const long o = at; at += (bytes + 255) / 256 * 256; return o; };
-  const long o_zero = take(n_zero * 4), o_part = take(16L * N * tiles), o_level = take(I * 4L);
+  const long o_zero = take(n_zero * 4), o_part = take(16L * N * steps.tiles), o_level = take(I * 4L);
   const long o_planes = take(static_cast<long>(I) * P * px * 4);
   const long o_spec = take(static_cast<long>(I) * d.hw * hs * 8);
   const long o_q = take(static_cast<long>(I) * hs * ws * 8);
@@ -501,6 +515,8 @@ FA_API int fa_iqa_cuda_srsim(const void* x, const void* y, int dtype, int N, int
   b.level = fp(o_level);
   b.rows = fp(o_rows);
   b.sal = fp(o_sal);
+  b.part = fp(o_part);
+  b.out = out;
   b.spec = reinterpret_cast<float2*>(base + o_spec);
   b.Q = reinterpret_cast<float2*>(base + o_q);
   d.ih = 0.5f / d.h;
@@ -519,12 +535,11 @@ FA_API int fa_iqa_cuda_srsim(const void* x, const void* y, int dtype, int N, int
   })
   FA_LAUNCH_CHECK();
   FA_SRSIM_DISPATCH(hs, ws, {
-    saliency_kernel<FFTH, FFTW><<<all, THREADS, tables + smem, st>>>(d, P, ph, pw, steps, ch, b);
+    if (P == 3)
+      steps_kernel<FFTH, FFTW, 3><<<all, THREADS, tables + smem, st>>>(d, ph, pw, steps, ch, c2f, c3f, lf, b);
+    else
+      steps_kernel<FFTH, FFTW, 1><<<all, THREADS, tables + smem, st>>>(d, ph, pw, steps, ch, c2f, c3f, lf, b);
   })
-  FA_LAUNCH_CHECK();
-  const auto pool = P == 3 ? pool_kernel<3> : pool_kernel<1>;
-  pool<<<dim3(tiles, N), THREADS, 0, st>>>(b.planes, b.sal, b.extrema, d, c2f, c3f, lf, fp(o_part),
-                                           zero + 1 + STEPS, out);
   FA_LAUNCH_CHECK();
   return FA_OK;
 }
