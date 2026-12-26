@@ -32,6 +32,8 @@ sys.path.insert(0, str(ROOT))
 
 # option sets beyond the defaults; add the ones a kernel claims to support
 OPTIONS = {
+    "mse": [], "psnr": [], "l1": [], "charbonnier": [], "huber": [], "ssim": [], "ms_ssim": [],
+    "gmsd": [dict(downsample=False)], "gms": [dict(downsample=False)],
     "ms_gmsd": [dict(downsample=False), dict(weights=(0.2, 0.5, 0.3))],
     "vifp": [dict(num_scales=3), dict(sigma_n_sq=1.0)],
     "iw_ssim": [dict(weight_mode="ratio")],
@@ -44,7 +46,8 @@ OPTIONS = {
     "ssimulacra2": [], "butteraugli": [dict(pnorm=3), dict(intensity_target=250.0)],
     "cvvdp": [dict(display=d) for d in ("standard_fhd", "standard_hdr_pq", "standard_hdr_hlg")],
 }
-MIN_SIDE = {"iw_ssim": 176, "cvvdp": 64}
+MIN_SIDE = {"ms_ssim": 176, "iw_ssim": 176, "cvvdp": 64}
+NO_RANGE = {"mse", "l1", "charbonnier", "huber"}   # take raw values
 RGB_ONLY = {"fsimc", "srsimc", "vsi", "mdsi", "ciede2000", "scielab", "flip"}
 
 # modules whose PyTorch path computes in float32 whatever the input's dtype
@@ -97,11 +100,43 @@ def images(n, c, h, w, kind, seed):
     return x.clamp(0, 1), y.clamp(0, 1)
 
 
+class CountCalls:
+    """The core libraries (fa_cpu, fa_cuda), counting kernel calls."""
+
+    def __init__(self, ext, calls):
+        self._ext, self._calls = ext, calls
+
+    def __getattr__(self, name):
+        v = getattr(self._ext, name)
+        if name in ("cpu", "cuda") and v is not None:
+            return CountCalls(v, self._calls)
+        if not name.startswith(("fa_cpu_", "fa_cuda_")) or name.endswith(("num_threads", "pool_run")):
+            return v
+
+        def counted(*a):
+            self._calls[0] += 1
+            return v(*a)
+        return counted
+
+
+@contextlib.contextmanager
+def pytorch_only():
+    """Neither the core kernels nor the image-metric ones."""
+    from frame_analytics import _iqa_native, backend
+    prev, backend.load = backend.load, lambda force=False: None
+    try:
+        with _iqa_native.disabled():
+            yield
+    finally:
+        backend.load = prev
+
+
 def check(metric, device, slack, atol, verbose):
     import torch
 
     import frame_analytics as fa
     from frame_analytics import _iqa_native as nat
+    from frame_analytics import backend
 
     torch.set_num_threads(int(os.environ.get("FA_CHECK_THREADS", "8")))
     fa.set_compile_enabled(False)          # same numbers, no compile time
@@ -115,6 +150,10 @@ def check(metric, device, slack, atol, verbose):
         return orig(*a, **k)
 
     nat.call = counted
+    ext = backend.load()
+    if ext is not None:
+        wrapped = CountCalls(ext, calls)
+        backend.load = lambda force=False: wrapped
     lo = MIN_SIDE.get(metric, 48)
     cases = []
     for kind in ("noise", "blur", "faint", "flat", "dark", "clip"):
@@ -135,7 +174,7 @@ def check(metric, device, slack, atol, verbose):
         cases.append(((2, 3, 280, 301), "noise", "u8", dict(luma="matlab", crop_border=4)))
 
     worst: dict = {}
-    ok = True
+    ok, fell_back = True, 0
     for i, (shape, kind, dt, opt) in enumerate(cases):
         x, y = images(*shape, kind, 1000 + i)
         L = 1.0
@@ -144,7 +183,9 @@ def check(metric, device, slack, atol, verbose):
         elif dt == "f16":
             x, y = x.half(), y.half()
         x, y = x.to(device), y.to(device)
-        kw = dict(opt, data_range=L, reduction="none")
+        kw = dict(opt, reduction="none")
+        if metric not in NO_RANGE:
+            kw["data_range"] = L
         with warnings.catch_warnings(), torch.no_grad():
             warnings.simplefilter("error" if "FA_CHECK_STRICT" in os.environ else "ignore")
             calls[0] = 0
@@ -152,25 +193,30 @@ def check(metric, device, slack, atol, verbose):
             used = calls[0] > 0
             mean = fn(x, y, **dict(kw, reduction="mean"))
             same = fn(x, x.clone(), **kw)
-            with nat.disabled():
+            with pytorch_only():
+                native = calls[0]
                 k64 = dict(kw, dtype=torch.float64) if "dtype" in params else kw
                 with float64_core(metric):
                     r64 = (fn(x.double(), y.double(), **k64) if dt != "u8" or "dtype" not in params
                            else fn(x, y, **k64))
                 r32 = fn(x, y, **kw)
                 same_ref = fn(x, x.clone(), **kw)
+                # PSNR averages the squared error over the batch, not the dB
+                mean_ref = (float(fn(x, y, **dict(kw, reduction="mean"))) if metric == "psnr"
+                            else float(new.double().mean()))
+                assert calls[0] == native, "the reference ran a kernel"
         en = float((new.double() - r64.double()).abs().max())
         eo = float((r32.double() - r64.double()).abs().max())
         finite = bool(torch.isfinite(new).all()) == bool(torch.isfinite(r64).all())
         if not math.isfinite(en) and finite and torch.equal(new.double().isinf(), r64.double().isinf()):
             en = eo = 0.0
-        em = abs(float(mean) - float(new.double().mean()))
+        em = 0.0 if float(mean) == mean_ref else abs(float(mean) - mean_ref)
         ident = bool(((same.double() - same_ref.double()).abs() <= 1e-7).all()
                      or torch.equal(same.double(), same_ref.double()))
         if not ident:
             # the float32 PyTorch path may itself round away from the exact
             # score of identical images; hitting the float64 one is as good
-            with warnings.catch_warnings(), torch.no_grad(), nat.disabled():
+            with warnings.catch_warnings(), torch.no_grad(), pytorch_only():
                 warnings.simplefilter("ignore")
                 same64 = (fn(x.double(), x.double(), **k64) if dt != "u8" or "dtype" not in params
                           else fn(x, x.clone(), **k64))
@@ -178,6 +224,7 @@ def check(metric, device, slack, atol, verbose):
         good = (finite and ident and new.shape == r64.shape and new.dtype == r32.dtype
                 and not em > 1e-6 * max(1.0, abs(float(mean))))
         ok &= good
+        fell_back += not used and not opt      # an option may be PyTorch-only
         group = kind if kind in ("flat", "clip") else "ordinary"
         wn, wo = worst.get(group, (0.0, 0.0))
         worst[group] = (max(wn, en), max(wo, eo))
@@ -192,6 +239,9 @@ def check(metric, device, slack, atol, verbose):
         limit = max(slack * wo, atol)
         ok &= wn <= limit
         parts.append(f"{group} {wn:.1e} (torch32 {wo:.1e}){'' if wn <= limit else ' <-- OVER'}")
+    if fell_back:           # agreeing with itself proves nothing
+        ok = False
+        parts.append(f"NO KERNEL RAN in {fell_back} cases {nat.status()['errors'] or ''}")
     print(f"{'PASS' if ok else 'FAIL'}  {metric:12s} {device:4s} worst kernel error: " + ", ".join(parts))
     return ok
 
