@@ -580,6 +580,25 @@ def _native(x4, y4, L: float, d: CVVDPDisplay, fps: Optional[float] = None,
     return out
 
 
+def _native_keep(x4, y4, rx, ry, at: int) -> None:
+    """Write the last frames of ``x4``, ``y4`` to the rings; ``at``, how many
+    frames of the clip came before ``x4[0]``."""
+    cap, n = rx.shape[0], x4.shape[0]
+    if not x4.is_cuda:
+        x4, y4, _, (n, c, h, w), (_, sc, sh) = _iqa_native.pair(x4, y4)
+        for i in range(max(0, n - cap), n):
+            _iqa_native.call(x4, "cvvdp_keep", "pppp ii iii ll", x4[i], y4[i], rx, ry,
+                             (at + i) % cap, x4.element_size(), c, h, w, sc, sh)
+        return
+    i = max(0, n - cap)
+    while i < n:
+        slot = (at + i) % cap
+        k = min(n - i, cap - slot)
+        rx[slot:slot + k].copy_(x4[i:i + k])
+        ry[slot:slot + k].copy_(y4[i:i + k])
+        i += k
+
+
 # --------------------------------------------------------------------------- #
 # pooling
 # --------------------------------------------------------------------------- #
@@ -697,14 +716,8 @@ class CVVDPState:
                 rings = [torch.empty((cap,) + tuple(x4.shape[1:]), device=x4.device,
                                      dtype=x4.dtype) for _ in range(2)]
             self._codes = (*rings, L, d)
-        i, total = max(0, x4.shape[0] - cap), x4.shape[0]
-        while i < total:
-            slot = (self.frames + i) % cap
-            k = min(total - i, cap - slot)
-            for ring, new in zip(rings, (x4, y4)):
-                ring[slot:slot + k].copy_(new[i:i + k])
-            i += k
-        self.frames += total
+        _native_keep(x4, y4, *rings, self.frames)
+        self.frames += x4.shape[0]
         self._q.append(q)
         return True
 

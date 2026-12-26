@@ -824,4 +824,25 @@ FA_API int fa_iqa_cpu_cvvdp(const void* x, const void* y, int dtype, int N, int 
   })
 }
 
+// Copies one frame of each image to slot `slot` of the rings a stream keeps.
+// Torch's own copy runs on OpenMP threads, which would have to share the cores
+// with the pool's while those are still spinning after the kernel.
+FA_API int fa_iqa_cpu_cvvdp_keep(const void* x, const void* y, void* past_x, void* past_y,
+                                 int slot, int size, int C, int H, int W, int64_t sc, int64_t sh) {
+  using namespace fa::iqa;
+  if (!x || !y || !past_x || !past_y) return FA_E_ARG;
+  if (slot < 0 || size < 1 || C < 1 || H < 1 || W < 1) return FA_E_SHAPE;
+  constexpr int ROWS = 64;                       // a task's
+  const int parts = (H + ROWS - 1) / ROWS;
+  const size_t row = static_cast<size_t>(W) * size, frame = row * H * C;
+  return parallel_for(static_cast<int64_t>(2) * C * parts, [&](int64_t n) {
+    const int part = static_cast<int>(n % parts), c = static_cast<int>(n / parts) % C;
+    const bool second = n >= static_cast<int64_t>(C) * parts;
+    const char* const from = static_cast<const char*>(second ? y : x) + c * sc * size;
+    char* const to = static_cast<char*>(second ? past_y : past_x) + slot * frame + c * H * row;
+    for (int r = part * ROWS; r < std::min(H, (part + 1) * ROWS); ++r)
+      std::memcpy(to + r * row, from + r * sh * size, row);
+  });
+}
+
 }  // extern "C"
