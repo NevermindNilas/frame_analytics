@@ -7,9 +7,9 @@ namespace fa {
 namespace iqa {
 namespace {
 
-template <int R_, int R0, int R3, int R5, int BW_, int S_>
+template <int R_, int R0, int R3, int R5, int BW_, int S_, int NT_, int PX_>
 struct Scielab {
-  static constexpr int R = R_, BW = BW_, S = S_;
+  static constexpr int R = R_, BW = BW_, S = S_, NT = NT_, PX = PX_;
   static constexpr bool REFLECT = true;
   // three Gaussians on the achromatic plane, two each on RG and BY; the first
   // of each plane is narrow, the others reach the full radius
@@ -60,7 +60,10 @@ struct Scielab {
   }
 };
 
-typedef Scielab<14, 2, 3, 5, 32, 32> Scielab30;    // up to 30 pixels per degree
+// by pixels per degree: up to 30 (the default), 47, 66
+typedef Scielab<14, 2, 3, 5, 32, 32, 256, 4> Scielab30;
+typedef Scielab<22, 4, 6, 9, 32, 16, 256, 4> Scielab47;
+typedef Scielab<32, 6, 9, 13, 16, 24, 192, 2> Scielab66;
 
 template <class M>
 int launch(const sep::Input& in, int R, const double* taps, double inv_range, double* out, void* work,
@@ -99,7 +102,11 @@ FA_API int fa_iqa_cuda_scielab(const void* x, const void* y, int dtype, int N, i
   const sep::Input in{x, y, dtype, (float)inv_range, s, sep::aligned_quads(x, y, dtype, s)};
   if (R <= 14 && r0 <= 2 && r3 <= 3 && r5 <= 5)
     return launch<Scielab30>(in, R, taps, inv_range, out, work, work_bytes, st);
-  return FA_E_ARG;
+  if (R <= 22 && r0 <= 4 && r3 <= 6 && r5 <= 9)
+    return launch<Scielab47>(in, R, taps, inv_range, out, work, work_bytes, st);
+  if (R <= 32 && r0 <= 6 && r3 <= 9 && r5 <= 13)
+    return launch<Scielab66>(in, R, taps, inv_range, out, work, work_bytes, st);
+  return FA_E_SHAPE;   // wider than any configuration
 }
 
 }  // extern "C"

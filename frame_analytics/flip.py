@@ -1,7 +1,6 @@
 """FLIP difference evaluator (Andersson et al. 2020).
 
-Torch-only NCHW implementation. Input conventions follow
-:mod:`frame_analytics.functional` (helpers reused).
+Input conventions follow :mod:`frame_analytics.functional` (helpers reused).
 
 Pipeline: sRGB EOTF decode -> linear RGB -> XYZ (D65) -> YCxCz (linearised
 CIELAB) -> per-channel CSF spatial filtering -> back to linear RGB, clamped
@@ -11,6 +10,10 @@ to the unit cube -> CIELAB -> Hunt adjustment -> HyAB distance -> ``^qc``
 derivative Gaussian responses (``w = 0.082``), ``((1/sqrt2) * df)^qf``.
 Final error: ``delta_c^(1 - delta_f)``; mean-pooled. Lower is better, 0 for
 identical inputs (exactly), saturates at 1.
+
+A no-grad call at float32 precision runs the whole pipeline in one native
+kernel (``csrc/iqa/flip.{cpp,cu}``; on CUDA up to about 148 pixels per degree).
+Everything else takes the PyTorch path below.
 """
 
 from __future__ import annotations

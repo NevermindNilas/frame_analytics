@@ -12,9 +12,9 @@ namespace fa {
 namespace iqa {
 namespace {
 
-template <int R_, int RN, int RF, int BW_, int S_>
+template <int R_, int RN, int RF, int BW_, int S_, int NT_, int PX_>
 struct Flip {
-  static constexpr int R = R_, BW = BW_, S = S_;
+  static constexpr int R = R_, BW = BW_, S = S_, NT = NT_, PX = PX_;
   static constexpr bool REFLECT = false;
   // row filters: A, RG, the two Gaussians of BY, then on y the edge and point
   // derivatives and their Gaussian
@@ -90,7 +90,9 @@ struct Flip {
   }
 };
 
-typedef Flip<10, 6, 9, 32, 32> Flip67;     // up to about 73 pixels per degree
+// by pixels per degree: up to 71 (the default is 67), up to 148
+typedef Flip<10, 6, 9, 32, 32, 256, 4> Flip71;
+typedef Flip<20, 15, 19, 32, 16, 256, 2> Flip148;
 
 template <class M>
 int launch(const sep::Input& in, double gain, double eps, double cmax, double pc, double pt, int R,
@@ -137,8 +139,10 @@ FA_API int fa_iqa_cuda_flip(const void* x, const void* y, int dtype, int N, int 
   const Shape s{N, 3, H, W, sn, sc, sh};
   const sep::Input in{x, y, dtype, (float)inv_range, s, sep::aligned_quads(x, y, dtype, s)};
   if (R <= 10 && rn <= 6 && rf <= 9)
-    return launch<Flip67>(in, gain, eps, cmax, pc, pt, R, taps, inv_range, out, work, work_bytes, st);
-  return FA_E_ARG;
+    return launch<Flip71>(in, gain, eps, cmax, pc, pt, R, taps, inv_range, out, work, work_bytes, st);
+  if (R <= 20 && rn <= 15 && rf <= 19)
+    return launch<Flip148>(in, gain, eps, cmax, pc, pt, R, taps, inv_range, out, work, work_bytes, st);
+  return FA_E_SHAPE;   // wider than any configuration
 }
 
 }  // extern "C"

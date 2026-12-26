@@ -77,10 +77,10 @@ static __global__ void mean_rows_kernel(const double* __restrict__ partial, int 
                                         double count, double* __restrict__ out) {
   __shared__ double smem[32];
   const int n = blockIdx.x;
-  const long lo = n < N ? static_cast<long>(n) * cols : 0L;
-  const long hi = n < N ? lo + cols : static_cast<long>(N) * cols;
+  const int64_t lo = n < N ? static_cast<int64_t>(n) * cols : 0;
+  const int64_t hi = n < N ? lo + cols : static_cast<int64_t>(N) * cols;
   double v[1] = {0.0};
-  for (long i = lo + threadIdx.x; i < hi; i += blockDim.x) v[0] += partial[i];
+  for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) v[0] += partial[i];
   block_sum(v, smem);
   if (threadIdx.x == 0) out[n] = n < N ? v[0] / count : v[0] / (count * N);
 }

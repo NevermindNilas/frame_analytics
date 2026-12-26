@@ -1,6 +1,6 @@
 """S-CIELab spatial colour difference (Zhang & Wandell 1996).
 
-Torch-only NCHW pipeline (no extensions, no SciPy)::
+NCHW pipeline (no SciPy)::
 
     sRGB (NCHW) -> linear RGB -> XYZ (D65) -> opponent (Poirson & Wandell)
       -> per-channel separable Gaussian CSF filtering (PPD-scaled)
@@ -13,6 +13,10 @@ Input conventions and compile policy follow :mod:`frame_analytics.functional`
 (helpers reused): NCHW RGB, ``data_range`` inference, ``reduction`` in
 ``{"mean", "none"}``, float32 work dtype unless the input is float64, float64
 final reduction.
+
+A no-grad call at float32 precision runs the whole pipeline in one native
+kernel (``csrc/iqa/scielab.{cpp,cu}``; on CUDA up to 66 pixels per degree).
+Everything else takes the PyTorch path below.
 """
 
 from __future__ import annotations

@@ -118,10 +118,10 @@ __device__ __forceinline__ float delta_e(const Lab& p, const Lab& q, const Weigh
   return q_sqrt(fmaxf(fmaf(l, l, fmaf(ch, ch, fmaf(h, h, RT * ch * h))), 0.0f));
 }
 
-// Rows of W pixels, `total` of them in all (a dense image is one long run cut
+// Rows of W pixels, `total` of them in all (a dense image is one int64_t run cut
 // into rows of any width). WORD: uint8 planes on 4-byte boundaries, read four
 // pixels at a time.
-struct Run { int w, h; long total, sn, sc, sh; };
+struct Run { int w, h; int64_t total, sn, sc, sh; };
 
 template <typename T, bool WORD>
 __global__ __launch_bounds__(NT) void de_kernel(const T* __restrict__ x, const T* __restrict__ y, Run g,
@@ -137,14 +137,14 @@ __global__ __launch_bounds__(NT) void de_kernel(const T* __restrict__ x, const T
     __syncthreads();
   }
   const int cx = (blockIdx.x * blockDim.x + tid) * PX;
-  const long base = blockIdx.z * g.sn;
+  const int64_t base = blockIdx.z * g.sn;
   FF acc = {0.0f, 0.0f};
   if (cx < g.w) {
     const int y1 = min((static_cast<int>(blockIdx.y) + 1) * rows, g.h);
     for (int r = blockIdx.y * rows; r < y1; ++r) {
-      const long left = g.total - (static_cast<long>(r) * g.w + cx);
+      const int64_t left = g.total - (static_cast<int64_t>(r) * g.w + cx);
       if (left <= 0) break;
-      const long o = base + r * g.sh + cx;
+      const int64_t o = base + r * g.sh + cx;
       if (WORD) {
         unsigned int w[6];
         #pragma unroll
@@ -160,7 +160,7 @@ __global__ __launch_bounds__(NT) void de_kernel(const T* __restrict__ x, const T
           for (int i = 0; i < 6; ++i) v[i] = lut[(w[i] >> (8 * j)) & 255u];
           d[j] = delta_e(to_lab(v[0], v[1], v[2]), to_lab(v[3], v[4], v[5]), k);
         }
-        const long n = min(left, static_cast<long>(g.w - cx));
+        const int64_t n = min(left, static_cast<int64_t>(g.w - cx));
         if (n < 4) {
           d[3] = 0.0f;
           if (n < 3) d[2] = 0.0f;
@@ -186,7 +186,7 @@ __global__ __launch_bounds__(NT) void de_kernel(const T* __restrict__ x, const T
   double v[1] = {acc.value()};
   block_sum(v, smem);
   if (tid == 0)
-    partial[(static_cast<long>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] = v[0];
+    partial[(static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] = v[0];
 }
 
 }  // namespace
@@ -204,7 +204,7 @@ FA_API int fa_iqa_cuda_ciede2000(const void* x, const void* y, int dtype, int N,
   if (N < 1 || H < 1 || W < 1 || N > 65535) return FA_E_SHAPE;
   const bool word = dtype == FA_U8 && work &&
       ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y) | sn | sc | sh) & 3) == 0;
-  const long total = static_cast<long>(H) * W;
+  const int64_t total = static_cast<int64_t>(H) * W;
   Run g{W, H, total, sn, sc, sh};
   if (sh == W) {                      // dense: whole blocks, whatever the width
     g.w = 1024;

@@ -89,9 +89,9 @@ FA_API int fa_iqa_cpu_scielab(const void* x, const void* y, int dtype, int N, in
     const int rad[7] = {r0, R, R, r3, R, r5, R};
     for (int c = 0; c < 7; ++c) {
       p.rad[c] = rad[c];
-      p.col[c] = {c, rad[c], c < 3 ? 0 : c < 5 ? 1 : 2, c != 0 && c != 3 && c != 5};
+      p.col[c] = {c, rad[c], c < 3 ? 0 : c < 5 ? 1 : 2, c != 0 && c != 3 && c != 5, false};
     }
-    p.set_taps(taps, 0u);
+    p.set_taps(taps);
     return sep::run(x, y, dtype, N, H, W, sn, sc, sh, inv_range, p, Front{}, Error{}, out);
   })
 }

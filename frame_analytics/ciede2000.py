@@ -1,4 +1,4 @@
-"""CIEDE2000 colour difference -- torch-only counterpart of the libvmaf id-4 gap.
+"""CIEDE2000 colour difference -- the counterpart of the libvmaf id-4 gap.
 
 sRGB -> XYZ -> Lab (D65) followed by the CIEDE2000 formula of Sharma et al.
 ("The CIEDE2000 Color-Difference Formula: Implementation Notes, Supplementary
@@ -9,9 +9,11 @@ API mirrors :mod:`frame_analytics.functional`: inputs are ``(N,3,H,W)`` RGB
 (or ``(3,H,W)``), ``data_range`` defaults to 255 for integer input and 1.0
 for float, ``reduction="mean"`` gives a scalar and ``"none"`` gives ``(N,)``,
 and ``return_map=True`` gives the per-pixel delta-E map ``(N,1,H,W)``.
-Compute in the working dtype, final reduction in float64; elementwise regions
-run through :func:`functional._maybe_compile` (``dynamic=True``) with its
-permanent eager fallback.
+A no-grad call at float32 precision runs one fused native kernel
+(``csrc/iqa/ciede2000.{cpp,cu}``). Gradients, float64, maps and machines without
+a compiler take the PyTorch path: compute in the working dtype, final reduction
+in float64; elementwise regions run through :func:`functional._maybe_compile`
+(``dynamic=True``) with its permanent eager fallback.
 """
 
 from __future__ import annotations

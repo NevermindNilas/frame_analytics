@@ -129,9 +129,9 @@ FA_API int fa_iqa_cpu_flip(const void* x, const void* y, int dtype, int N, int H
     // outputs A, RG, BY, edge x, point x, edge y, point y
     for (int f = 0; f < 8; ++f) {
       const int c = f < 7 ? f : 6;
-      p.col[f] = {c, rad[c], f < 3 ? f : f - 1, f == 3};
+      p.col[f] = {c, rad[c], f < 3 ? f : f - 1, f == 3, f == 6};
     }
-    p.set_taps(taps, 1u << 6);
+    p.set_taps(taps);
     return sep::run(x, y, dtype, N, H, W, sn, sc, sh, inv_range, p, Front{k.gain}, Error{k}, out);
   })
 }
