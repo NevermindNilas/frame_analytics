@@ -21,6 +21,7 @@ from typing import Optional
 
 import torch
 
+from . import _iqa_native
 from . import functional as _F
 from ._metric_utils import per_image_pair
 from .functional import set_compile_enabled
@@ -272,6 +273,16 @@ def delta_e_00(
     return de.to(cdt)
 
 
+def _native(x4, y4, L: float, kL: float, kC: float, kH: float) -> torch.Tensor:
+    """The fused kernel: ``(N + 1,)`` float64, the per-image means and their mean."""
+    x4, y4, code, (n, _, h, w), strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(n + 1, dtype=torch.float64, device=x4.device)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "ciede2000", "ppi iii lll dddd p", x4, y4, code, n, h, w, *strides,
+        1.0 / L, kL, kC, kH, out)
+    return out
+
+
 def ciede2000(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -296,6 +307,12 @@ def ciede2000(
         raise ValueError(f"ciede2000 needs 3-channel RGB, got {x4.shape[1]} channels")
     L = float(data_range) if data_range is not None else _F._infer_data_range(x4)
     wdt = _F._work_dtype(x4, dtype)
+    if not return_map and _iqa_native.usable(x4, y4, wdt):
+        try:
+            out = _native(x4, y4, L, float(kL), float(kC), float(kH))
+            return out[:-1] if reduction == "none" else out[-1]
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("CIEDE2000", exc)
 
     with _F._no_autocast(x4):
         dmap = _rgb_pair_to_demap(

@@ -15,11 +15,13 @@ identical inputs (exactly), saturates at 1.
 
 from __future__ import annotations
 
+import ctypes
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _F
 from ._metric_utils import _PlaneCorr, per_image_pair, plane_conv
 from .functional import set_compile_enabled
@@ -540,6 +542,37 @@ def _flip_fused(x4, y4, L: float, ppdv: float, wdt, gain: float, eps: float,
     return err.mean(dim=(1, 2, 3), dtype=torch.float64)
 
 
+@torch.inference_mode(False)
+def _native_taps(ppd: float):
+    """``(R, rn, rf, taps)`` for the kernels: the fused banks as one-sided host
+    doubles, 7 row then 8 column filters, the BY pair times its masses. ``rn``
+    leaves out what the narrow A / RG Gaussians have below 2^-28 of their peak,
+    a thirtieth of a float32 rounding."""
+    key = ("native", round(ppd, 6))
+    hit = _kernel_cache.get(key)
+    if hit is None:
+        rows, cols, R, (m0, m1, mtot), (rsp, _) = _fused_banks(ppd, "cpu", torch.float64)
+        half = torch.cat([rows, cols])[:, R:].clone()
+        half[7 + 2] *= m0 / mtot
+        half[7 + 3] *= m1 / mtot
+        rn = max(int((k > k[0] * 2.0 ** -28).nonzero().max()) for k in half[:2])
+        flat = half.flatten().tolist()
+        hit = (R, rn, (rsp[4][1] - rsp[4][0]) // 2, (ctypes.c_double * len(flat))(*flat))
+        _kernel_cache[key] = hit
+    return hit
+
+
+def _native(x4, y4, L: float, ppdv: float, gain: float, eps: float) -> torch.Tensor:
+    """The fused kernel: ``(N + 1,)`` float64, the per-image means and their mean."""
+    R, rn, rf, taps = _native_taps(ppdv)
+    x4, y4, code, (n, _, h, w), strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(n + 1, dtype=torch.float64, device=x4.device)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "flip", "ppi iii lll ddd ddd iii pp", x4, y4, code, n, h, w, *strides,
+        1.0 / L, gain, eps, _CMAX_QC, _PC, _PT, R, rn, rf, ctypes.addressof(taps), out)
+    return out
+
+
 def flip(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -576,6 +609,12 @@ def flip(
     wdt = _F._work_dtype(x4, dtype)
     gain = 2.0 ** float(exposure) if exposure else 1.0
     if _use_separable():
+        if not return_map and _iqa_native.usable(x4, y4, wdt):
+            try:
+                out = _native(x4, y4, L, ppdv, gain, float(eps))
+                return out[:-1] if reduction == "none" else out[-1]
+            except _iqa_native.Declined as exc:
+                _iqa_native.warn_once("FLIP", exc)
         out = _flip_fused(x4, y4, L, ppdv, wdt, gain, eps, return_map)
         if return_map:
             return out

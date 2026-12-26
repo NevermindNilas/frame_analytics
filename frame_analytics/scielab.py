@@ -17,12 +17,14 @@ final reduction.
 
 from __future__ import annotations
 
+import ctypes
 import math
 from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _F
 from ._metric_utils import _PlaneCorr, per_image_pair, plane_conv
 from .functional import set_compile_enabled
@@ -474,6 +476,36 @@ def _scielab_fused(x4, y4, L: float, ppd: float, wdt, S, O, Minv, white, mode: i
     return d.mean(dtype=torch.float64)
 
 
+@torch.inference_mode(False)
+def _native_taps(ppd: float, h: int, w: int):
+    """``(R, r0, r3, r5, taps)`` for the kernels: the fused bank as one-sided host
+    doubles, 7 row then 7 column filters, the latter times their weight."""
+    key = ("native", round(ppd, 6), _support_width(ppd, h, w))
+    hit = _kernel_cache.get(key)
+    if hit is None:
+        bank, P, src, wts, spans = _fused_banks(ppd, h, w, torch.float64, "cpu")
+        if src != (0, 0, 0, 1, 1, 2, 2):
+            raise _iqa_native.Declined("scielab: not the standard CSF layout")
+        half = bank[:, P:]
+        flat = torch.cat([half, half * torch.tensor(wts, dtype=torch.float64)[:, None]])
+        flat = flat.flatten().tolist()
+        r0, r3, r5 = ((spans[c][1] - spans[c][0]) // 2 for c in (0, 3, 5))
+        hit = (P, r0, r3, r5, (ctypes.c_double * len(flat))(*flat))
+        _kernel_cache[key] = hit
+    return hit
+
+
+def _native(x4, y4, L: float, ppd: float) -> torch.Tensor:
+    """The fused kernel: ``(N + 1,)`` float64, the per-image means and their mean."""
+    R, r0, r3, r5, taps = _native_taps(ppd, x4.shape[2], x4.shape[3])
+    x4, y4, code, (n, _, h, w), strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(n + 1, dtype=torch.float64, device=x4.device)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "scielab", "ppi iii lll d iiii pp", x4, y4, code, n, h, w, *strides,
+        1.0 / L, R, r0, r3, r5, ctypes.addressof(taps), out)
+    return out
+
+
 def scielab(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -501,6 +533,12 @@ def scielab(
         raise ValueError(f"scielab needs RGB input, got {x4.shape[1]} channels")
     L = float(data_range) if data_range is not None else _F._infer_data_range(x4)
     wdt = _F._work_dtype(x4, dtype)
+    if _use_fused() and not return_map and _iqa_native.usable(x4, y4, wdt):
+        try:
+            out = _native(x4, y4, L, float(ppd))
+            return out[:-1] if reduction == "none" else out[-1]
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("S-CIELAB", exc)
     S, O, Minv, white = _colour_mats(wdt, x4.device)
     if _use_fused():
         mode = 0 if return_map else (1 if reduction == "none" else 2)
