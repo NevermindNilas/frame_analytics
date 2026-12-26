@@ -17,6 +17,8 @@ Metrics run in separate processes, ``--jobs`` at a time.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib
 import inspect
 import math
 import os
@@ -44,6 +46,26 @@ OPTIONS = {
 }
 MIN_SIDE = {"iw_ssim": 176, "cvvdp": 64}
 RGB_ONLY = {"fsimc", "srsimc", "vsi", "mdsi", "ciede2000", "scielab", "flip"}
+
+# modules whose PyTorch path computes in float32 whatever the input's dtype
+# (their ``_COMPUTE``): the float64 reference has to switch that over
+FLOAT32_CORE = {"psnr_hvs": "psnrhvs", "psnr_hvs_m": "psnrhvs"}
+
+
+@contextlib.contextmanager
+def float64_core(metric):
+    if metric not in FLOAT32_CORE:
+        yield
+        return
+    import torch
+    mod = importlib.import_module("frame_analytics." + FLOAT32_CORE[metric])
+    prev, mod._COMPUTE = mod._COMPUTE, torch.float64
+    mod._TBL_CACHE.clear()
+    try:
+        yield
+    finally:
+        mod._COMPUTE = prev
+        mod._TBL_CACHE.clear()
 
 
 def images(n, c, h, w, kind, seed):
@@ -132,8 +154,9 @@ def check(metric, device, slack, atol, verbose):
             same = fn(x, x.clone(), **kw)
             with nat.disabled():
                 k64 = dict(kw, dtype=torch.float64) if "dtype" in params else kw
-                r64 = (fn(x.double(), y.double(), **k64) if dt != "u8" or "dtype" not in params
-                       else fn(x, y, **k64))
+                with float64_core(metric):
+                    r64 = (fn(x.double(), y.double(), **k64) if dt != "u8" or "dtype" not in params
+                           else fn(x, y, **k64))
                 r32 = fn(x, y, **kw)
                 same_ref = fn(x, x.clone(), **kw)
         en = float((new.double() - r64.double()).abs().max())
