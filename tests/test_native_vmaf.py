@@ -1,0 +1,154 @@
+"""VMAF kernels against the portable path and against each other: the same bits."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import frame_analytics as fa
+from frame_analytics import _video_native as vn
+
+vm = sys.modules["frame_analytics.vmaf"]
+CUDA = torch.cuda.is_available() and vn.load_cuda() is not None
+DEVICES = ["cpu"] + (["cuda"] if CUDA else [])
+pytestmark = pytest.mark.skipif(vn.load_cpu() is None, reason="no native kernels")
+needs_cuda = pytest.mark.skipif(not CUDA, reason="no CUDA kernels")
+U16 = getattr(torch, "uint16", None)
+
+
+def clip(kind, n, h, w, bd=8, seed=0):
+    """(ref, dist) int32 code values, (N, 1, H, W)."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    f = np.arange(n)[:, None, None]
+    if kind == "noise":
+        x = rng.random((n, h, w))
+        y = x + 0.1 * rng.standard_normal((n, h, w))
+    elif kind == "flat":         # every statistic at its threshold
+        x = np.full((n, h, w), 0.5)
+        y = x + (xx > w / 2) / 255.0
+    elif kind == "extremes":     # black and white blocks, inverted here and there
+        x = (((xx // 7 + yy // 5 + f) % 2) > 0).astype(float)
+        y = np.where((xx + f) % 23 < 3, 1 - x, x)
+    else:                        # texture that moves, blurred and with noise
+        x = 0.5 + 0.2 * np.sin(xx / 5.0 + 0.7 * f) + 0.2 * np.cos(yy / 7.0 + xx / 31.0)
+        y = 0.5 + 0.8 * (x - 0.5) + 0.02 * rng.standard_normal((n, h, w))
+        x = x + 0.04 * rng.standard_normal((n, h, w))
+    mx = (1 << bd) - 1
+    return tuple(torch.from_numpy(np.round(np.clip(v, 0, 1) * mx).astype(np.int32))[:, None]
+                 for v in (np.broadcast_to(x, (n, h, w)), y))
+
+
+def same(a, b):
+    assert a.keys() == b.keys()
+    for k in a:
+        x, y = a[k].cpu(), b[k].cpu()
+        assert x.dtype == y.dtype == torch.float64
+        assert torch.equal(torch.nan_to_num(x, -1.0), torch.nan_to_num(y, -1.0)), (k, x, y)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("kind,n,h,w", [("texture", 2, 32, 32), ("texture", 3, 67, 129),
+                                        ("noise", 1, 35, 200), ("extremes", 2, 98, 33),
+                                        ("flat", 2, 40, 64)])
+def test_matches_portable_path(dev, kind, n, h, w, monkeypatch):
+    # torch has no rcpss, so both divide
+    monkeypatch.setattr(vm, "_USE_RCP", False)
+    r, d = (t.to(torch.uint8).to(dev) for t in clip(kind, n, h, w))
+    got = {e: fa.vmaf_features(r, d, exact=e) for e in (True, False)}
+    monkeypatch.setattr(vm, "_native_acc", lambda *a, **k: None)
+    same(got[True], fa.vmaf_features(r, d))
+    for k, v in fa.vmaf_features(r, d, exact=False).items():   # sums in another order
+        torch.testing.assert_close(got[False][k], v, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+
+@needs_cuda
+@pytest.mark.parametrize("kind", ["texture", "noise", "extremes", "flat"])
+def test_devices_agree(kind):
+    r, d = (t.to(torch.uint8) for t in clip(kind, 3, 149, 210, seed=3))
+    for e in (True, False):
+        same(fa.vmaf_features(r, d, exact=e), fa.vmaf_features(r.cuda(), d.cuda(), exact=e))
+
+
+@needs_cuda
+def test_computed_reciprocal_is_the_table(monkeypatch):
+    from frame_analytics import _video_cuda as vc
+    dev = torch.device("cuda", torch.cuda.current_device())
+    tab, bits = vc._rcp_table(dev)
+    if bits != 64:
+        pytest.skip("not an Intel table")
+    r, d = (t.to(torch.uint8).to(dev) for t in clip("noise", 4, 300, 400, seed=5))
+    a = fa.vmaf_features(r, d)
+    monkeypatch.setitem(vc._RCP_DEV, str(dev), (tab, 11))
+    same(a, fa.vmaf_features(r, d))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_bit_depths_and_dtypes_agree(dev):
+    for bd in (8, 10, 12, 16):
+        r, d = clip("texture", 2, 53, 77, bd, bd)
+        want = fa.vmaf_features(r, d, bit_depth=bd)
+        kinds = [torch.int32] + ([torch.int16] if bd < 16 else [U16] if U16 else [])
+        kinds += [torch.uint8] if bd == 8 else []
+        for t in kinds:
+            a, b = (torch.from_numpy(v.numpy().astype(str(t).split(".")[1])).to(dev)
+                    for v in (r, d))
+            same(fa.vmaf_features(a, b, bit_depth=bd), want)
+    r, d = clip("texture", 2, 53, 77)
+    same(fa.vmaf_features(*((t.to(torch.float32) / 255).to(dev) for t in (r, d))),
+         fa.vmaf_features(*(t.to(torch.uint8).to(dev) for t in (r, d))))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_batch_equals_single(dev):
+    """One frame and many take different routes on the GPU: a single frame's rows are cut into
+    pieces, a big batch's are not."""
+    r, d = (t.to(torch.uint8).to(dev) for t in clip("texture", 1, 70, 700, seed=9))
+    n = 120 if dev == "cuda" else 9
+    one = fa.vmaf(r, d, pairs=True, reduction="none", return_features=True)[1]
+    many = fa.vmaf(r.expand(n, -1, -1, -1), d.expand(n, -1, -1, -1), pairs=True,
+                   reduction="none", return_features=True)[1]
+    same({k: v.expand(n) for k, v in one.items()}, many)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_stream_and_chunks_equal_the_clip(dev, monkeypatch):
+    r, d = (t.to(torch.uint8).to(dev) for t in clip("texture", 6, 48, 130, seed=2))
+    whole = fa.vmaf_features(r, d)
+    score = fa.vmaf(r, d, reduction="none")
+    m = fa.VMAF(reduction="none")
+    for i in range(6):
+        m.update(r[i:i + 1], d[i:i + 1])
+    m.flush()
+    torch.testing.assert_close(m.compute(), score, rtol=0, atol=1e-10)
+    assert float(fa.vmaf(r, d)) == pytest.approx(float(score.mean()), abs=1e-10)
+    monkeypatch.setattr(vm, "_CHUNK_PIXELS", 2 * 48 * 130)
+    same(fa.vmaf_features(r, d), whole)
+    # planes with a row stride, and a view that has to be copied
+    pad = torch.zeros(6, 1, 48, 160, dtype=torch.uint8, device=dev)
+    a, b = pad.clone(), pad.clone()
+    a[..., 3:133], b[..., 3:133] = r, d
+    same(fa.vmaf_features(a[..., 3:133], b[..., 3:133]), whole)
+    same(fa.vmaf_features(r.flip(-1).flip(-1), d.mT.contiguous().mT), whole)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_identical_frames(dev):
+    r, _ = clip("texture", 2, 64, 90)
+    r = r.to(torch.uint8).to(dev)
+    f = fa.vmaf_features(r, r)
+    assert (f["adm2"] - 1).abs().max() < 1e-6
+    assert all((f[f"vif_scale{s}"] - 1).abs().max() < 1e-6 for s in range(4))
+    assert f["motion"][0] == 0 and f["motion"][1] > 0
+
+
+def test_falls_back_without_the_library(monkeypatch):
+    r, d = (t.to(torch.uint8) for t in clip("texture", 2, 40, 56))
+    want = fa.vmaf(r, d)
+    monkeypatch.setenv("FA_NATIVE", "0")
+    monkeypatch.setattr(vn, "load_cpu", lambda: None)
+    assert float(fa.vmaf(r, d)) == pytest.approx(float(want), abs=1e-4)

@@ -68,6 +68,9 @@ Implementation
 The feature extraction runs in the ``fa_video_cpu`` / ``fa_video_cuda``
 native kernels (shared with CAMBI and XPSNR; prebuilt in wheels, otherwise
 compiled once and cached) -- one call per chunk of frames, no ``torch.compile``.
+They filter, score and add up a band of rows at a time, so no per-pixel map
+is kept: 8 frames of 1080p need about 50 MiB on CUDA and next to nothing on
+the CPU beyond the images of the next scale.
 Without them (``FA_NATIVE=0``, no compiler, no prebuilt binary) a plain
 torch path computes the same features, slowly, with an exact ``1/d`` where
 libvmaf multiplies by ``rcp_s`` (``adm*`` within ~2e-7 of libvmaf).
@@ -83,6 +86,7 @@ a measurement.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import pathlib
@@ -865,36 +869,34 @@ def _powf(x: np.ndarray, y: float) -> np.ndarray:
     return out
 
 
-def _adm_finish(acc: torch.Tensor, full_h: int, full_w: int,
-                noise_weight: float = 0.03125):
-    """``(adm2 (N,), scales (N, 4))`` float64 from the accumulators, per
-    ``compute_adm``. (A few dozen numbers per frame, pooled on the host.)"""
-    third = float(_f32(1.0 / 3.0))
-    dev = acc.device
-    a32 = acc.to(torch.float32).cpu().numpy()            # (N, 4, 6)
-    # float accumulators -> powf(accum, 1/3) + noise, summed h + v + d
-    p = _powf(a32, third)
-    nums, dens = [], []
+@functools.lru_cache(maxsize=64)
+def _adm_noise(full_h: int, full_w: int, noise_weight: float) -> np.ndarray:
+    """``powf(area * noise_weight, 1/3)`` of the scored region per scale."""
+    area = []
     h, w = full_h, full_w
-    for s in range(4):
+    for _ in range(4):
         h, w = (h + 1) // 2, (w + 1) // 2
         top, bottom = _region(h)
         left, right = _region(w)
-        noise = _powf(np.asarray([(right - left) * (bottom - top) * noise_weight],
-                                 dtype=np.float32), third)[0]
-        q = torch.from_numpy(p[:, s] + noise)                    # float32
-        nums.append(q[:, 0] + q[:, 1] + q[:, 2])
-        dens.append(q[:, 3] + q[:, 4] + q[:, 5])
-    nums = torch.stack(nums, dim=1).to(torch.float64)
-    dens = torch.stack(dens, dim=1).to(torch.float64)
-    scales = nums / dens
-    num = nums.sum(dim=1)
-    den = dens.sum(dim=1)
+        area.append((right - left) * (bottom - top) * noise_weight)
+    return _powf(np.asarray(area, dtype=np.float32), float(_f32(1.0 / 3.0)))
+
+
+def _adm_finish(acc: torch.Tensor, full_h: int, full_w: int,
+                noise_weight: float = 0.03125):
+    """``(adm2 (N,), scales (N, 4))`` float64 from the accumulators, per
+    ``compute_adm``; all on the host."""
+    # float accumulators -> powf(accum, 1/3) + noise, summed h + v + d
+    q = _powf(acc.to(torch.float32).numpy(), float(_f32(1.0 / 3.0)))       # (N, 4, 6)
+    q = q + _adm_noise(full_h, full_w, noise_weight)[:, None]              # float32
+    q = torch.from_numpy(q).unbind(dim=2)
+    nums = (q[0] + q[1] + q[2]).to(torch.float64)
+    dens = (q[3] + q[4] + q[5]).to(torch.float64)
     limit = 1e-10 * (full_w * full_h) / (1920.0 * 1080.0)
-    num = torch.where(num < limit, torch.zeros_like(num), num)
-    den = torch.where(den < limit, torch.zeros_like(den), den)
-    adm2 = torch.where(den == 0.0, torch.ones_like(num), num / den)
-    return adm2.to(dev), scales.to(dev)
+    num, den = nums.sum(dim=1), dens.sum(dim=1)
+    num = torch.where(num < limit, 0.0, num)
+    den = torch.where(den < limit, 0.0, den)
+    return torch.where(den == 0.0, 1.0, num / den), nums / dens
 
 
 # --------------------------------------------------------------------------- #
@@ -1178,25 +1180,36 @@ def _accumulate(r, d, bd, *, parts, vif_egl=100.0, adm_egl=100.0, prev_blur=None
 def _features_chunk(r, d, bd, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
                     parts=("adm", "motion", "vif"), exact=True):
     h, w = r.shape[-2:]
+    dev = r.device
     acc = _accumulate(r, d, bd, parts=parts, vif_egl=vif_egl, adm_egl=adm_egl,
                       prev_blur=prev_blur, exact=exact)
-    out: Dict[str, torch.Tensor] = {}
+    # a few dozen numbers per frame: one trip to the host (powf has to happen
+    # there), one back
+    if "raw" in acc:
+        raw = acc["raw"].cpu()
+        n = r.shape[0]
+        vif, adm, sad = raw[:, :8].view(n, 4, 2), raw[:, 8:32].view(n, 4, 6), raw[:, 32]
+    else:
+        vif, adm, sad = (acc[k].cpu() if k in acc else None for k in ("vif", "adm", "sad"))
+    names, cols = [], []
     if "adm" in parts:
-        adm2, ascales = _adm_finish(acc["adm"], h, w)
-        out["adm2"] = adm2
-        for s in range(4):
-            out[f"adm_scale{s}"] = ascales[:, s]
+        adm2, scales = _adm_finish(adm, h, w)
+        names += ["adm2"] + [f"adm_scale{s}" for s in range(4)]
+        cols += [adm2, *scales.unbind(1)]
     if "motion" in parts:
-        m = _sad_finish(acc["sad"], h, w)
+        m = _sad_finish(sad, h, w)
         if prev_blur is None:
             m[0] = 0.0          # the first frame of a clip
-        out["motion"] = m
-        out["motion2"] = _motion2(m)
-        out["_blur_last"] = acc["blur_last"]
+        names += ["motion", "motion2"]
+        cols += [m, _motion2(m)]
     if "vif" in parts:
-        v = _vif_finish(acc["vif"])
-        for s in range(4):
-            out[f"vif_scale{s}"] = v[:, s]
+        names += [f"vif_scale{s}" for s in range(4)]
+        cols += _vif_finish(vif).unbind(1)
+    if dev.type != "cpu":
+        cols = torch.stack(cols).to(dev).unbind(0)
+    out: Dict[str, torch.Tensor] = dict(zip(names, cols))
+    if "motion" in parts:
+        out["_blur_last"] = acc["blur_last"]
     return out
 
 

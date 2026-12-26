@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import os
 
+import numpy as np
 import torch
 
 from . import _cabi
@@ -110,6 +111,11 @@ def _rcp_table(dev):
         table, bits = _video_native.rcp_table()
         if bits > 0:
             t = torch.from_numpy(table.view("int32")).to(dev)
+            if bits == 11:
+                # Intel's table: the kernel computes it instead (kIntelRcp)
+                mid = 1.0 + (np.arange(2048) + 0.5) / 2048.0
+                if np.array_equal(table.view("float32"), np.rint(8192.0 / mid) / 8192.0):
+                    bits = 64
             hit = (t, bits)
         else:
             hit = (None, 0)
@@ -120,24 +126,33 @@ def _rcp_table(dev):
 def vmaf_acc(lib, r, d, dtype_code, n, h, w, div, flags, params, sigma_nsq, adm_egl,
              prev_blur):
     """``fav_cuda_vmaf`` on ``r``'s device and current stream: the raw
-    accumulators as device tensors, no synchronisation."""
+    accumulators in one device tensor, no synchronisation."""
     dev = r.device
+    if dtype_code == 3 or (dtype_code == 0 and div != 1.0):
+        # validated code values: they fit 16 bits
+        r, d = (t if t is None else t.to(torch.int16).contiguous() for t in (r, d))
+        dtype_code = 1
     stream = torch.cuda.current_stream(dev).cuda_stream
     nbytes = ctypes.c_int64(0)
     _check(lib.fav_cuda_vmaf_workspace(n, h, w, flags, ctypes.byref(nbytes)),
            "fav_cuda_vmaf_workspace")
     ws = torch.empty(max(1, nbytes.value), dtype=torch.uint8, device=dev)
-    f64 = dict(dtype=torch.float64, device=dev)
-    vif = torch.zeros((n, 4, 2), **f64)
-    adm = torch.zeros((n, 4, 6), **f64)
-    sad = torch.zeros(n, **f64)
+    # per frame 4 x 2 VIF sums, 4 x 6 ADM sums, the SAD; those not asked for are not written
+    raw = torch.empty((n, 33), dtype=torch.float64, device=dev)
+    p = raw.data_ptr()
     blur = torch.empty((1, 1, h, w), dtype=torch.float32, device=dev) if flags & 4 else None
     tab, bits = _rcp_table(dev)
     code = lib.fav_cuda_vmaf(
         r.data_ptr(), None if d is None else d.data_ptr(), dtype_code, n, h, w, r.stride(0),
         r.stride(-2), div, flags, params.ctypes.data, sigma_nsq, adm_egl,
         None if prev_blur is None else prev_blur.data_ptr(),
-        None if blur is None else blur.data_ptr(), vif.data_ptr(), adm.data_ptr(),
-        sad.data_ptr(), None if tab is None else tab.data_ptr(), bits, ws.data_ptr(), stream)
+        None if blur is None else blur.data_ptr(), p, p + 64, p + 256, None if tab is None else tab.data_ptr(), bits, ws.data_ptr(), stream)
     _check(code, "fav_cuda_vmaf")
-    return {"vif": vif, "adm": adm, "sad": sad, "blur_last": blur}
+    out = {"raw": raw, "blur_last": blur}
+    if flags & 1:
+        out["vif"] = raw[:, :8].view(n, 4, 2)
+    if flags & 2:
+        out["adm"] = raw[:, 8:32].view(n, 4, 6)
+    if flags & 4:
+        out["sad"] = raw[:, 32]
+    return out
