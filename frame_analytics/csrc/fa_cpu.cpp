@@ -624,6 +624,8 @@ static int pixel_sums(const void* a, const void* b, int dtype,
                                           ((per + slices - 1) / slices + 63) & ~int64_t{63});
   const int64_t per_img_chunks = (per + chunk - 1) / chunk;
   const int64_t ntasks = per_img_chunks * n_images;
+  // up to about 8 us of work, waking the pool costs more than it saves
+  const bool serial = dtype == FA_U8 && op != FA_OP_CHARB && per * n_images <= 1 << 18;
   // the common shapes are a handful of tasks, and a heap allocation per call
   // is measurable against a reduction that now takes tens of microseconds
   double stack_partial[128];
@@ -650,7 +652,7 @@ static int pixel_sums(const void* a, const void* b, int dtype,
     const bool is_u8 = (dtype == FA_U8);
     const uint8_t* au = reinterpret_cast<const uint8_t*>(a);
     const uint8_t* bu = reinterpret_cast<const uint8_t*>(b);
-    pool().run(ntasks, [&](int64_t t) {
+    const auto slice = [&](int64_t t) {
       const int64_t img = t / per_img_chunks;
       const int64_t k = t - img * per_img_chunks;
       const int64_t s = img * per + k * chunk;
@@ -663,7 +665,12 @@ static int pixel_sums(const void* a, const void* b, int dtype,
         default: FA_CASE(FA_OP_HUBER)
       }
       partial[t] = v;
-    });
+    };
+    if (serial) {
+      for (int64_t t = 0; t < ntasks; ++t) slice(t);
+    } else {
+      pool().run(ntasks, slice);
+    }
   })
 
 #undef FA_CASE

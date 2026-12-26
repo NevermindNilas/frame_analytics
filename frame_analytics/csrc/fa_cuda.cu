@@ -317,96 +317,65 @@ __global__ void pixel_kernel(const T* __restrict__ a, const T* __restrict__ b,
   if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
 }
 
-// half / bfloat16: 8-wide (16-byte) vectorised loads. The generic kernel
-// moved 2 bytes per load and tops out near 660 GB/s on a 3090 -- the loop,
-// not DRAM, was the limit -- where float32 input reaches ~910. Every term is
-// the generic kernel's term, folded into the same TwoSum accumulator; only
-// which thread folds which element changes.
+// Every narrow type, 16 bytes per load: with one element per load the loop, not
+// DRAM, sets the pace for all but float32, and small frames need far fewer
+// blocks this way. The terms and the accumulator are the generic kernel's; only
+// which thread folds which element changes. uint8 MSE and L1 add up integers,
+// so their sums are exact.
+//
+// `a` and `b` point at 16-byte boundaries, `first` elements before the data. An
+// image may start and end anywhere: the elements outside whole vectors, fewer
+// than one vector at each end, go to the first threads of its first block.
 template <typename T, int OP>
-__global__ void pixel_kernel_v8(const uint4* __restrict__ a, const uint4* __restrict__ b,
-                                double* __restrict__ partial, long n_vec, long tail_start,
-                                const T* __restrict__ a_raw, const T* __restrict__ b_raw,
-                                long n_per_image, float param, int blocks_per_image,
-                                int img0) {
+__global__ void pixel_kernel_vec(const T* __restrict__ a, const T* __restrict__ b,
+                                 double* __restrict__ partial, int first,
+                                 long n_per_image, float param, int blocks_per_image,
+                                 int img0) {
   __shared__ double warp_sums[32];
+  constexpr int N = 16 / sizeof(T);
+  constexpr bool EXACT = std::is_same<T, unsigned char>::value &&
+                         (OP == FA_OP_MSE || OP == FA_OP_L1);
   const int img = img0 + static_cast<int>(blockIdx.y);   // chunked, as above
-  const long vec_base = static_cast<long>(img) * n_vec;
-  float thi = 0.0f, tlo = 0.0f;
-  const long stride = static_cast<long>(blockDim.x) * blocks_per_image;
-  for (long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_vec; i += stride) {
-    const uint4 va = a[vec_base + i];
-    const uint4 vb = b[vec_base + i];
-    const T* ea = reinterpret_cast<const T*>(&va);
-    const T* eb = reinterpret_cast<const T*>(&vb);
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      const float d = Ld<T>::get(ea, k) - Ld<T>::get(eb, k);
-      two_sum_acc(thi, tlo, pix_term<OP, float>(d, param));
-    }
-  }
-  const long img_base = static_cast<long>(img) * n_per_image;
-  for (long i = tail_start + static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < n_per_image; i += stride) {
-    const float d = Ld<T>::get(a_raw, img_base + i) - Ld<T>::get(b_raw, img_base + i);
-    two_sum_acc(thi, tlo, pix_term<OP, float>(d, param));
-  }
-  const double s = block_reduce_sum(
-      static_cast<double>(thi) + static_cast<double>(tlo), warp_sums);
-  if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
-}
-
-// uint8 specialisation: 4-wide vectorised loads. MSE and L1 additionally
-// accumulate in 64-bit integers, so their sums are bit-exact.
-template <int OP>
-__global__ void pixel_kernel_u8(const uchar4* __restrict__ a, const uchar4* __restrict__ b,
-                                double* __restrict__ partial, long n_vec, long tail_start,
-                                const unsigned char* __restrict__ a_raw,
-                                const unsigned char* __restrict__ b_raw,
-                                long n_per_image, float param, int blocks_per_image,
-                                int img0) {
-  __shared__ double warp_sums[32];
-  constexpr bool EXACT = (OP == FA_OP_MSE || OP == FA_OP_L1);
-  const int img = img0 + static_cast<int>(blockIdx.y);   // chunked, as above
-  const long vec_base = static_cast<long>(img) * n_vec;
+  const long lo = first + static_cast<long>(img) * n_per_image, hi = lo + n_per_image;
+  const long v0 = (lo + N - 1) / N, v1 = max(hi / N, v0);
 
   long long iacc = 0;
-  float fhi = 0.0f, flo = 0.0f;   // Charbonnier / Huber: TwoSum, as above
+  float thi = 0.0f, tlo = 0.0f;
   const long stride = static_cast<long>(blockDim.x) * blocks_per_image;
-  for (long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_vec; i += stride) {
-    const uchar4 va = a[vec_base + i];
-    const uchar4 vb = b[vec_base + i];
-    const int d0 = (int)va.x - (int)vb.x;
-    const int d1 = (int)va.y - (int)vb.y;
-    const int d2 = (int)va.z - (int)vb.z;
-    const int d3 = (int)va.w - (int)vb.w;
-    if (EXACT) {
-      if (OP == FA_OP_MSE) {
-        iacc += (long long)(d0 * d0) + (long long)(d1 * d1) +
-                (long long)(d2 * d2) + (long long)(d3 * d3);
+  for (long i = v0 + static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x; i < v1; i += stride) {
+    const uint4 va = reinterpret_cast<const uint4*>(a)[i];
+    const uint4 vb = reinterpret_cast<const uint4*>(b)[i];
+    const T* ea = reinterpret_cast<const T*>(&va);
+    const T* eb = reinterpret_cast<const T*>(&vb);
+    int s = 0;
+    #pragma unroll
+    for (int k = 0; k < N; ++k) {
+      if constexpr (EXACT) {
+        const int d = static_cast<int>(ea[k]) - static_cast<int>(eb[k]);
+        s += OP == FA_OP_MSE ? d * d : abs(d);
       } else {
-        iacc += (long long)(abs(d0) + abs(d1) + abs(d2) + abs(d3));
+        two_sum_acc(thi, tlo, pix_term<OP, float>(Ld<T>::get(ea, k) - Ld<T>::get(eb, k), param));
       }
-    } else {
-      two_sum_acc(fhi, flo, pix_term<OP, float>((float)d0, param));
-      two_sum_acc(fhi, flo, pix_term<OP, float>((float)d1, param));
-      two_sum_acc(fhi, flo, pix_term<OP, float>((float)d2, param));
-      two_sum_acc(fhi, flo, pix_term<OP, float>((float)d3, param));
     }
+    iacc += s;
   }
-  // ragged tail of this image
-  const long img_base = static_cast<long>(img) * n_per_image;
-  for (long i = tail_start + static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < n_per_image; i += stride) {
-    const int d = (int)a_raw[img_base + i] - (int)b_raw[img_base + i];
-    if (EXACT) {
-      iacc += (OP == FA_OP_MSE) ? (long long)(d * d) : (long long)abs(d);
-    } else {
-      two_sum_acc(fhi, flo, pix_term<OP, float>((float)d, param));
+  if (blockIdx.x == 0) {
+    const long head = lo + threadIdx.x, tail = v1 * N + threadIdx.x;
+    #pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const long i = e ? tail : head;
+      if (i >= (e ? hi : min(hi, v0 * N))) continue;
+      if constexpr (EXACT) {
+        const int d = static_cast<int>(a[i]) - static_cast<int>(b[i]);
+        iacc += OP == FA_OP_MSE ? d * d : abs(d);
+      } else {
+        two_sum_acc(thi, tlo, pix_term<OP, float>(Ld<T>::get(a, i) - Ld<T>::get(b, i), param));
+      }
     }
   }
   const double s = block_reduce_sum(
       EXACT ? static_cast<double>(iacc)
-            : static_cast<double>(fhi) + static_cast<double>(flo),
+            : static_cast<double>(thi) + static_cast<double>(tlo),
       warp_sums);
   if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
 }
@@ -2314,15 +2283,6 @@ FA_API int fa_cuda_pixel_reduce(const void* a, const void* b, int dtype,
   if (n_images > INT32_MAX) return FA_E_SHAPE;
   const float p = static_cast<float>(param);
 
-#define FA_PIX_U8(OP)                                                          \
-  for (int64_t i0 = 0; i0 < n_images; i0 += kMaxGridY) {                       \
-    dim3 grid(bpi, static_cast<unsigned>(std::min(kMaxGridY, n_images - i0))); \
-    pixel_kernel_u8<OP><<<grid, threads, 0, st>>>(                             \
-        reinterpret_cast<const uchar4*>(a), reinterpret_cast<const uchar4*>(b),\
-        partial, n_vec, tail, static_cast<const unsigned char*>(a),            \
-        static_cast<const unsigned char*>(b), n_per_image, p, bpi,             \
-        static_cast<int>(i0));                                                 \
-  }
 #define FA_PIX(SC, OP)                                                         \
   for (int64_t i0 = 0; i0 < n_images; i0 += kMaxGridY) {                       \
     dim3 grid(bpi, static_cast<unsigned>(std::min(kMaxGridY, n_images - i0))); \
@@ -2339,56 +2299,37 @@ FA_API int fa_cuda_pixel_reduce(const void* a, const void* b, int dtype,
   }
 
   bool done = false;
-  // The vectorised path needs each image's base to be 4-aligned, which means
-  // both the stride between images *and* the pointer itself.
-  //
-  // A contiguous tensor does not give you the second one: a slice of a bigger
-  // tensor is contiguous with a non-zero storage offset, so `x[:, :, 1:, :]`
-  // on an odd-width uint8 frame hands us a pointer at offset 1. A `uchar4`
-  // load from it faults, and a misaligned-address fault poisons the CUDA
-  // context -- the try/except fallback in backend.py cannot rescue the
-  // process, every later CUDA call in the interpreter dies too.
-  if (dtype == FA_U8 && (n_per_image % 4 == 0 || n_images == 1)) {
-    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
-    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
-    if (pa % 4 == 0 && pb % 4 == 0) {
-      const long n_vec = static_cast<long>(n_per_image / 4);
-      const long tail = n_vec * 4;
-      FA_PIX_DISPATCH(FA_PIX_U8);
-      FA_LAUNCH_CHECK();
-      done = true;
-    }
-  }
-
-  // half / bfloat16, 8 to a 16-byte load: same alignment rules as above
-#define FA_PIX_V8(OP)                                                          \
+  // 16-byte loads need 16-byte addresses, and a contiguous tensor does not
+  // promise one: a slice of a bigger tensor starts wherever its storage offset
+  // puts it. A misaligned load faults, and the fault poisons the CUDA context --
+  // the try/except fallback in backend.py cannot rescue the process. So start
+  // from the boundary below, which works if both inputs are off by the same.
+#define FA_PIX_VEC(OP)                                                         \
   for (int64_t i0 = 0; i0 < n_images; i0 += kMaxGridY) {                       \
-    dim3 grid(bpi, static_cast<unsigned>(std::min(kMaxGridY, n_images - i0))); \
-    pixel_kernel_v8<SC16, OP><<<grid, threads, 0, st>>>(                       \
-        reinterpret_cast<const uint4*>(a), reinterpret_cast<const uint4*>(b),  \
-        partial, n_vec, tail, static_cast<const SC16*>(a),                     \
-        static_cast<const SC16*>(b), n_per_image, p, bpi,                      \
-        static_cast<int>(i0));                                                 \
+    dim3 grid(blocks, static_cast<unsigned>(std::min(kMaxGridY, n_images - i0))); \
+    pixel_kernel_vec<SCV, OP><<<grid, threads, 0, st>>>(                       \
+        static_cast<const SCV*>(a) - first, static_cast<const SCV*>(b) - first, \
+        partial, first, n_per_image, p, blocks, static_cast<int>(i0));         \
   }
-  if (!done && (dtype == FA_F16 || dtype == FA_BF16) &&
-      (n_per_image % 8 == 0 || n_images == 1)) {
-    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
-    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
-    if (pa % 16 == 0 && pb % 16 == 0) {
-      const long n_vec = static_cast<long>(n_per_image / 8);
-      const long tail = n_vec * 8;
-      if (dtype == FA_F16) {
-        using SC16 = half_t;
-        FA_PIX_DISPATCH(FA_PIX_V8);
-      } else {
-        using SC16 = bf16_t;
-        FA_PIX_DISPATCH(FA_PIX_V8);
-      }
-      FA_LAUNCH_CHECK();
-      done = true;
+  int blocks = bpi;
+  const int size = dtype == FA_U8 ? 1 : dtype == FA_F32 ? 4 : 2;
+  const uintptr_t off = reinterpret_cast<uintptr_t>(a) % 16;
+  if (dtype != FA_F64 && off == reinterpret_cast<uintptr_t>(b) % 16 && off % size == 0) {
+    const int first = static_cast<int>(off) / size;
+    // Two blocks per SM fill it, and two loads per thread pay for a block.
+    const int64_t fill = std::max<int64_t>(1, 2 * sm_count(device) / n_images);
+    const int64_t work = n_per_image * size / (2 * 16 * threads) + 1;
+    blocks = static_cast<int>(std::min<int64_t>(bpi, std::min(fill, work)));
+    switch (dtype) {
+      case FA_U8:  { using SCV = unsigned char; FA_PIX_DISPATCH(FA_PIX_VEC); break; }
+      case FA_F16: { using SCV = half_t;        FA_PIX_DISPATCH(FA_PIX_VEC); break; }
+      case FA_BF16:{ using SCV = bf16_t;        FA_PIX_DISPATCH(FA_PIX_VEC); break; }
+      default:     { using SCV = float;         FA_PIX_DISPATCH(FA_PIX_VEC); break; }
     }
+    FA_LAUNCH_CHECK();
+    done = true;
   }
-#undef FA_PIX_V8
+#undef FA_PIX_VEC
 
 // Hoisted out of the dispatch macro below: a preprocessor directive may not
 // appear inside a macro's argument list.
@@ -2404,9 +2345,8 @@ FA_API int fa_cuda_pixel_reduce(const void* a, const void* b, int dtype,
 #undef FA_PIX_SC
 #undef FA_PIX_DISPATCH
 #undef FA_PIX
-#undef FA_PIX_U8
 
-  return finalize(partial, static_cast<int>(n_images), bpi,
+  return finalize(partial, static_cast<int>(n_images), blocks,
                   static_cast<double>(n_per_image),
                   static_cast<double>(n_images) * static_cast<double>(n_per_image),
                   psnr_bias, out_per_image, out_total, out_psnr_per_image,

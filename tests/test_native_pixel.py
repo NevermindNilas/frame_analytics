@@ -64,6 +64,21 @@ def test_matches_exact_sum(device, dtype, name):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [U8, F16, BF16, F32])
+def test_any_start_address(device, dtype):
+    """Images that start and end off the kernels' 16-byte load boundary."""
+    for n, size in ((1, 5), (3, 11), (2, 16), (3, 4099), (70, 33)):
+        x, y = pair((n, 1, 1, size), dtype, device, size)
+        for ox, oy in ((0, 0), (1, 1), (7, 7), (15, 15), (16, 0), (3, 8)):
+            a, b = (torch.cat([t.new_zeros(o), t.reshape(-1)])[o:].view_as(t)
+                    for t, o in ((x, ox), (y, oy)))
+            for fn, kw, term in CASES.values():
+                want = term((x.cpu().double() - y.cpu().double()).abs()).mean(dim=(1, 2, 3))
+                got = fn(a, b, reduction="none", **kw).cpu()
+                assert float(((got - want) / want.clamp_min(1e-12)).abs().max()) < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_uint8_sums_are_exact(device):
     x, y = pair((1, 3, 541, 963), U8, device)
     d = (x.cpu().long() - y.cpu().long()).abs()
