@@ -109,8 +109,12 @@ columns_kernel(const float2* __restrict__ spec, Dims d, FftPlan ph, const float2
 // rows: inverse along x, then the phase energy
 // --------------------------------------------------------------------------
 
+// More threads than the FFT has butterflies: they share the phase energy, half
+// of the arithmetic here.
+template <class FFT> constexpr int rows_threads() { const int t = 2 * FFT::max_threads(NS); return t < 1024 ? t : 1024; }
+
 template <class FFT>
-__global__ void __launch_bounds__(FFT::max_threads(NS), FFT::min_blocks(NS))
+__global__ void __launch_bounds__(rows_threads<FFT>())
 rows_kernel(const float2* __restrict__ Z, Dims d, FftPlan pw, const float2* __restrict__ tw, int im0,
             int o0, int no, float* __restrict__ energy, float* __restrict__ amp,
             float* __restrict__ fine) {
@@ -257,7 +261,8 @@ __device__ __forceinline__ float2 select_rank(const Get& get, int n, unsigned in
 
 constexpr int SAMPLE = 8192, SPREAD = 181;    // +-4 standard deviations of the sample median's rank
 constexpr int HELD = 7680;                    // candidates that fit in shared memory
-constexpr int SEL_T = 256, SEL_G = 16;        // threads, loads in flight per thread
+constexpr int BR_T = 1024, BR_G = 4;          // threads, loads in flight per thread
+constexpr int SEL_T = 512, SEL_G = 8;
 
 // Capacity of the candidate list of a map of px samples.
 // The bracket holds 2 * SPREAD / SAMPLE = 4.4% of it, give or take.
@@ -271,14 +276,14 @@ __global__ void bracket_kernel(const float* __restrict__ fine, Dims d, int step,
   const float* q = fine + blockIdx.x * d.px();
   const float none = __int_as_float(0x7f800000);
   float2 mm = {none, 0.0f};
-  for (int e = threadIdx.x; e < m; e += SEL_G * SEL_T) {
-    float v[SEL_G];
+  for (int e = threadIdx.x; e < m; e += BR_G * BR_T) {
+    float v[BR_G];
 #pragma unroll
-    for (int g = 0; g < SEL_G; ++g) v[g] = e + g * SEL_T < m ? q[(e + g * SEL_T) * step] : none;
+    for (int g = 0; g < BR_G; ++g) v[g] = e + g * BR_T < m ? q[(e + g * BR_T) * step] : none;
 #pragma unroll
-    for (int g = 0; g < SEL_G; ++g)
-      if (e + g * SEL_T < m) {
-        sample[e + g * SEL_T] = v[g];
+    for (int g = 0; g < BR_G; ++g)
+      if (e + g * BR_T < m) {
+        sample[e + g * BR_T] = v[g];
         mm = {fminf(mm.x, v[g]), fmaxf(mm.y, v[g])};
       }
   }
@@ -363,66 +368,69 @@ __global__ void select_kernel(const float* __restrict__ fine, Dims d, const doub
 // pool
 // --------------------------------------------------------------------------
 
+// Few enough threads that all blocks of the usual sizes run at once, with all
+// loads of a block in flight together: the latency of memory is paid once.
 constexpr int BW = 32, BH = 16, SW = BW + 2, SH = BH + 2;
-
-__device__ __forceinline__ float grad_mag(const float* v) {
-  const float gx = 3.0f * ((v[0] - v[2]) + (v[2 * SW] - v[2 * SW + 2])) + 10.0f * (v[SW] - v[SW + 2]);
-  const float gy = 3.0f * ((v[0] - v[2 * SW]) + (v[2] - v[2 * SW + 2])) + 10.0f * (v[1] - v[2 * SW + 1]);
-  return fast_sqrt(gx * gx + gy * gy) * (1.0f / 16.0f);
-}
-
-// 1 - (2ab + c) / (a^2 + b^2 + c)
-__device__ __forceinline__ float dissim(float a, float b, float c) {
-  const float t = a - b;
-  return t * t * fast_rcp(a * a + b * b + c);
-}
+constexpr int POOL_T = 256, ROUNDS = BW * BH / POOL_T;
 
 template <int P>
-__global__ void __launch_bounds__(BW * BH) pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy,
-                            const float* __restrict__ amp, const float* __restrict__ thresh, Dims d,
-                            volatile float* partial, int* counter, double* __restrict__ out) {
-  __shared__ float ys[2][SH * SW];
+__global__ void __launch_bounds__(POOL_T, 4)
+pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy, const float* __restrict__ amp,
+            const float* __restrict__ thresh, Dims d, volatile float* partial, int* counter,
+            double* __restrict__ out) {
+  __shared__ float ys[2 * SH * SW];
   __shared__ float2 smem[2 * 32];
   __shared__ int flag;
   const int n = blockIdx.z, tid = threadIdx.x;
   const int x0 = blockIdx.x * BW, y0 = blockIdx.y * BH;
   const long px = d.px();
   const float* pl = planes + 2L * n * P * px;
-  {
-    float v[3];                                // all of a thread's loads in flight at once
+  constexpr int HALO = (2 * SH * SW + POOL_T - 1) / POOL_T;
+  float v[HALO], en[ROUNDS][2 * NO], an[ROUNDS][2], c[ROUNDS][4], th[2 * NO];
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-      const int e = tid + j * BH * BW, side = e >= SH * SW, i = e - side * SH * SW;
-      const int gy = y0 + i / SW - 1, gx = x0 + i % SW - 1;
-      const bool in = i < SH * SW && gy >= 0 && gx >= 0 && gy < d.h && gx < d.w;
-      v[j] = in ? pl[side * P * px + static_cast<long>(gy) * d.w + gx] : 0.0f;
-    }
-#pragma unroll
-    for (int j = 0; j < 3; ++j)
-      if (tid + j * BH * BW < 2 * SH * SW) ys[0][tid + j * BH * BW] = v[j];
+  for (int j = 0; j < HALO; ++j) {
+    const int e = tid + j * POOL_T, side = e >= SH * SW, i = e - side * SH * SW;
+    const int gy = y0 + i / SW - 1, gx = x0 + i % SW - 1;
+    const bool in = i < SH * SW && gy >= 0 && gx >= 0 && gy < d.h && gx < d.w;
+    v[j] = in ? pl[side * P * px + static_cast<long>(gy) * d.w + gx] : 0.0f;
   }
+#pragma unroll
+  for (int j = 0; j < ROUNDS; ++j) {
+    const long at = static_cast<long>(min(y0 + tid / BW + j * (POOL_T / BW), d.h - 1)) * d.w
+                    + min(x0 + tid % BW, d.w - 1);
+#pragma unroll
+    for (int o = 0; o < 2 * NO; ++o) en[j][o] = energy[(2L * n * NO + o) * px + at];
+    an[j][0] = amp[2L * n * px + at];
+    an[j][1] = amp[(2L * n + 1) * px + at];
+    if (P == 3) {
+      c[j][0] = pl[px + at];
+      c[j][1] = pl[4 * px + at];
+      c[j][2] = pl[2 * px + at];
+      c[j][3] = pl[5 * px + at];
+    }
+  }
+#pragma unroll
+  for (int o = 0; o < 2 * NO; ++o) th[o] = thresh[2 * n * NO + o];
+#pragma unroll
+  for (int j = 0; j < HALO; ++j) if (tid + j * POOL_T < 2 * SH * SW) ys[tid + j * POOL_T] = v[j];
   __syncthreads();
   FF num = {0.0f, 0.0f}, den = {0.0f, 0.0f};
-  const int r = tid / BW, c = tid % BW, gy = y0 + r, gx = x0 + c;
-  if (gy < d.h && gx < d.w) {                  // one sample per thread
-    const long at = static_cast<long>(gy) * d.w + gx;
+#pragma unroll
+  for (int j = 0; j < ROUNDS; ++j) {
+    const int r = tid / BW + j * (POOL_T / BW), x = tid % BW;
+    if (y0 + r >= d.h || x0 + x >= d.w) continue;
     float pc[2];
 #pragma unroll
     for (int side = 0; side < 2; ++side) {
-      const long im = 2L * n + side;
       float e = 0.0f;
 #pragma unroll
-      for (int o = 0; o < NO; ++o)
-        e += fmaxf(energy[(im * NO + o) * px + at] - thresh[im * NO + o], 0.0f);
-      const float a = amp[im * px + at];
-      pc[side] = a > 0.0f ? e * fast_rcp(a) : 0.0f;
+      for (int o = 0; o < NO; ++o) e += fmaxf(en[j][side * NO + o] - th[side * NO + o], 0.0f);
+      pc[side] = an[j][side] > 0.0f ? e * fast_rcp(an[j][side]) : 0.0f;
     }
-    const float g1 = grad_mag(ys[0] + r * SW + c), g2 = grad_mag(ys[1] + r * SW + c);
-    float s = (1.0f - dissim(pc[0], pc[1], T1)) * (1.0f - dissim(g1, g2, T2));
+    const float* q = ys + r * SW + x;
+    float s = (1.0f - dissim(pc[0], pc[1], T1)) * (1.0f - dissim(scharr<SW>(q), scharr<SW>(q + SH * SW), T2));
     if (P == 3) {
-      const float si = 1.0f - dissim(pl[px + at], pl[4 * px + at], T3);
-      const float sq = 1.0f - dissim(pl[2 * px + at], pl[5 * px + at], T3);
-      const float b = si * sq;
+      const float b = (1.0f - dissim(c[j][0], c[j][1], T3)) * (1.0f - dissim(c[j][2], c[j][3], T3));
       const float m = expf(LAMBDA * logf(fabsf(b)));
       s *= b < 0.0f ? m * COS_PI_LAMBDA : m;
     }
@@ -430,11 +438,11 @@ __global__ void __launch_bounds__(BW * BH) pool_kernel(const float* __restrict__
     num.add_prod(s, pcm);
     den.add(pcm);
   }
-  FF v[2] = {num, den};
+  FF sum[2] = {num, den};
   const int blocks = gridDim.x * gridDim.y;
-  if (reduce_blocks(v, partial + 4L * n * blocks, blockIdx.y * gridDim.x + blockIdx.x, blocks,
+  if (reduce_blocks(sum, partial + 4L * n * blocks, blockIdx.y * gridDim.x + blockIdx.x, blocks,
                     counter + n, smem, &flag) && tid == 0)
-    out[n] = v[1].hi > 0.0f ? v[0].value() / v[1].value() : __longlong_as_double(0x7ff8000000000000LL);
+    out[n] = sum[1].hi > 0.0f ? sum[0].value() / sum[1].value() : __longlong_as_double(0x7ff8000000000000LL);
 }
 
 }  // namespace
@@ -444,7 +452,7 @@ __global__ void __launch_bounds__(BW * BH) pool_kernel(const float* __restrict__
 extern "C" {
 
 // First radix of the fixed-size FFT of length n (its table layout), 0 if none.
-FA_API int fa_iqa_cuda_fft_radix(int n) {
+FA_API int fa_iqa_cuda_fsim_radix(int n) {
   using namespace fa::iqa;
   FA_FFT_DISPATCH(n, return FFT::R1;)
 }
@@ -543,7 +551,7 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
       })
       FA_LAUNCH_CHECK();
       FA_FFT_DISPATCH(d.w, {
-        const int T = FFT::threads(pw, NS);
+        const int t = 2 * FFT::threads(pw, NS), T = t < rows_threads<FFT>() ? t : rows_threads<FFT>();
         rows_kernel<FFT><<<dim3(d.h, ni), T, sm_row, st>>>(Z, d, pw, tw, i, o, orients, fp(o_en), fp(o_amp),
                                                            fp(o_fine));
       })
@@ -554,17 +562,17 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
   int step = static_cast<int>(px / SAMPLE) > 1 ? static_cast<int>(px / SAMPLE) : 1;
   const auto common = [](int a, int b) { while (b) { const int t = a % b; a = b; b = t; } return a; };
   while (common(step, d.w) > 1) --step;
-  bracket_kernel<<<I * NO, SEL_T, 0, st>>>(fp(o_fine), d, step, br);
+  bracket_kernel<<<I * NO, BR_T, 0, st>>>(fp(o_fine), d, step, br);
   FA_LAUNCH_CHECK();
   select_kernel<<<dim3(div_up(static_cast<int>(px), SEL_T * SEL_G), I * NO), SEL_T, 0, st>>>(
       fp(o_fine), d, make_double4(noise[0], noise[1], noise[2], noise[3]), br, fp(o_list), fp(o_thr));
   FA_LAUNCH_CHECK();
   float* part = fp(o_part);
   if (chroma)
-    pool_kernel<3><<<dim3(gx, gy, N), BW * BH, 0, st>>>(fp(o_planes), fp(o_en), fp(o_amp), fp(o_thr), d,
+    pool_kernel<3><<<dim3(gx, gy, N), POOL_T, 0, st>>>(fp(o_planes), fp(o_en), fp(o_amp), fp(o_thr), d,
                                                     part, zero, out);
   else
-    pool_kernel<1><<<dim3(gx, gy, N), BW * BH, 0, st>>>(fp(o_planes), fp(o_en), fp(o_amp), fp(o_thr), d,
+    pool_kernel<1><<<dim3(gx, gy, N), POOL_T, 0, st>>>(fp(o_planes), fp(o_en), fp(o_amp), fp(o_thr), d,
                                                     part, zero, out);
   FA_LAUNCH_CHECK();
   return FA_OK;

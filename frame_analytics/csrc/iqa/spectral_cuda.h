@@ -31,16 +31,85 @@ __device__ __forceinline__ float fast_rcp(float x) {
   return r;
 }
 
+__device__ __forceinline__ float median5(const float* v) {
+  const float lo = fmaxf(fminf(v[0], v[1]), fminf(v[2], v[3])), hi = fminf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+  return fmaxf(fminf(lo, hi), fminf(fmaxf(lo, hi), v[4]));
+}
+
 // A level most of an h x w plane is near, whatever single samples do: the median
 // of the centre and the quarter points. Taking it off before an FFT whose DC is
 // not used cuts the rounding error.
-__device__ __forceinline__ float plane_level(const float* __restrict__ p, int h, int w) {
-  const long y0 = h / 4, y1 = 3 * h / 4;
+__device__ __forceinline__ void level_samples(const float* __restrict__ p, int h, int w, float (&v)[5]) {
+  const long y0 = h / 4 * static_cast<long>(w), y1 = 3 * h / 4 * static_cast<long>(w);
   const int x0 = w / 4, x1 = 3 * w / 4;
-  const float a = p[y0 * w + x0], b = p[y0 * w + x1], c = p[y1 * w + x0], d = p[y1 * w + x1];
-  const float e = p[static_cast<long>(h / 2) * w + w / 2];
-  const float lo = fmaxf(fminf(a, b), fminf(c, d)), hi = fminf(fmaxf(a, b), fmaxf(c, d));
-  return fmaxf(fminf(lo, hi), fminf(fmaxf(lo, hi), e));
+  v[0] = p[y0 + x0];
+  v[1] = p[y0 + x1];
+  v[2] = p[y1 + x0];
+  v[3] = p[y1 + x1];
+  v[4] = p[static_cast<long>(h / 2) * w + w / 2];
+}
+__device__ __forceinline__ float plane_level(const float* __restrict__ p, int h, int w) {
+  float v[5];
+  level_samples(p, h, w, v);
+  return median5(v);
+}
+
+// 1 - (2ab + c) / (a^2 + b^2 + c): zero for a = b, however the products round
+__device__ __forceinline__ float dissim(float a, float b, float c) {
+  const float t = a - b;
+  return t * t * fast_rcp(a * a + b * b + c);
+}
+
+// Scharr gradient magnitude / 16; q: upper left of the 3 x 3 samples, rows SW apart
+template <int SW>
+__device__ __forceinline__ float scharr(const float* q) {
+  const float dx = 3.0f * ((q[0] - q[2]) + (q[2 * SW] - q[2 * SW + 2])) + 10.0f * (q[SW] - q[SW + 2]);
+  const float dy = 3.0f * ((q[0] - q[2 * SW]) + (q[2] - q[2 * SW + 2])) + 10.0f * (q[1] - q[2 * SW + 1]);
+  return fast_sqrt(dx * dx + dy * dy) * (1.0f / 16.0f);
+}
+
+// Extrema by atomicMax on zeroed words: x -> a key ordered like x and above 0,
+// and the bitwise complement of the key for the minimum.
+__device__ __forceinline__ unsigned int order_key(float x) {
+  const unsigned int u = __float_as_uint(x);
+  return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+__device__ __forceinline__ float key_value(unsigned int k) {
+  return __uint_as_float(k & 0x80000000u ? k & 0x7fffffffu : ~k);
+}
+struct Extrema {
+  unsigned int nlo = 0, hi = 0;
+  __device__ __forceinline__ void add(float x) {
+    const unsigned int k = order_key(x);
+    nlo = max(nlo, ~k);
+    hi = max(hi, k);
+  }
+};
+
+// Block-wide extrema into to[k][max of ~key, max of key], one atomic per word
+// and block: a warp each would queue up at the few words all blocks share.
+// smem: a word per warp and value. blockDim.x >= 2 K.
+template <int K>
+__device__ __forceinline__ void publish_extrema(Extrema (&e)[K], unsigned int* smem, unsigned int* to) {
+  const int tid = threadIdx.x, wid = tid >> 5;
+#pragma unroll
+  for (int k = 0; k < K; ++k) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      e[k].nlo = max(e[k].nlo, __shfl_down_sync(0xffffffffu, e[k].nlo, off));
+      e[k].hi = max(e[k].hi, __shfl_down_sync(0xffffffffu, e[k].hi, off));
+    }
+    if ((tid & 31) == 0) {
+      smem[wid * 2 * K + 2 * k] = e[k].nlo;
+      smem[wid * 2 * K + 2 * k + 1] = e[k].hi;
+    }
+  }
+  __syncthreads();
+  if (tid < 2 * K) {
+    unsigned int m = 0;
+    for (int w = 0; w < static_cast<int>(blockDim.x >> 5); ++w) m = max(m, smem[w * 2 * K + tid]);
+    atomicMax(to + tid, m);
+  }
 }
 
 // f(integral_constant<0>) ... f(integral_constant<N-1>), unrolled
@@ -171,24 +240,31 @@ __device__ __forceinline__ void mix_planes(const Front& F, const float (&s)[3], 
                         : fmaf(F.k[i][0], s[0], fmaf(F.k[i][1], s[1], fmaf(F.k[i][2], s[2], F.k[i][3])));
 }
 
-// The decimated planes of both images: planes[2 n + side][p][y][x].
+// The decimated planes of both images: planes[2 n + side][p][y][x], a tile of
+// FRONT_W x FRONT_H samples (one per thread) at tile position (ty, tx).
 constexpr int FRONT_W = 32, FRONT_H = 8;
+template <typename T, int P>
+__device__ __forceinline__ void front_tile(const T* __restrict__ x, const T* __restrict__ y,
+                                           const Front& F, int im, int ty, int tx,
+                                           float* __restrict__ planes) {
+  const int t = threadIdx.x, oy = ty * FRONT_H + t / FRONT_W, ox = tx * FRONT_W + t % FRONT_W;
+  if (oy >= F.h || ox >= F.w) return;
+  float s[3], v[P];
+  box_sums(im & 1 ? y : x, F, im >> 1, oy, ox, s);
+  mix_planes<P>(F, s, v);
+  const long px = static_cast<long>(F.h) * F.w;
+  float* out = planes + static_cast<long>(im) * F.planes * px + static_cast<long>(oy) * F.w + ox;
+#pragma unroll
+  for (int p = 0; p < P; ++p) if (p < F.planes) out[p * px] = v[p];
+}
+
 template <typename T, int P>
 __global__ void front_kernel(const T* __restrict__ x, const T* __restrict__ y, Front F,
                              float* __restrict__ planes, int* __restrict__ zero, long nzero) {
   const long bid = (static_cast<long>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
   const long all = static_cast<long>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
   for (long i = bid * blockDim.x + threadIdx.x; i < nzero; i += all) zero[i] = 0;
-  const int n = blockIdx.z >> 1, side = blockIdx.z & 1, t = threadIdx.x;
-  const int oy = blockIdx.y * FRONT_H + t / FRONT_W, ox = blockIdx.x * FRONT_W + t % FRONT_W;
-  if (oy >= F.h || ox >= F.w) return;
-  float s[3], v[P];
-  box_sums(side ? y : x, F, n, oy, ox, s);
-  mix_planes<P>(F, s, v);
-  const long px = static_cast<long>(F.h) * F.w;
-  float* out = planes + (2L * n + side) * P * px + static_cast<long>(oy) * F.w + ox;
-#pragma unroll
-  for (int p = 0; p < P; ++p) out[p * px] = v[p];
+  front_tile<T, P>(x, y, F, blockIdx.z, blockIdx.y, blockIdx.x, planes);
 }
 
 // --------------------------------------------------------------------------
@@ -640,14 +716,46 @@ __device__ __forceinline__ bool reduce_blocks(FF (&v)[K], volatile float* partia
   return true;
 }
 
-// The sizes with an FftFixed; first_radix(n) tells Python the table layout.
-#define FA_FFT_DISPATCH(N_, ...)                                            \
-  switch (N_) {                                                             \
-    case 240: { using FFT = FftFixed<15, 16>; __VA_ARGS__ } break;          \
-    case 256: { using FFT = FftFixed<16, 16>; __VA_ARGS__ } break;          \
-    case 270: { using FFT = FftFixed<15, 18>; __VA_ARGS__ } break;          \
-    case 480: { using FFT = FftFixed<20, 24>; __VA_ARGS__ } break;          \
-    default:  { using FFT = FftAny; __VA_ARGS__ }                           \
+// --------------------------------------------------------------------------
+// several dependent steps in one launch
+//
+// Small steps cost more in launches than in work. Instead every block draws a
+// ticket and does the task of that number; tasks are numbered step after step,
+// and a block first waits until the previous step is complete. It waits only
+// for lower tickets, whose blocks have started, and started blocks progress.
+// --------------------------------------------------------------------------
+
+__device__ __forceinline__ int draw_ticket(int* counter, int* held) {
+  if (threadIdx.x == 0) *held = atomicAdd(counter, 1);
+  __syncthreads();
+  return *held;
+}
+__device__ __forceinline__ void wait_step(const int* done, int tasks) {
+  if (threadIdx.x == 0) {
+    while (*reinterpret_cast<const volatile int*>(done) < tasks) {}
+    __threadfence();
+  }
+  __syncthreads();
+}
+__device__ __forceinline__ void end_step(int* done) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence();
+    atomicAdd(done, 1);
+  }
+}
+
+// The decimated sizes with an FftFixed (common video formats). Python asks for
+// the table layout through fa_iqa_cuda_fsim_radix.
+#define FA_FFT_CASE(N_, R1_, R2_, ...) \
+  case N_: { using FFT = FftFixed<R1_, R2_>; __VA_ARGS__ } break;
+#define FA_FFT_DISPATCH(N_, ...)                 \
+  switch (N_) {                                  \
+    FA_FFT_CASE(240, 15, 16, __VA_ARGS__)        \
+    FA_FFT_CASE(256, 16, 16, __VA_ARGS__)        \
+    FA_FFT_CASE(270, 15, 18, __VA_ARGS__)        \
+    FA_FFT_CASE(480, 20, 24, __VA_ARGS__)        \
+    default: { using FFT = FftAny; __VA_ARGS__ } \
   }
 
 }  // namespace iqa

@@ -1,6 +1,9 @@
 """SR-SIM (Zhang & Li, ICIP 2012) and SR-SIMc.
 
-Built on :mod:`frame_analytics.functional` helpers. Preserved spec points
+Scoring without gradients runs in one native kernel per device
+(``csrc/iqa/srsim.cu``, ``srsim.cpp``). The PyTorch formulation in this module,
+built on :mod:`frame_analytics.functional`, is their reference and serves
+gradients, float64 and installations without a compiler. Preserved spec points
 from ``proposals/srsim.py``: Scharr ``/16`` gradient magnitudes, ``C1=0.40``
 saliency similarity, ``C2=225`` gradient similarity (0..255 units),
 ``alpha=0.5`` (``sqrt``) weighting with ``w = max(s1, s2)`` saliency pooling,
@@ -9,11 +12,14 @@ float64 accumulators, compiled epilogue with eager fallback.
 
 from __future__ import annotations
 
+import ctypes
+import functools
 from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_fft, _iqa_native
 from . import functional as _fn
 
 __all__ = ["srsim", "srsimc", "spectral_residual_saliency"]
@@ -211,16 +217,66 @@ def _per_image_scores(x4: torch.Tensor, y4: torch.Tensor, L: float,
     return torch.where(den > 0, num / den, torch.ones_like(num))
 
 
-def _front(x, y, data_range, luma, crop_border, dtype):
+@functools.lru_cache(maxsize=64)
+@torch.inference_mode(False)
+def _plan(code: int, shape: tuple, strides: tuple, device, luma, L: float, downsample: bool,
+          chroma_weight: Optional[float]):
+    n, c, h, w = shape
+    f = max(1, int(round(min(h, w) / 256.0))) if downsample else 1
+    hd, wd = -(-h // f), -(-w // f)
+    hs, ws = max(1, int(round(hd * _SR_SCALE))), max(1, int(round(wd * _SR_SCALE)))
+    cubic = int(min(hs, ws) >= 4 and min(hd, wd) >= 4)
+    chroma = -1.0                                         # no chroma term
+    if c == 1:
+        rows = (1.0, 0.0, 0.0, 0.0)
+    else:
+        r, g, b, off = _fn.LUMA_COEFFS[luma or "bt601"]
+        rows = (r, g, b, off * L)
+        if luma is None and chroma_weight is not None:
+            chroma = chroma_weight
+            rows += _YIQ_I + (0.0,) + _YIQ_Q + (0.0,)
+    k = (ctypes.c_double * 12)(*rows)
+    r2 = (L / 255.0) ** 2
+    args = (code, *shape, *strides, f, hs, ws, cubic, k, _C2_AT_255 * r2, _T3_AT_255 * r2, chroma,
+            _sr_gauss(device, torch.float32))
+    if device.type == "cuda":
+        r1 = _iqa_native.raw("cuda", "srsim_radix", "iii")
+        return _iqa_fft.Plan("srsim", "i iiii lll iiii p ddd p pp",
+                             args + (_iqa_fft.roots(hs, device, r1(hs, ws, 0)),
+                                     _iqa_fft.roots(ws, device, r1(hs, ws, 1))))
+    return _iqa_fft.Plan("srsim", "i iiii lll iiii p ddd p", args)
+
+
+def _native(x4, y4, L: float, luma, downsample: bool,
+            chroma_weight: Optional[float]) -> torch.Tensor:
+    """Per-image SR-SIM / SR-SIMc, ``(N,)`` float64 (``csrc/iqa/srsim.*``)."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    return _plan(code, shape, strides, x4.device, luma, L, bool(downsample), chroma_weight)(
+        x4, y4, shape[0])
+
+
+def _score(x, y, data_range, reduction, dtype, luma, crop_border, downsample, chroma_weight):
     x4, y4, L, _ = _fn._prep(x, y, None, crop_border, data_range)
     if not L > 0:
         raise ValueError(f"data_range must be > 0, got {data_range!r}")
     if x4.shape[1] not in (1, 3):
         raise ValueError(f"expected 1 or 3 channels, got {x4.shape[1]}")
     wdt = _fn._work_dtype(x4, dtype)
+    mode = None
     if luma not in (None, False) and x4.shape[1] == 3:
-        x4, y4 = _fn._apply_luma(x4, y4, _fn._resolve_luma(luma), L, wdt)
-    return x4, y4, L, wdt
+        mode = _fn._resolve_luma(luma)
+    if _iqa_native.usable(x4, y4, wdt):
+        try:
+            scores = _native(x4, y4, L, mode, downsample, chroma_weight)
+            if reduction == "none":
+                return scores
+            return scores.mean() if len(scores) > 1 else scores.view(())
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("SR-SIM", exc)
+    if mode is not None:
+        x4, y4 = _fn._apply_luma(x4, y4, mode, L, wdt)
+    scores = _per_image_scores(x4, y4, L, wdt, downsample, chroma_weight)
+    return scores.mean() if reduction == "mean" else scores
 
 
 def srsim(
@@ -237,9 +293,7 @@ def srsim(
     """Spectral-residual similarity (Zhang & Li 2012), luma only."""
     if reduction not in ("mean", "none"):
         raise ValueError(f"reduction must be 'mean' or 'none', got {reduction!r}")
-    x4, y4, L, wdt = _front(x, y, data_range, luma, crop_border, dtype)
-    scores = _per_image_scores(x4, y4, L, wdt, downsample, None)
-    return scores.mean() if reduction == "mean" else scores
+    return _score(x, y, data_range, reduction, dtype, luma, crop_border, downsample, None)
 
 
 def srsimc(
@@ -263,6 +317,5 @@ def srsimc(
         raise ValueError(f"reduction must be 'mean' or 'none', got {reduction!r}")
     if chroma_weight < 0:
         raise ValueError(f"chroma_weight must be >= 0, got {chroma_weight}")
-    x4, y4, L, wdt = _front(x, y, data_range, luma, crop_border, dtype)
-    scores = _per_image_scores(x4, y4, L, wdt, downsample, float(chroma_weight))
-    return scores.mean() if reduction == "mean" else scores
+    return _score(x, y, data_range, reduction, dtype, luma, crop_border, downsample,
+                  float(chroma_weight))

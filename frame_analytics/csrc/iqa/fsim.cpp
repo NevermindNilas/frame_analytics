@@ -224,21 +224,6 @@ double median(const Job& J, int im) {
   return 0.5 * (v1 + v2);
 }
 
-FA_INLINE vf grad_mag(const float* u, const float* c, const float* d) {
-  const vf a0 = vf::load(u - 1), a1 = vf::load(u), a2 = vf::load(u + 1);
-  const vf b0 = vf::load(c - 1), b2 = vf::load(c + 1);
-  const vf c0 = vf::load(d - 1), c1 = vf::load(d), c2 = vf::load(d + 1);
-  const vf gx = fmadd(vf(3.0f), (a0 - a2) + (c0 - c2), vf(10.0f) * (b0 - b2));
-  const vf gy = fmadd(vf(3.0f), (a0 - c0) + (a2 - c2), vf(10.0f) * (a1 - c1));
-  return vsqrt(fmadd(gx, gx, gy * gy)) * vf(1.0f / 16.0f);
-}
-
-// 1 - (2ab + c) / (a^2 + b^2 + c)
-FA_INLINE vf dissim(vf a, vf b, float c) {
-  const vf t = a - b;
-  return t * t / fmadd(a, a, fmadd(b, b, vf(c)));
-}
-
 void pool(const Job& J, const float* thresh, int n, int yg, double* sums) {
   const int w = J.w, w8 = (w + 7) / 8 * 8;
   float* pc = thread_scratch<RowTag, float>(static_cast<size_t>(16) * w8);

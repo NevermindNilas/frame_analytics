@@ -150,23 +150,63 @@ float plane_level(const T* p, const Front& F) {
 // complex vectors
 // --------------------------------------------------------------------------
 
-struct cv { vf r, i; };
-FA_INLINE cv operator+(const cv& a, const cv& b) { return {a.r + b.r, a.i + b.i}; }
-FA_INLINE cv operator-(const cv& a, const cv& b) { return {a.r - b.r, a.i - b.i}; }
-// a * (+i for INV, -i otherwise)
-template <bool INV> FA_INLINE cv rot90(const cv& a) {
-  return INV ? cv{vf(0.0f) - a.i, a.r} : cv{a.i, vf(0.0f) - a.r};
-}
+// eight float64 lanes, for the few steps float32 is too coarse for
+struct vd {
+#if defined(FA_AVX2)
+  __m256d a, b;
+  FA_INLINE vd() {}
+  FA_INLINE vd(__m256d x, __m256d y) : a(x), b(y) {}
+  FA_INLINE vd(double x) : a(_mm256_set1_pd(x)), b(a) {}
+  explicit FA_INLINE vd(vf x)
+      : a(_mm256_cvtps_pd(_mm256_castps256_ps128(x.v))), b(_mm256_cvtps_pd(_mm256_extractf128_ps(x.v, 1))) {}
+  FA_INLINE vf narrow() const { return _mm256_set_m128(_mm256_cvtpd_ps(b), _mm256_cvtpd_ps(a)); }
+  static FA_INLINE vd load(const double* p) { return {_mm256_loadu_pd(p), _mm256_loadu_pd(p + 4)}; }
+  FA_INLINE void store(double* p) const { _mm256_storeu_pd(p, a); _mm256_storeu_pd(p + 4, b); }
+#else
+  double v[VL];
+  FA_INLINE vd() {}
+  FA_INLINE vd(double x) { for (int l = 0; l < VL; ++l) v[l] = x; }
+  explicit FA_INLINE vd(vf x) { for (int l = 0; l < VL; ++l) v[l] = x.v[l]; }
+  FA_INLINE vf narrow() const { vf r; for (int l = 0; l < VL; ++l) r.v[l] = static_cast<float>(v[l]); return r; }
+  static FA_INLINE vd load(const double* p) { vd r; std::memcpy(r.v, p, sizeof r.v); return r; }
+  FA_INLINE void store(double* p) const { std::memcpy(p, v, sizeof v); }
+#endif
+  static FA_INLINE vd first(double x) { const double t[VL] = {x}; return load(t); }      // x, 0, 0, ...
+  double sum() const { double t[VL], s = 0.0; store(t); for (double e : t) s += e; return s; }
+};
+#if defined(FA_AVX2)
+FA_INLINE vd operator+(vd x, vd y) { return {_mm256_add_pd(x.a, y.a), _mm256_add_pd(x.b, y.b)}; }
+FA_INLINE vd operator-(vd x, vd y) { return {_mm256_sub_pd(x.a, y.a), _mm256_sub_pd(x.b, y.b)}; }
+FA_INLINE vd operator*(vd x, vd y) { return {_mm256_mul_pd(x.a, y.a), _mm256_mul_pd(x.b, y.b)}; }
+FA_INLINE vd fmadd(vd x, vd y, vd z) { return {_mm256_fmadd_pd(x.a, y.a, z.a), _mm256_fmadd_pd(x.b, y.b, z.b)}; }
+FA_INLINE vd fnmadd(vd x, vd y, vd z) { return {_mm256_fnmadd_pd(x.a, y.a, z.a), _mm256_fnmadd_pd(x.b, y.b, z.b)}; }
+FA_INLINE vd vsqrt(vd x) { return {_mm256_sqrt_pd(x.a), _mm256_sqrt_pd(x.b)}; }
+#else
+FA_INLINE vd operator+(vd x, vd y) { vd r; for (int l = 0; l < VL; ++l) r.v[l] = x.v[l] + y.v[l]; return r; }
+FA_INLINE vd operator-(vd x, vd y) { vd r; for (int l = 0; l < VL; ++l) r.v[l] = x.v[l] - y.v[l]; return r; }
+FA_INLINE vd operator*(vd x, vd y) { vd r; for (int l = 0; l < VL; ++l) r.v[l] = x.v[l] * y.v[l]; return r; }
+FA_INLINE vd fmadd(vd x, vd y, vd z) { vd r; for (int l = 0; l < VL; ++l) r.v[l] = x.v[l] * y.v[l] + z.v[l]; return r; }
+FA_INLINE vd fnmadd(vd x, vd y, vd z) { vd r; for (int l = 0; l < VL; ++l) r.v[l] = z.v[l] - x.v[l] * y.v[l]; return r; }
+FA_INLINE vd vsqrt(vd x) { vd r; for (int l = 0; l < VL; ++l) r.v[l] = std::sqrt(x.v[l]); return r; }
+#endif
+template <class V> struct Scalar { typedef float type; };
+template <> struct Scalar<vd> { typedef double type; };
+
+template <class V> struct cx { V r, i; };
+typedef cx<vf> cv;
+typedef cx<vd> cd;
+template <class V> FA_INLINE cx<V> operator+(const cx<V>& a, const cx<V>& b) { return {a.r + b.r, a.i + b.i}; }
+template <class V> FA_INLINE cx<V> operator-(const cx<V>& a, const cx<V>& b) { return {a.r - b.r, a.i - b.i}; }
 // a + s * i * b, a - s * i * b with s = +1 (INV) or -1: no negation needed
-template <bool INV> FA_INLINE cv add_i(const cv& a, const cv& b) {
-  return INV ? cv{a.r - b.i, a.i + b.r} : cv{a.r + b.i, a.i - b.r};
+template <bool INV, class V> FA_INLINE cx<V> add_i(const cx<V>& a, const cx<V>& b) {
+  return INV ? cx<V>{a.r - b.i, a.i + b.r} : cx<V>{a.r + b.i, a.i - b.r};
 }
-template <bool INV> FA_INLINE cv sub_i(const cv& a, const cv& b) { return add_i<!INV>(a, b); }
+template <bool INV, class V> FA_INLINE cx<V> sub_i(const cx<V>& a, const cx<V>& b) { return add_i<!INV>(a, b); }
 // a * (c + i s), conjugated root for INV
-template <bool INV> FA_INLINE cv twiddle(const cv& a, const float* w) {
-  const vf c(w[0]), s(w[1]);
-  return INV ? cv{fmadd(a.r, c, a.i * s), fnmadd(a.r, s, a.i * c)}
-             : cv{fnmadd(a.i, s, a.r * c), fmadd(a.r, s, a.i * c)};
+template <bool INV, class V, class S> FA_INLINE cx<V> twiddle(const cx<V>& a, const S* w) {
+  const V c(w[0]), s(w[1]);
+  return INV ? cx<V>{fmadd(a.r, c, a.i * s), fnmadd(a.r, s, a.i * c)}
+             : cx<V>{fnmadd(a.i, s, a.r * c), fmadd(a.r, s, a.i * c)};
 }
 
 FA_INLINE void transpose8(vf (&m)[8]) {
@@ -195,12 +235,35 @@ FA_INLINE void transpose8(vf (&m)[8]) {
 }
 
 // --------------------------------------------------------------------------
+// similarity terms
+// --------------------------------------------------------------------------
+
+// Scharr gradient magnitude / 16 from the rows above, at and below
+FA_INLINE vf grad_mag(const float* u, const float* c, const float* d) {
+  const vf a0 = vf::load(u - 1), a1 = vf::load(u), a2 = vf::load(u + 1);
+  const vf b0 = vf::load(c - 1), b2 = vf::load(c + 1);
+  const vf c0 = vf::load(d - 1), c1 = vf::load(d), c2 = vf::load(d + 1);
+  const vf gx = fmadd(vf(3.0f), (a0 - a2) + (c0 - c2), vf(10.0f) * (b0 - b2));
+  const vf gy = fmadd(vf(3.0f), (a0 - c0) + (a2 - c2), vf(10.0f) * (a1 - c1));
+  return vsqrt(fmadd(gx, gx, gy * gy)) * vf(1.0f / 16.0f);
+}
+
+// 1 - (2ab + c) / (a^2 + b^2 + c)
+FA_INLINE vf dissim(vf a, vf b, float c) {
+  const vf t = a - b;
+  return t * t / fmadd(a, a, fmadd(b, b, vf(c)));
+}
+
+// --------------------------------------------------------------------------
 // FFT
 // --------------------------------------------------------------------------
 
-class Fft {
+template <class V>
+class FftOf {
  public:
-  explicit Fft(int n) : n_(n) {
+  typedef cx<V> cv;
+  typedef typename Scalar<V>::type S;
+  explicit FftOf(int n) : n_(n) {
     const double tau = 6.283185307179586476925286766559;
     int m = n;
     std::vector<int> r;
@@ -218,14 +281,15 @@ class Fft {
       s.ns = Ns;
       for (int k = 0; k < Ns; ++k)
         for (int i = 1; i < q; ++i) {
-          const double a = tau * static_cast<double>((static_cast<int64_t>(i) * k) % (static_cast<int64_t>(Ns) * q)) / (static_cast<double>(Ns) * q);
-          s.tw.push_back(static_cast<float>(std::cos(a)));
-          s.tw.push_back(static_cast<float>(-std::sin(a)));
+          const int64_t all = static_cast<int64_t>(Ns) * q;
+          const double a = tau * static_cast<double>(static_cast<int64_t>(i) * k % all) / static_cast<double>(all);
+          s.tw.push_back(static_cast<S>(std::cos(a)));
+          s.tw.push_back(static_cast<S>(-std::sin(a)));
         }
       if (q > 5)
         for (int k = 0; k < q; ++k) {
-          s.root.push_back(static_cast<float>(std::cos(tau * k / q)));
-          s.root.push_back(static_cast<float>(std::sin(tau * k / q)));
+          s.root.push_back(static_cast<S>(std::cos(tau * k / q)));
+          s.root.push_back(static_cast<S>(std::sin(tau * k / q)));
         }
       st_.push_back(std::move(s));
       Ns *= q;
@@ -251,20 +315,20 @@ class Fft {
     return a;
   }
 
-  static std::shared_ptr<const Fft> get(int n) {      // plans are kept: few sizes, small tables
+  static std::shared_ptr<const FftOf> get(int n) {      // plans are kept: few sizes, small tables
     static std::mutex mu;
-    static std::map<int, std::shared_ptr<const Fft>> cache;
+    static std::map<int, std::shared_ptr<const FftOf>> cache;
     std::lock_guard<std::mutex> g(mu);
     if (cache.size() > 64) cache.clear();
     auto& p = cache[n];
-    if (!p) p = std::make_shared<Fft>(n);
+    if (!p) p = std::make_shared<FftOf>(n);
     return p;
   }
 
  private:
   struct Stage {
     int r, ns;
-    std::vector<float> tw, root;
+    std::vector<S> tw, root;
   };
 
   template <bool INV, class Load>
@@ -287,7 +351,7 @@ class Fft {
   void pass(const Stage& s, const Load& load, cv* FA_RESTRICT out) const {
     const int m = n_ / R, Ns = s.ns;
     for (int q = 0; q < m; q += Ns) {
-      const float* w = s.tw.data();
+      const S* w = s.tw.data();
       cv* o = out + static_cast<int64_t>(q) * R;
       for (int k = 0; k < Ns; ++k, w += 2 * (R - 1), ++o) {
         const int j = q + k;
@@ -302,7 +366,7 @@ class Fft {
         } else if (R == 3) {
           const cv x0 = load(j), x1 = in(1), x2 = in(2);
           const cv t = x1 + x2, d = x1 - x2;
-          const vf h(-0.5f), sn(0.86602540378443864676f);
+          const V h(static_cast<S>(-0.5)), sn(static_cast<S>(0.86602540378443864676));
           const cv c = {fmadd(t.r, h, x0.r), fmadd(t.i, h, x0.i)};
           const cv e = {d.r * sn, d.i * sn};
           o[0] = x0 + t;
@@ -322,8 +386,8 @@ class Fft {
           const cv a1 = x1 + x4, b1 = x1 - x4;
           const cv x2 = in(2), x3 = in(3);
           const cv a2 = x2 + x3, b2 = x2 - x3;
-          const vf c1(0.30901699437494742410f), c2(-0.80901699437494742410f);
-          const vf s1(0.95105651629515357212f), s2(0.58778525229247312917f);
+          const V c1(static_cast<S>(0.30901699437494742410)), c2(static_cast<S>(-0.80901699437494742410));
+          const V s1(static_cast<S>(0.95105651629515357212)), s2(static_cast<S>(0.58778525229247312917));
           o[0] = {x0.r + a1.r + a2.r, x0.i + a1.i + a2.i};
           const cv p1 = {fmadd(a2.r, c2, fmadd(a1.r, c1, x0.r)), fmadd(a2.i, c2, fmadd(a1.i, c1, x0.i))};
           const cv p2 = {fmadd(a2.r, c1, fmadd(a1.r, c2, x0.r)), fmadd(a2.i, c1, fmadd(a1.i, c2, x0.i))};
@@ -344,12 +408,12 @@ class Fft {
   void direct(const Stage& s, const Load& load, cv* FA_RESTRICT out) const {
     const int p = s.r, m = n_ / p, Ns = s.ns, hp = (p - 1) / 2;
     struct Tag { };
-    cv* a = reinterpret_cast<cv*>(thread_scratch<Tag, float>(static_cast<size_t>(2) * hp * 2 * VL));
+    cv* a = reinterpret_cast<cv*>(thread_scratch<Tag, S>(static_cast<size_t>(2) * hp * 2 * VL));
     cv* b = a + hp;
     for (int q = 0; q < m; q += Ns) {
       for (int k = 0; k < Ns; ++k) {
         const int j = q + k;
-        const float* w = s.tw.data() + static_cast<int64_t>(k) * 2 * (p - 1);
+        const S* w = s.tw.data() + static_cast<int64_t>(k) * 2 * (p - 1);
         const cv x0 = load(j);
         cv sum = x0;
         for (int i = 1; i <= hp; ++i) {
@@ -362,11 +426,11 @@ class Fft {
         cv* o = out + static_cast<int64_t>(q) * p + k;
         o[0] = sum;
         for (int i = 1; i <= hp; ++i) {
-          cv c = x0, d = {vf(0.0f), vf(0.0f)};
+          cv c = x0, d = {V(S(0)), V(S(0))};
           for (int e = 0, x = 0; e < hp; ++e) {
             x += i;
             if (x >= p) x -= p;
-            const vf cs(s.root[2 * x]), sn(s.root[2 * x + 1]);
+            const V cs(s.root[2 * x]), sn(s.root[2 * x + 1]);
             c = {fmadd(a[e].r, cs, c.r), fmadd(a[e].i, cs, c.i)};
             d = {fmadd(b[e].r, sn, d.r), fmadd(b[e].i, sn, d.i)};
           }
@@ -380,6 +444,9 @@ class Fft {
   int n_;
   std::vector<Stage> st_;
 };
+
+typedef FftOf<vf> Fft;
+typedef FftOf<vd> FftD;
 
 }  // namespace
 }  // namespace iqa

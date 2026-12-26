@@ -31,7 +31,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from . import _iqa_native
+from . import _iqa_fft, _iqa_native
 from . import functional as _fn
 
 __all__ = ["fsim", "fsimc"]
@@ -399,18 +399,6 @@ def _sim_map_gray(pc1, pc2, g1, g2):
 # native kernels: csrc/iqa/fsim.cu, csrc/iqa/fsim.cpp
 # --------------------------------------------------------------------------- #
 
-def _iqa_fft_roots(n: int, device) -> torch.Tensor:
-    """FFT roots ``exp(-2 pi i k / n)``, ``(n, 2)`` float64. On CUDA some
-    lengths have a two-radix kernel whose table is laid out by butterfly."""
-    k = torch.arange(n, dtype=torch.float64)
-    if device.type == "cuda":
-        r1 = _iqa_native.raw("cuda", "fft_radix", "i")(n)
-        if r1:
-            k = (torch.arange(r1).view(-1, 1) * torch.arange(n // r1)).reshape(-1).double()
-    a = -2.0 * math.pi * k / n
-    return torch.stack([a.cos(), a.sin()], dim=1)
-
-
 _native_cache: dict = {}
 
 
@@ -445,8 +433,9 @@ def _native_tables(h: int, w: int, device):
     spread = torch.exp(-(d * d) / (2.0 * theta_sigma * theta_sigma))
 
     if device.type == "cuda":
+        r1 = _iqa_native.raw("cuda", "fsim_radix", "i")
         tables = (radial.permute(2, 1, 0), spread.permute(2, 1, 0),
-                  _iqa_fft_roots(h, device), _iqa_fft_roots(w, device))
+                  _iqa_fft.roots(h, device, r1(h)), _iqa_fft.roots(w, device, r1(w)))
     else:                                   # full vectors may be read past a row's end
         tables = tuple(F.pad(t.reshape(-1), (0, 8)) for t in (radial, spread)) + (None, None)
     hit = tuple(None if t is None else t.to(device=device, dtype=torch.float32).contiguous()
@@ -458,9 +447,10 @@ def _native_tables(h: int, w: int, device):
     return hit
 
 
-def _native(x4, y4, scale: float, luma, L: float, chromatic: bool):
-    """Per-image FSIM / FSIMc, ``(N,)`` float64."""
-    x4, y4, code, (n, c, h, w), strides = _iqa_native.pair(x4, y4)
+@functools.lru_cache(maxsize=64)
+@torch.inference_mode(False)
+def _plan(code: int, shape: tuple, strides: tuple, device, luma, L: float, chromatic: bool):
+    n, c, h, w = shape
     f = _downsample_factor(h, w)
     if c == 1:
         rows = ((1.0, 0.0, 0.0, 0.0),)
@@ -469,17 +459,20 @@ def _native(x4, y4, scale: float, luma, L: float, chromatic: bool):
     else:
         r, g, b, off = _fn.LUMA_COEFFS[luma or "bt601"]
         rows = ((r, g, b, off * L),)
+    scale = 255.0 / L
     k = (ctypes.c_double * 12)(*[v * scale for r in rows for v in r])
-    radial, spread, twh, tww, noise = _native_tables(-(-h // f), -(-w // f), x4.device)
-    out = torch.empty(n, dtype=torch.float64, device=x4.device)
-    head = (x4, y4, code, n, c, h, w, *strides, f, int(chromatic))
-    consts = (ctypes.addressof(k), ctypes.addressof(noise), radial, spread)
-    if x4.is_cuda:
-        _iqa_native.call_ws(x4, "fsim", "ppi iiii lll ii ii pp pppp p", *head, *_CHUNK, *consts,
-                            twh, tww, out)
-    else:
-        _iqa_native.call(x4, "fsim", "ppi iiii lll ii pp pp p", *head, *consts, out)
-    return out
+    radial, spread, twh, tww, noise = _native_tables(-(-h // f), -(-w // f), device)
+    head = (code, *shape, *strides, f, int(chromatic))
+    if device.type == "cuda":
+        return _iqa_fft.Plan("fsim", "i iiii lll ii ii pp pppp",
+                             head + _CHUNK + (k, noise, radial, spread, twh, tww))
+    return _iqa_fft.Plan("fsim", "i iiii lll ii pp pp", head + (k, noise, radial, spread))
+
+
+def _native(x4, y4, luma, L: float, chromatic: bool):
+    """Per-image FSIM / FSIMc, ``(N,)`` float64."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    return _plan(code, shape, strides, x4.device, luma, L, chromatic)(x4, y4, shape[0])
 
 
 # Orientations and images per launch on CUDA: more would not be faster, and
@@ -525,7 +518,7 @@ def fsim(
             and x4.shape[1] in ((3,) if chromatic else (1, 3))
             and _iqa_native.usable(x4, y4, wdt)):
         try:
-            per_image = _native(x4, y4, 255.0 / L, mode, L, chromatic)
+            per_image = _native(x4, y4, mode, L, chromatic)
             if reduction == "none":
                 return per_image
             return per_image.mean() if len(per_image) > 1 else per_image.view(())
