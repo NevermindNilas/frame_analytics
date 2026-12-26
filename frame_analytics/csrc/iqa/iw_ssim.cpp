@@ -14,6 +14,9 @@
 
 #include "vifiw_cpu.h"
 
+#include <cfloat>
+#include <iterator>
+
 namespace fa {
 namespace iqa {
 namespace {
@@ -396,9 +399,13 @@ void solve(const CovSums& s, const double* ring, double nexp, int n, double sn, 
   for (int a = 0; a < N; ++a) trace += A[a][a];
   g.parent = n == 10;
   g.top = 0.0f;
-  if (!(trace > 0.0) || !(trace < 1e300)) {                           // no detail at all, or NaN
-    for (float& v : g.tri) v = static_cast<float>(trace) * 0.0f;
-    for (float& v : g.lam) v = static_cast<float>(trace) * 0.0f;
+  // Nothing the noise would not hide: the weights only depend on y. Or so much,
+  // or NaN, that score_tile's sums overflow: no weight, no score. (trace nexp
+  // bounds the square of every sample of the blocks.)
+  if (!(trace * nexp > 1e-10 * n * sn) || !(trace * nexp < 1e36)) {
+    const float v = trace * nexp < 1e36 ? 0.0f : NAN;
+    std::fill(std::begin(g.tri), std::end(g.tri), v);
+    std::fill(std::begin(g.lam), std::end(g.lam), v);
     return;
   }
   for (int a = 0; a < N; ++a)
@@ -492,26 +499,79 @@ FA_INLINE vf tri_row(const vf* t, const vf (&v)[10], std::index_sequence<J...>) 
   ((s = fmadd(t[A * (19 - A) / 2 + A + 1 + static_cast<int>(J)], v[A + 1 + static_cast<int>(J)], s)), ...);
   return s;
 }
+template <int A>
+FA_INLINE void tri_add(vf& s, const vf* t, const vf (&v)[10]) {
+  const vf r = tri_row<A>(t, v, std::make_index_sequence<9 - A>());
+  s = fmadd(r, r, s);
+}
 template <size_t... A>
 FA_INLINE vf tri_form(const vf* t, const vf (&v)[10], std::index_sequence<A...>) {
   vf s(0.0f);
-  (([&] {
-     const vf r = tri_row<static_cast<int>(A)>(t, v, std::make_index_sequence<9 - A>());
-     s = fmadd(r, r, s);
-   }()), ...);
+  (tri_add<static_cast<int>(A)>(s, t, v), ...);
   return s;
 }
 
-FA_INLINE void split_exponent(vf v, vi& e, vf& m) {                   // v >= 1
+FA_INLINE void split_exponent(vf v, vi& e, vf& m) {                   // v > 0, normal
   const vi b = as_int(v);
   e = e + sar<23>(b);
   m = m * as_float((b & vi(0x007fffff)) | vi(0x3f800000));
 }
 
-// One row of information weights. x: the reference's rows, times 2, at the
-// centre column; pr: the parent's row.
-FA_INLINE void info_row(const float* const (&x)[3], const float* const (&box)[3], int stride, const float* pr,
-                        const vf* tri, const vf* lam, const Gsm& g, const Consts& k, int n, float* FA_RESTRICT out) {
+// The detail band of y at one position.
+template <typename T>
+struct Spot {
+  const T* p;
+  int64_t stride;
+  const float* lo;
+  int hn, wn;
+  float across(int i, int c) const {
+    const float* q = lo + static_cast<int64_t>(coarse_index(i, hn)) * wn;
+    const int j = c >> 1;
+    const float m = q[j], r = q[coarse_index(j + 1, wn)];
+    return c & 1 ? 4.0f * (m + r) : 6.0f * m + (q[coarse_index(j - 1, wn)] + r);
+  }
+  float operator()(int r, int c) const {
+    const int i = r >> 1;
+    const float b = across(i, c), a = across(i + 1, c);
+    const float up = r & 1 ? 4.0f * (b + a) : 6.0f * b + (across(i - 1, c) + a);
+    return static_cast<float>(p[r * stride + c]) - up * (1.0f / 128.0f);
+  }
+};
+
+// Gain and residual variance of the fit over the block centred on (r, c), for
+// lanes where x dwarfs y and y = x - d has lost its digits. x: as in info_row.
+template <typename T>
+void fit_small_y(const Spot<T>& y, int r, int c, const float* const (&x)[3], int at, int lanes, vf& gain, vf& res) {
+  float g[VL], v[VL];
+  gain.store(g);
+  res.store(v);
+  for (int l = 0; l < VL; ++l) {
+    if (!(lanes >> l & 1)) continue;
+    double a = 0.0, b = 0.0, aa = 0.0, bb = 0.0, ab = 0.0;
+    for (int j = 0; j < 3; ++j)
+      for (int i = 0; i < 3; ++i) {
+        const double p = 0.5 * x[j][at + l + i - 1], q = y(r + j - 1, c + l + i - 1);
+        a += p;
+        b += q;
+        aa += p * p;
+        bb += q * q;
+        ab += p * q;
+      }
+    const double sxx = (9.0 * aa - a * a) / 81.0, syy = (9.0 * bb - b * b) / 81.0, sxy = (9.0 * ab - a * b) / 81.0;
+    const double t = sxx < EPS || syy < EPS ? 0.0 : sxy / (sxx + EPS);
+    g[l] = static_cast<float>(t);
+    v[l] = syy < EPS ? 0.0f : static_cast<float>(std::max(syy - t * sxy, 0.0));
+  }
+  gain = vf::load(g);
+  res = vf::load(v);
+}
+
+// One row of information weights, whose first block is centred on (r, c0). x:
+// the reference's rows, times 2, at the centre column; pr: the parent's row.
+template <typename T>
+FA_INLINE void info_row(const Spot<T>& y, int r, int c0, const float* const (&x)[3], const float* const (&box)[3],
+                        int stride, const float* pr, const vf* tri, const vf* lam, const Gsm& g, const Consts& k, int n,
+                        float* FA_RESTRICT out) {
   const vf one(1.0f), zero(0.0f), eps(EPS), nine(9.0f), isn(k.isn);
   for (int c = 0; c < n; c += VL) {
     const auto sum3 = [&](int q) {
@@ -525,31 +585,39 @@ FA_INLINE void info_row(const float* const (&x)[3], const float* const (&box)[3]
     // y = g x + noise of variance vv, fitted over the block
     const vf u = sxd + eps, t = u / (sxx + eps);
     const vf has_x = sxx >= eps, has_y = syy >= eps;
-    const vf gain = mask_and(mask_and(has_x, has_y), one - t);
-    const vf res = mask_and(has_y, select(has_x, vmax(fnmadd(t, u, sdd + eps), zero), syy));
+    vf gain = mask_and(mask_and(has_x, has_y), one - t);
+    vf res = mask_and(has_y, select(has_x, vmax(fnmadd(t, u, sdd + eps), zero), syy));
+    vf P = fmadd(res, isn, one);
+    const int used = (1 << std::min(VL, n - c)) - 1;                  // the lanes above hold anything
+    const int lost = movemask(sdd * isn > vf(4e4f) * P) & used;       // the rounding of sdd shows in P
+    if (lost) {
+      fit_small_y(y, r, c0 + c, x, c, lost, gain, res);
+      P = fmadd(res, isn, one);
+    }
 
     const vf v[10] = {vf::load(x[0] + c - 1), vf::load(x[0] + c), vf::load(x[0] + c + 1),
                       vf::load(x[1] + c - 1), vf::load(x[1] + c), vf::load(x[1] + c + 1),
                       vf::load(x[2] + c - 1), vf::load(x[2] + c), vf::load(x[2] + c + 1), vf::load(pr + c)};
     const vf ss = tri_form(tri, v, std::make_index_sequence<10>());
-    const vf P = fmadd(res, isn, one), Q = fmadd(gain, gain, P) * ss;
+    const vf Q = fmadd(gain, gain, P) * ss;
 
     // sum of log2(P + Q lam): mantissas multiplied, exponents added
     vi e(0);
-    vf m(1.0f);
-    const bool pairs = movemask(fmadd(Q, vf(g.top), P) >= vf(1.152921504606847e18f)) == 0;
-    for (int a = 0; a < 5; ++a) {
-      const vf f0 = fmadd(Q, lam[2 * a], P);
-      const vf f1 = a == 4 && !g.parent ? one : fmadd(Q, lam[2 * a + 1], P);
-      if (pairs) {
-        split_exponent(f0 * f1, e, m);
-      } else {                                                        // two at once could overflow
-        split_exponent(f0, e, m);
-        split_exponent(f1, e, m);
+    vf m(1.0f), info;
+    if ((movemask(fmadd(Q, vf(g.top), P) < vf(1.152921504606847e18f)) & used) == used) {
+      for (int a = 0; a < 5; ++a) {
+        const vf f0 = fmadd(Q, lam[2 * a], P);
+        split_exponent(a == 4 && !g.parent ? f0 : f0 * fmadd(Q, lam[2 * a + 1], P), e, m);
       }
+      info = vlog2(m) + to_float(e - vi(5 * 127));
+    } else {                                                          // Q lam is of second order in the variances
+      const vf down(5.421010862427522e-20f);                          // 2^-64
+      const vf ps = P * down, qs = Q * down;
+      for (int a = 0; a < (g.parent ? 10 : 9); ++a) split_exponent(fmadd(qs, lam[a], ps), e, m);
+      info = vlog2(m) + to_float(e - vi((g.parent ? 10 : 9) * (127 - 64)));
+      info = select(fmadd(qs, vf(g.top), ps) <= vf(FLT_MAX), info, vf(NAN));
     }
-    const vf info = vlog2(m) + to_float(e - vi((pairs ? 5 : 10) * 127));
-    mask_and(info >= eps, info).store(out + c);
+    select(info < eps, zero, info).store(out + c);                    // NaN stays
   }
 }
 
@@ -577,6 +645,7 @@ void score_tile(const T* px, const T* py, int64_t stride, const Level& l, const 
   float* dm = pr + BP;
   Detail<T> dx(px, stride, l.h, l.w, lx, c0, in, dm), dy(py, stride, l.h, l.w, ly, c0, in, dm + dsz);
   Parent parent(band, up ? up->h : 2, up ? up->w : 2, c0 + 5, up ? n : 1, dm + 2 * dsz);
+  const Spot<T> sy{py, stride, ly, (l.h + 1) / 2, (l.w + 1) / 2};
   std::memset(rows, 0, sizeof(float) * 2 * ROW);
   std::memset(pr, 0, sizeof(float) * BP);
   const vertical_fn* vt = vertical_table(std::make_index_sequence<KW>());
@@ -637,7 +706,7 @@ void score_tile(const T* px, const T* py, int64_t stride, const Level& l, const 
         if (up) parent.row(y0 + q - 1, pr);
         const float* const xr[3] = {xs + (q - 2) % 3 * LINE + 1, xs + (q - 1) % 3 * LINE + 1, xs + q % 3 * LINE + 1};
         const float* const br[3] = {box + (q - 2) % 3 * 5 * BP, box + (q - 1) % 3 * 5 * BP, box + q % 3 * 5 * BP};
-        info_row(xr, br, BP, pr, tri, lam, g, k, n, late + (q - 6) % 5 * BP);
+        info_row(sy, y0 + q - 1, c0 + 5, xr, br, BP, pr, tri, lam, g, k, n, late + (q - 6) % 5 * BP);
       }
     }
     if (q >= HALO) {
@@ -664,12 +733,14 @@ void score_tile(const T* px, const T* py, int64_t stride, const Level& l, const 
 
 // SSIM of the last low-pass level, whose values reach 2^(s-1) times the data
 // range: moments about each window's centre pixel. Tiny, so not separable.
+// Images without anything in common come close to 0 here and the exponent then
+// magnifies the error, so a small ssim is summed for what it is.
 // Returns the sum of 1 - ssim over output rows [r0, r1).
 double coarse_rows(const float* x, const float* y, int w, const Consts& k, int r0, int r1) {
   const int n = w - HALO;
   double total = 0.0;
   for (int r = r0; r < r1; ++r) {
-    vf se(0.0f);
+    vf se(0.0f), whole(0.0f);
     for (int c = 0; c < n; c += VL) {
       const int m = std::min(VL, n - c);
       const auto at = [&](const float* p, int j, int i) {
@@ -677,9 +748,9 @@ double coarse_rows(const float* x, const float* y, int w, const Consts& k, int r
         return m == VL ? vf::load(q) : load_n(q, m);
       };
       const vf x0 = at(x, 5, 5), y0 = at(y, 5, 5), d0 = x0 - y0;
-      vf ma(0.0f), mb(0.0f), md(0.0f), saa(0.0f), sbb(0.0f), sdd(0.0f);
+      vf ma(0.0f), mb(0.0f), md(0.0f), saa(0.0f), sbb(0.0f), sdd(0.0f), sab(0.0f);
       for (int j = 0; j < KW; ++j) {
-        vf ha(0.0f), hb(0.0f), hd(0.0f), haa(0.0f), hbb(0.0f), hdd(0.0f);
+        vf ha(0.0f), hb(0.0f), hd(0.0f), haa(0.0f), hbb(0.0f), hdd(0.0f), hab(0.0f);
         for (int i = 0; i < KW; ++i) {
           const vf t(k.tap[std::abs(i - 5)]), a = at(x, j, i), b = at(y, j, i);
           const vf u = a - x0, v = b - y0, d = (a - b) - d0;
@@ -690,6 +761,7 @@ double coarse_rows(const float* x, const float* y, int w, const Consts& k, int r
           haa = fmadd(tu, u, haa);
           hbb = fmadd(tv, v, hbb);
           hdd = fmadd(td, d, hdd);
+          hab = fmadd(tu, v, hab);
         }
         const vf t(k.tap[std::abs(j - 5)]);
         ma = fmadd(t, ha, ma);
@@ -698,14 +770,19 @@ double coarse_rows(const float* x, const float* y, int w, const Consts& k, int r
         saa = fmadd(t, haa, saa);
         sbb = fmadd(t, hbb, sbb);
         sdd = fmadd(t, hdd, sdd);
+        sab = fmadd(t, hab, sab);
       }
       const vf va = fnmadd(ma, ma, saa), vb = fnmadd(mb, mb, sbb), vd = fnmadd(md, md, sdd);
       const vf mx = ma + x0, my = mb + y0, dm = md + d0;
-      const vf el = dm * dm / (fmadd(mx, mx, my * my) + vf(static_cast<float>(k.c1)));
-      const vf ec = vd / (va + vb + vf(static_cast<float>(k.c2d)));
-      se += mask_and(first_n(m), fnmadd(el, ec, el + ec));            // 1 - (1 - el)(1 - ec)
+      const vf c1(static_cast<float>(k.c1)), c2(static_cast<float>(k.c2d)), one(1.0f), two(2.0f), zero(0.0f);
+      const vf dl = fmadd(mx, mx, my * my) + c1, dc = va + vb + c2;
+      const vf el = dm * dm / dl, ec = vd / dc, e = fnmadd(el, ec, el + ec);     // 1 - (1 - el)(1 - ec)
+      const vf ssim = fmadd(two * mx, my, c1) / dl * (fmadd(two, fnmadd(ma, mb, sab), c2) / dc);
+      const vf low = e > vf(0.5f), in_ = first_n(m);
+      whole += mask_and(mask_and(in_, low), one);
+      se += mask_and(in_, select(low, zero - ssim, e));
     }
-    total += hsum(se);
+    total += hsum(whole) + hsum(se);
   }
   return total;
 }
@@ -852,7 +929,7 @@ int run(const T* x, const T* y, const View& v, const Consts& k, int S, const dou
       for (int i = 0; i < S; ++i) {
         const double* a = &all[3 * ((n * v.C + c) * S + i)];
         const double npx = static_cast<double>(l[i].h - HALO) * (l[i].w - HALO);
-        const double t = a[0] > 0.0 ? 1.0 - a[1] / a[0] : 1.0 - a[2] / npx;
+        const double t = a[0] == 0.0 ? 1.0 - a[2] / npx : 1.0 - a[1] / a[0];
         prod *= std::pow(t < 0.0 ? 0.0 : t, weights[i]);
       }
       total += prod;

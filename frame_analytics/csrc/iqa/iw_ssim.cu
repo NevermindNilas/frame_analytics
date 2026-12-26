@@ -17,12 +17,15 @@
 // factor 2), so uint8 levels are exact and flat areas give exactly 0. Moments
 // are taken of x + y and d = x - y: cs = 1 - 2 var(d) / (...) then has no
 // cancellation, and the residual variance of the GSM fit is written in d for
-// the same reason. The quadratic form y' C^-1 y goes through a triangular
-// factor, which loses half the digits to the condition number of C instead of
-// all of them.
+// the same reason. Where x is so much larger than y that y = x - d is lost, the
+// fit is made from y instead, in a second launch of score for the blocks that
+// ask for it. The quadratic form y' C^-1 y goes through a triangular factor,
+// which loses half the digits to the condition number of C instead of all of
+// them.
 
 #include "vifiw_cuda.h"
 
+#include <cfloat>
 #include <cmath>
 #include <type_traits>
 
@@ -41,15 +44,16 @@ constexpr int NF = 45;               // and per frame block
 constexpr int NC = 55;               // upper triangle of the 10 x 10 factor
 constexpr int NG = 68;               // solve's output: factor, eigenvalues, their maximum; whole float4
 constexpr int NP = 3;                // sums per block: w, w (1 - cs), 1 - cs
+constexpr double LOST = -1.0;        // for w: the block has to be scored again, carefully
 constexpr float EPS = 1.1920928955078125e-07f;      // the definition's guards, for float32
 
 struct Level {
   int h, w;
-  long lo;                           // float offset of x's planes; y's follow
-  long par;                          // x's detail band, if it is a parent
+  int64_t lo;                        // float offset of x's planes; y's follow
+  int64_t par;                       // x's detail band, if it is a parent
   int tile, strips, cols;            // score
   int ctile, cstrips, ccols, frames; // cov
-  long part, cov;                    // offsets into the block sums
+  int64_t part, cov;                 // offsets into the block sums
 };
 
 struct Plan {
@@ -59,13 +63,14 @@ struct Plan {
   float tap[KW / 2 + 1];             // tap |j - 5| = d of the Gaussian
   float c2;                          // 2 C2
   float isn;                         // 1 / noise variance
+  float lost_at;                     // var(x - y) / noise variance from which y is lost in x - y
   double c1, c2d, sn;
   double weight[MAX_SCALES];
   __host__ __device__ int blocks(int i) const { return l[i].strips * l[i].cols; }
   __host__ __device__ int ctiles(int i) const { return l[i].cstrips * l[i].ccols; }
-  __host__ __device__ long cblocks(int i) const { return static_cast<long>(planes) * (ctiles(i) + l[i].frames); }
-  __host__ __device__ long csize(int i) const {
-    return static_cast<long>(NV) * ctiles(i) + static_cast<long>(NF) * l[i].frames;
+  __host__ __device__ int64_t cblocks(int i) const { return static_cast<int64_t>(planes) * (ctiles(i) + l[i].frames); }
+  __host__ __device__ int64_t csize(int i) const {
+    return static_cast<int64_t>(NV) * ctiles(i) + static_cast<int64_t>(NF) * l[i].frames;
   }
 };
 
@@ -83,7 +88,7 @@ __device__ __forceinline__ int coarse_index(int i, int n) { return min(i < 0 ? -
 // for each other.
 constexpr int64_t MAX_PITCH = int64_t(1) << 26;
 template <int K, typename T>
-__device__ __forceinline__ void load_rows(const T* p, long pitch, int h, int r, float (&v)[K]) {
+__device__ __forceinline__ void load_rows(const T* p, int64_t pitch, int h, int r, float (&v)[K]) {
   const int first = max(min(r, h - 1), 0), step = static_cast<int>(pitch);
   p += first * pitch;
 #pragma unroll
@@ -91,7 +96,7 @@ __device__ __forceinline__ void load_rows(const T* p, long pitch, int h, int r, 
 }
 // The same for GC rows of a coarse level from row r >= -2, where row -1 is
 // row 1 and row -2 anything.
-__device__ __forceinline__ void load_coarse(const float* p, long pitch, int h, int r, float (&v)[GC]) {
+__device__ __forceinline__ void load_coarse(const float* p, int64_t pitch, int h, int r, float (&v)[GC]) {
   load_rows(p, pitch, h, r, v);
   if (r == -1) v[0] = v[2];
   if (r == -2) v[1] = v[3];
@@ -113,11 +118,11 @@ __global__ __launch_bounds__(SCOL, 6) void reduce_kernel(
   const int hn = (s.h + 1) / 2, wn = (s.w + 1) / 2;
   const int y0 = blockIdx.y * tile, x0 = blockIdx.x * SCOL;
   const int rows = 2 * min(tile, hn - y0) + 3;       // from input row 2 y0 - 2
-  const long base = s.at(plane / s.c, plane % s.c, 0, 0);
+  const int64_t base = s.at(plane / s.c, plane % s.c, 0, 0);
   const int c0 = reflect(min(x0 - 2 + tx, s.w + 1), s.w);
   const int c1 = reflect(min(x0 - 2 + SCOL + tx, s.w + 1), s.w);
   const int col = (x0 + tx) >> 1;
-  float* out = ((tx & 1) ? oy : ox) + (static_cast<long>(plane) * hn + y0) * wn + col;
+  float* out = ((tx & 1) ? oy : ox) + (static_cast<int64_t>(plane) * hn + y0) * wn + col;
   const float* src = reinterpret_cast<const float*>(stage) + 2 * (tx & ~1) + (tx & 1);
   float now = 0.0f, last = 0.0f;                     // outputs in progress
 
@@ -128,7 +133,7 @@ __global__ __launch_bounds__(SCOL, 6) void reduce_kernel(
       float a[RG], b[RG];
 #pragma unroll
       for (int i = 0; i < RG; ++i) {
-        const long o = base + reflect(2 * y0 - 2 + min(r0 + i, rows - 1), s.h) * s.sh + c;
+        const int64_t o = base + reflect(2 * y0 - 2 + min(r0 + i, rows - 1), s.h) * s.sh + c;
         a[i] = ld(xp, o);
         b[i] = ld(yp, o);
       }
@@ -148,17 +153,17 @@ __global__ __launch_bounds__(SCOL, 6) void reduce_kernel(
         const float done = last + h;
         last = fmaf(6.0f, h, now);
         now = h;
-        if (r >= 4 && col < wn) out[static_cast<long>((r >> 1) - 2) * wn] = done;
+        if (r >= 4 && col < wn) out[static_cast<int64_t>((r >> 1) - 2) * wn] = done;
       }
     }
   }
 }
 
 __global__ __launch_bounds__(SCOL, 6) void parent_kernel(float* __restrict__ lev, Plan p, int tile) {
-  long b = blockIdx.x;
+  int64_t b = blockIdx.x;
   int i = 1;
   for (;; ++i) {
-    const long nb = static_cast<long>(p.planes) * ceil_div(p.l[i].w, SCOL) * ceil_div(p.l[i].h, tile);
+    const int64_t nb = static_cast<int64_t>(p.planes) * ceil_div(p.l[i].w, SCOL) * ceil_div(p.l[i].h, tile);
     if (b < nb) break;
     b -= nb;
   }
@@ -168,10 +173,10 @@ __global__ __launch_bounds__(SCOL, 6) void parent_kernel(float* __restrict__ lev
   const int y0 = static_cast<int>(b / cols % strips) * tile, plane = static_cast<int>(b / cols / strips);
   const int x = static_cast<int>(b % cols) * SCOL + threadIdx.x;
   if (x >= l.w) return;
-  const long at = (static_cast<long>(plane) * l.h + y0) * l.w + x;
+  const int64_t at = (static_cast<int64_t>(plane) * l.h + y0) * l.w + x;
   const float* f = lev + l.lo + at;
   float* o = lev + l.par + at;
-  const float* g = lev + m.lo + static_cast<long>(plane) * m.h * m.w;
+  const float* g = lev + m.lo + static_cast<int64_t>(plane) * m.h * m.w;
   const bool odd = x & 1;
   const int j0 = coarse_index((x >> 1) - 1, m.w), j1 = x >> 1, j2 = coarse_index((x >> 1) + 1, m.w);
   const int rows = min(tile, l.h - y0);
@@ -190,7 +195,7 @@ __global__ __launch_bounds__(SCOL, 6) void parent_kernel(float* __restrict__ lev
     for (int k = 0; k < GR; ++k) {
       const int q = (k >> 1) + 1;
       const float up = (k & 1) ? 4.0f * (h[q] + h[q + 1]) : fmaf(6.0f, h[q], h[q - 1] + h[q + 1]);
-      if (r0 + k < rows) o[static_cast<long>(r0 + k) * l.w] = fmaf(-1.0f / 128.0f, up, a[k]);
+      if (r0 + k < rows) o[static_cast<int64_t>(r0 + k) * l.w] = fmaf(-1.0f / 128.0f, up, a[k]);
     }
   }
 }
@@ -203,7 +208,7 @@ __global__ __launch_bounds__(SCOL, 6) void parent_kernel(float* __restrict__ lev
 template <typename T>
 struct Source {
   const T *x, *y;
-  long sh;
+  int64_t sh;
   int h, w;
   const float *lx, *ly;
   int hn, wn;
@@ -217,18 +222,18 @@ __device__ __forceinline__ Source<T> source(const Plan& p, int i, int plane, con
   f.h = l.h;
   f.w = l.w;
   if (i == 0) {
-    const long o = s.at(plane / s.c, plane % s.c, 0, 0);
+    const int64_t o = s.at(plane / s.c, plane % s.c, 0, 0);
     f.x = x + o;
     f.y = y + o;
     f.sh = s.sh;
   } else {
-    const long pl = static_cast<long>(l.h) * l.w;
+    const int64_t pl = static_cast<int64_t>(l.h) * l.w;
     const float* q = lev + l.lo + plane * pl;
     f.x = reinterpret_cast<const T*>(q);
     f.y = reinterpret_cast<const T*>(q + p.planes * pl);
     f.sh = l.w;
   }
-  const long pl = static_cast<long>(m.h) * m.w;
+  const int64_t pl = static_cast<int64_t>(m.h) * m.w;
   f.lx = lev + m.lo + plane * pl;
   f.ly = f.lx + p.planes * pl;
   f.hn = m.h;
@@ -370,7 +375,8 @@ __device__ __forceinline__ void frame_sums(const Source<T>& f, int at, int step,
 #pragma unroll
         for (int j = 0; j < 3; ++j)
           up = fmaf(static_cast<float>(wy[i] * wx[j]),
-                    f.lx[static_cast<long>(coarse_index((yy >> 1) - 1 + i, f.hn)) * f.wn + coarse_index((xx >> 1) - 1 + j, f.wn)],
+                    f.lx[static_cast<int64_t>(coarse_index((yy >> 1) - 1 + i, f.hn)) * f.wn +
+                         coarse_index((xx >> 1) - 1 + j, f.wn)],
                     up);
       v[k] = in ? fmaf(-1.0f / 128.0f, up, ld(f.x, yy * f.sh + xx)) : 0.0f;
     }
@@ -396,7 +402,7 @@ __device__ __forceinline__ void put_sums(float (&v)[K], float* smem, float* out,
   __syncthreads();
   if (threadIdx.x < K) {
     const float* q = smem + threadIdx.x * (SCOL / 32);
-    out[static_cast<long>(threadIdx.x) * stride] = (q[0] + q[1]) + (q[2] + q[3]);
+    out[static_cast<int64_t>(threadIdx.x) * stride] = (q[0] + q[1]) + (q[2] + q[3]);
   }
 }
 
@@ -408,7 +414,7 @@ __global__ __launch_bounds__(SCOL, 4) void cov_kernel(const T* __restrict__ xp, 
   __shared__ float stage[GR * LINE], coarse[GC * (LINE / 2 + 3)], pst[GR * SCOL], smem[NF * (SCOL / 32)];
 
   int i = FIRST ? 0 : 1;
-  long b = blockIdx.x;
+  int64_t b = blockIdx.x;
   for (; b >= p.cblocks(i); ++i) b -= p.cblocks(i);
   const Level& l = p.l[i];
   const int tx = threadIdx.x, tiles = p.ctiles(i), per = tiles + l.frames;
@@ -418,7 +424,7 @@ __global__ __launch_bounds__(SCOL, 4) void cov_kernel(const T* __restrict__ xp, 
   if (k0 >= tiles) {
     float acc[NF];
     frame_sums(f, (k0 - tiles) * SCOL + tx, l.frames * SCOL, acc);
-    put_sums(acc, smem, o + static_cast<long>(NV) * tiles + (k0 - tiles), l.frames);
+    put_sums(acc, smem, o + static_cast<int64_t>(NV) * tiles + (k0 - tiles), l.frames);
     return;
   }
 
@@ -427,7 +433,7 @@ __global__ __launch_bounds__(SCOL, 4) void cov_kernel(const T* __restrict__ xp, 
   const int c = k0 % l.ccols * SCOL + tx, y0 = k0 / l.ccols * l.ctile;
   const bool parent = i < p.s - 2, centre = parent && c >= 1 && c < l.w - 1;
   const int hp = p.l[i + 1].h, wp = p.l[i + 1].w;
-  const float* band = lev + p.l[i + 1].par + static_cast<long>(plane) * hp * wp;
+  const float* band = lev + p.l[i + 1].par + static_cast<int64_t>(plane) * hp * wp;
   const Lerp pc = parent_at(max(min(c, l.w - 2), 1), wp);
   const int rows = min(l.ctile, l.h - y0) + 2;       // from row y0 - 2
 
@@ -507,80 +513,56 @@ __device__ __forceinline__ FF strided_sum(const float* q, int from, int step, in
   return t;
 }
 
-// One block per plane and scale. Jacobi in float32, five disjoint rotations at
-// a time; then Newton steps on the eigenvectors in float64, which double the
-// correct digits each: the eigenvalues are then good far below the cutoff of
-// the pseudo-inverse. Divisions and roots that only scale something stay in
-// float32.
-__global__ void solve_kernel(const float* __restrict__ cov, Plan p, float* __restrict__ out) {
-  constexpr int N = 10, PER = SCOL / NV, FPER = SCOL / NF;
-  __shared__ float2 part[NV * PER], ring[NF * FPER];
-  __shared__ double C[N * N], X[N * N], G[N * N], S[N * N], R[N * N], lam[N];
-  __shared__ float A[N * N], V[N * N];
-  __shared__ float2 cs[N / 2];
-  __shared__ int busy[1];
-  const int i = blockIdx.x % (p.s - 1), plane = blockIdx.x / (p.s - 1), tx = threadIdx.x;
-  const Level& l = p.l[i];
-  const int n = i < p.s - 2 ? 10 : 9, nb = p.ctiles(i);
-  const float* sums = cov + l.cov + plane * p.csize(i);
-  float* o = out + static_cast<long>(NG) * blockIdx.x;
+// Rotation by the angle with tangent t, to the precision of its type.
+__device__ __forceinline__ void rotation(float t, float2& z) {
+  z.x = rsqrtf(fmaf(t, t, 1.0f));
+  z.y = t * z.x;
+}
+__device__ __forceinline__ void rotation(float t, double2& z) {
+  const double d = static_cast<double>(t), u = fma(d, d, 1.0);
+  const double r = static_cast<double>(rsqrtf(static_cast<float>(u)));
+  z.x = r * fma(-0.5 * u * r, r, 1.5);               // a Newton step: to 1e-14
+  z.y = d * z.x;
+}
+// A rotation by t brings an entry that the sweep has already zeroed back as t
+// times its neighbour: what a sweep leaves is at most the largest `x` times the
+// largest `y` of its rotations. In float64 relative to the two eigenvalues; the
+// float32 pass only prepares.
+constexpr float LEFT = 3e-7f;
+__device__ __forceinline__ float2 left(float t, float e, float, float, float2) {
+  return make_float2(fabsf(t * e), LEFT / 1e-7f);
+}
+__device__ __forceinline__ float2 left(float t, float e, float ea, float eb, double2) {
+  const float hi = fmaxf(fmaxf(ea, eb), 1e-7f), r = rsqrtf(hi * fmaxf(fminf(ea, eb), 1e-7f));
+  return make_float2(fabsf(t) * hi * r, fabsf(e) * r);
+}
 
-  if (tx < NV * PER) {
-    const FF t = strided_sum(sums + static_cast<long>(tx % NV) * nb, tx / NV, PER, nb);
-    part[tx] = make_float2(t.hi, t.lo);
-  }
-  if (tx < NF * FPER) {
-    const FF t = strided_sum(sums + static_cast<long>(NV) * nb + tx % NF * l.frames, tx / NF, FPER, l.frames);
-    ring[tx] = make_float2(t.hi, t.lo);
-  }
-  __syncthreads();
-  const int row = tx / N, col = tx % N;
-  const bool on = tx < N * N;
-  double c = 0.0;
-  if (on) {
-    const int a = min(row, col), b = max(row, col);
-    const int k = b < 9 ? lag_index(a, b) : NLAG + a;
-    FF t = {0.0f, 0.0f};
-#pragma unroll
-    for (int j = 0; j < PER; ++j) ff_add(t, part[j * NV + k].x, part[j * NV + k].y);
-    if (b < 9)
-#pragma unroll
-      for (int j = 0; j < FPER; ++j) ff_add(t, -ring[j * NF + pair9(a, b)].x, -ring[j * NF + pair9(a, b)].y);
-    c = t.value();
-    A[tx] = static_cast<float>(c);
-  }
-  __syncthreads();
-  float trace = 0.0f;
-  for (int k = 0; k < N; ++k) trace += A[k * N + k];
-  if (!(trace > 0.0f) || !(trace < 1e38f)) {         // no detail at all, or NaN
-    if (tx < NG) o[tx] = trace * 0.0f;
-    return;
-  }
-  __syncthreads();
-  const float inv = 1.0f / trace;                    // C is solved for with trace 1
-  if (on) {
-    C[tx] = c * inv;
-    A[tx] = static_cast<float>(c) * inv;
-    V[tx] = row == col ? 1.0f : 0.0f;
-  }
-
-  for (int sweep = 0; sweep < 12; ++sweep) {
-    __syncthreads();
-    if (tx == 0) busy[0] = 0;
+// Cyclic Jacobi, five disjoint rotations at a time: A (trace 1) becomes
+// diagonal, V <- V times the rotations. The angles need no more than float32 as
+// long as each rotation is orthogonal to the precision of T.
+template <typename T, typename T2>
+__device__ __forceinline__ void jacobi(T* A, T* V, T2* cs, float2* rest, float least) {
+  constexpr int N = 10;
+  const int tx = threadIdx.x;
+  for (int sweep = 0; sweep < 20; ++sweep) {
+    float2 most = {0.0f, 0.0f};
     for (int round = 0; round < N - 1; ++round) {
       __syncthreads();
       if (tx < N / 2) {
         int a, b;
         draw(round, tx, a, b);
-        const float e = A[a * N + b], ea = A[a * N + a], eb = A[b * N + b];
-        float2 z = make_float2(1.0f, 0.0f);
-        if (fabsf(e) > 1e-9f) {
-          const float th = __fdividef(eb - ea, 2.0f * e), u = fmaf(th, th, 1.0f);
-          const float t = copysignf(__fdividef(1.0f, fmaf(u, rsqrtf(u), fabsf(th))), th);
-          z.x = rsqrtf(fmaf(t, t, 1.0f));
-          z.y = t * z.x;
-          // what this sweep leaves behind is of second order
-          if (e * e > 1e-6f * fabsf(ea * eb)) busy[0] = 1;
+        const float e = static_cast<float>(A[a * N + b]);
+        T2 z;
+        z.x = T(1);
+        z.y = T(0);
+        if (fabsf(e) > least) {
+          const T ea = A[a * N + a], eb = A[b * N + b];
+          const float th = __fdividef(static_cast<float>(eb - ea), 2.0f * e);
+          const float t = copysignf(__fdividef(1.0f, fabsf(th) + sqrtf(fmaf(th, th, 1.0f))), th);
+          rotation(t, z);
+          const float2 v = left(t, e, static_cast<float>(ea), static_cast<float>(eb), z);
+          most.x = fmaxf(most.x, v.x);
+          most.y = fmaxf(most.y, v.y);
         }
         cs[tx] = z;
       }
@@ -590,96 +572,140 @@ __global__ void solve_kernel(const float* __restrict__ cov, Plan p, float* __res
         int a, b, u, v;
         draw(round, k, a, b);
         draw(round, j, u, v);
-        const float2 zk = cs[k], zj = cs[j];
-        const float m00 = A[a * N + u], m01 = A[a * N + v], m10 = A[b * N + u], m11 = A[b * N + v];
-        const float t00 = fmaf(zk.x, m00, -zk.y * m10), t01 = fmaf(zk.x, m01, -zk.y * m11);
-        const float t10 = fmaf(zk.y, m00, zk.x * m10), t11 = fmaf(zk.y, m01, zk.x * m11);
-        A[a * N + u] = fmaf(zj.x, t00, -zj.y * t01);
-        A[a * N + v] = fmaf(zj.y, t00, zj.x * t01);
-        A[b * N + u] = fmaf(zj.x, t10, -zj.y * t11);
-        A[b * N + v] = fmaf(zj.y, t10, zj.x * t11);
+        const T2 zk = cs[k], zj = cs[j];
+        const T m00 = A[a * N + u], m01 = A[a * N + v], m10 = A[b * N + u], m11 = A[b * N + v];
+        const T t00 = zk.x * m00 - zk.y * m10, t01 = zk.x * m01 - zk.y * m11;
+        const T t10 = zk.y * m00 + zk.x * m10, t11 = zk.y * m01 + zk.x * m11;
+        A[a * N + u] = zj.x * t00 - zj.y * t01;
+        A[a * N + v] = zj.y * t00 + zj.x * t01;
+        A[b * N + u] = zj.x * t10 - zj.y * t11;
+        A[b * N + v] = zj.y * t10 + zj.x * t11;
       } else if (tx < 75) {
-        const int k = (tx - 25) % 5;
         int a, b;
-        draw(round, k, a, b);
-        const float2 z = cs[k];
-        float* m = V + (tx - 25) / 5 * N;
-        const float e = m[a], f = m[b];
-        m[a] = fmaf(z.x, e, -z.y * f);
-        m[b] = fmaf(z.y, e, z.x * f);
+        draw(round, (tx - 25) % 5, a, b);
+        const T2 z = cs[(tx - 25) % 5];
+        T* m = V + (tx - 25) / 5 * N;
+        const T e = m[a], f = m[b];
+        m[a] = z.x * e - z.y * f;
+        m[b] = z.y * e + z.x * f;
       }
     }
+    if (tx < N / 2) rest[tx] = most;
     __syncthreads();
-    if (!busy[0]) break;
+#pragma unroll
+    for (int k = 0; k < N / 2; ++k) {
+      most.x = fmaxf(most.x, rest[k].x);
+      most.y = fmaxf(most.y, rest[k].y);
+    }
+    __syncthreads();
+    if (!(most.x * most.y > LEFT)) break;
   }
   __syncthreads();
+}
 
-  // X <- X + X E with E from the residuals of orthogonality and diagonality
-  // (Ogita and Aishima 2018)
-  if (on) X[tx] = static_cast<double>(V[tx]);
-  for (int step = 0; step < 6; ++step) {
-    __syncthreads();
-    if (tx == 0) busy[0] = 0;
-    if (on) {
-      double t = 0.0;
-      for (int k = 0; k < N; ++k) t += C[row * N + k] * X[k * N + col];
-      G[tx] = t;
-    }
-    __syncthreads();
-    if (on) {
-      double r = row == col ? 1.0 : 0.0, t = 0.0;
-      for (int k = 0; k < N; ++k) {
-        r -= X[k * N + row] * X[k * N + col];
-        t += X[k * N + row] * G[k * N + col];
-      }
-      R[tx] = r;
-      S[tx] = t;
-      if (row == col) lam[row] = t + t * r;          // t / (1 - r)
-    }
-    __syncthreads();
-    double e = 0.0;
-    if (on) {
-      const float gap = static_cast<float>(lam[col] - lam[row]);
-      const bool apart = row != col && fabsf(gap) > 1e-7f;
-      e = 0.5 * R[tx];
-      if (apart) {
-        const float q = static_cast<float>(S[tx] + lam[col] * R[tx]) / gap;
-        if (fabsf(q) > 1e-5f) busy[0] = 1;
-        e = static_cast<double>(q);
-      }
-    }
-    __syncthreads();
-    if (on) S[tx] = e;
-    __syncthreads();
-    if (on) {
-      double t = X[tx];
-      for (int k = 0; k < N; ++k) t += X[row * N + k] * S[k * N + col];
-      G[tx] = t;
-    }
-    __syncthreads();
-    if (on) X[tx] = G[tx];
-    if (!busy[0]) break;
+// One block per plane and scale. The pseudo-inverse keeps eigenvalues down to a
+// millionth of the largest, of which float32 leaves one digit: Jacobi there
+// first, and what it leaves of the matrix once more in float64. (Newton steps on
+// the eigenvectors are quicker still, but diverge where eigenvalues lie close
+// together.)
+__global__ void solve_kernel(const float* __restrict__ cov, Plan p, float* __restrict__ out) {
+  constexpr int N = 10, PER = SCOL / NV, FPER = SCOL / NF;
+  __shared__ float2 part[NV * PER], ring[NF * FPER];
+  __shared__ double A[N * N], V[N * N], S[N * N];
+  __shared__ float W[N * N], U[N * N];
+  __shared__ double2 cs[N / 2];
+  __shared__ float2 rest[N / 2];
+  const int i = blockIdx.x % (p.s - 1), plane = blockIdx.x / (p.s - 1), tx = threadIdx.x;
+  const Level& l = p.l[i];
+  const int n = i < p.s - 2 ? 10 : 9, nb = p.ctiles(i);
+  const float* sums = cov + l.cov + plane * p.csize(i);
+  float* o = out + static_cast<int64_t>(NG) * blockIdx.x;
+
+  if (tx < NV * PER) {
+    const FF t = strided_sum(sums + static_cast<int64_t>(tx % NV) * nb, tx / NV, PER, nb);
+    part[tx] = make_float2(t.hi, t.lo);
+  }
+  if (tx < NF * FPER) {
+    const FF t = strided_sum(sums + static_cast<int64_t>(NV) * nb + tx % NF * l.frames, tx / NF, FPER, l.frames);
+    ring[tx] = make_float2(t.hi, t.lo);
   }
   __syncthreads();
+  const int row = tx / N, col = tx % N;
+  const bool on = tx < N * N;
+  if (on) {
+    const int a = min(row, col), b = max(row, col);
+    const int k = b < 9 ? lag_index(a, b) : NLAG + a;
+    FF t = {0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < PER; ++j) ff_add(t, part[j * NV + k].x, part[j * NV + k].y);
+    if (b < 9)
+#pragma unroll
+      for (int j = 0; j < FPER; ++j) ff_add(t, -ring[j * NF + pair9(a, b)].x, -ring[j * NF + pair9(a, b)].y);
+    A[tx] = t.value();
+  }
+  __syncthreads();
+  float trace = 0.0f;                                // bounds the square of every sample of the blocks
+#pragma unroll
+  for (int k = 0; k < N; ++k) trace += static_cast<float>(A[k * N + k]);
+  const float nsn = n * static_cast<float>(p.sn);
+  // Nothing the noise would not hide: the weights only depend on y. Or so
+  // much, or NaN, that the score kernel's sums overflow: no weight, no score.
+  if (!(trace > 1e-10f * nsn) || !(trace < 1e36f)) {
+    if (tx < NG) o[tx] = trace < 1e36f ? 0.0f : NAN;
+    return;
+  }
+  __syncthreads();
+  if (on) {
+    A[tx] *= static_cast<double>(1.0f / trace);
+    W[tx] = static_cast<float>(A[tx]);
+    U[tx] = row == col ? 1.0f : 0.0f;
+  }
+  jacobi(W, U, reinterpret_cast<float2*>(cs), rest, 1e-9f);
+
+  // V: U made orthogonal to float64, U (3 - U' U) / 2; then A <- V' A V
+  if (on) {
+    double t = 0.0;
+    for (int k = 0; k < N; ++k) t += static_cast<double>(U[k * N + row]) * static_cast<double>(U[k * N + col]);
+    S[tx] = t;
+  }
+  __syncthreads();
+  if (on) {
+    double t = 0.0;
+    for (int k = 0; k < N; ++k) t += static_cast<double>(U[row * N + k]) * S[k * N + col];
+    V[tx] = 1.5 * static_cast<double>(U[tx]) - 0.5 * t;
+  }
+  __syncthreads();
+  if (on) {
+    double t = 0.0;
+    for (int k = 0; k < N; ++k) t += A[row * N + k] * V[k * N + col];
+    S[tx] = t;
+  }
+  __syncthreads();
+  if (on) {
+    double t = 0.0;
+    for (int k = 0; k < N; ++k) t += V[k * N + row] * S[k * N + col];
+    A[tx] = t;
+  }
+  jacobi(A, V, cs, rest, 1e-14f);
 
   // Negative eigenvalues (rounding) are dropped and the rest rescaled to the
   // same trace; the pseudo-inverse ignores what is below n eps of the largest.
   float neg = 0.0f, pos = 0.0f, top = 0.0f;
+#pragma unroll
   for (int k = 0; k < N; ++k) {
-    const float v = static_cast<float>(lam[k]);
+    const float v = static_cast<float>(A[k * N + k]);
     neg += fminf(v, 0.0f);
     pos += fmaxf(v, 0.0f);
     top = fmaxf(top, v);
   }
   const float scale = (1.0f + neg / pos) * trace, cut = n * EPS * top;
-  float* W = A;
+  const float unit = rsqrtf(scale) * rsqrtf(nsn);    // apart: their product may leave float32
   if (on) {
-    // W' W = C^+ / (n sn), for a vector whose first nine entries are 2 x
-    const float v = static_cast<float>(lam[row]);
-    W[tx] = v > cut ? static_cast<float>(X[col * N + row]) * (col < 9 ? 0.5f : 1.0f) /
-                          sqrtf(v * scale * (n * static_cast<float>(p.sn))) : 0.0f;
+    // unit^2 W' W = C^+ / (n sn), for a vector whose first nine entries are 2 x
+    const float v = static_cast<float>(A[row * N + row]);
+    W[tx] = v > cut ? static_cast<float>(V[col * N + row]) * (col < 9 ? 0.5f : 1.0f) / sqrtf(v) : 0.0f;
   }
-  if (tx < N) o[NC + tx] = fmaxf(static_cast<float>(lam[tx]), 0.0f) * scale;
+  if (tx < N) o[NC + tx] = fmaxf(static_cast<float>(A[tx * N + tx]), 0.0f) * scale;
   if (tx == 0) o[NC + N] = top * scale;
   for (int k = 0; k < N; ++k) {                      // W = Q R, modified Gram-Schmidt
     __syncthreads();
@@ -692,7 +718,7 @@ __global__ void solve_kernel(const float* __restrict__ cov, Plan p, float* __res
         d = fmaf(q[r], W[r * N + tx], d);
       }
       const bool ok = n2 > 0.0f;
-      o[tri(k, tx)] = ok ? d / sqrtf(n2) : 0.0f;
+      o[tri(k, tx)] = ok ? d / sqrtf(n2) * unit : 0.0f;
       const float t = ok && tx > k ? d / n2 : 0.0f;
 #pragma unroll
       for (int r = 0; r < N; ++r)
@@ -727,6 +753,39 @@ __device__ __forceinline__ void gauss_step(int i, float (&ring)[KW][4], const fl
     default: __builtin_unreachable();
   }
 #undef FA_SLOT
+}
+
+// The detail band of f.y at row r, column c.
+template <typename T>
+__device__ __forceinline__ float y_detail(const Source<T>& f, int r, int c) {
+  const int i = r >> 1, j = c >> 1;
+  float h[3];
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const float* q = f.ly + static_cast<int64_t>(coarse_index(i - 1 + k, f.hn)) * f.wn;
+    const float m = q[j], t = q[coarse_index(j + 1, f.wn)];
+    h[k] = c & 1 ? 4.0f * (m + t) : fmaf(6.0f, m, q[coarse_index(j - 1, f.wn)] + t);
+  }
+  const float up = r & 1 ? 4.0f * (h[1] + h[2]) : fmaf(6.0f, h[1], h[0] + h[2]);
+  return fmaf(-1.0f / 128.0f, up, ld(f.y, r * f.sh + c));
+}
+
+// Gain and residual variance of the fit over the block centred on (r, c), where
+// x dwarfs y and y = x - d has lost its digits. x: the block, times 2.
+template <typename T>
+__device__ __forceinline__ float2 fit_small_y(const Source<T>& f, int r, int c, const float (&x)[10]) {
+  double a = 0.0, b = 0.0, aa = 0.0, bb = 0.0, ab = 0.0;
+  for (int k = 0; k < 9; ++k) {
+    const double u = 0.5 * x[k], v = y_detail(f, r + k / 3 - 1, c + k % 3 - 1);
+    a += u;
+    b += v;
+    aa += u * u;
+    bb += v * v;
+    ab += u * v;
+  }
+  const double sxx = (9.0 * aa - a * a) / 81.0, syy = (9.0 * bb - b * b) / 81.0, sxy = (9.0 * ab - a * b) / 81.0;
+  const double t = sxx < EPS || syy < EPS ? 0.0 : sxy / (sxx + EPS);
+  return make_float2(static_cast<float>(t), syy < EPS ? 0.0f : static_cast<float>(fmax(syy - t * sxy, 0.0)));
 }
 
 // 1 / x for a normal x: one unit in the last place, no range check.
@@ -766,8 +825,10 @@ struct Product {
 
 // The output position (r, c) of the 11 x 11 window goes with the information
 // weight of the 3 x 3 block centred on (r + 5, c + 5): that one is complete
-// four rows earlier and waits in `late`, private to the thread.
-template <typename T, bool FIRST>
+// four rows earlier and waits in `late`, private to the thread. A block in which
+// x dwarfs y leaves LOST for its w; CAREFUL scores just those. (Both in one
+// kernel cost the ordinary blocks their registers.)
+template <typename T, bool FIRST, bool CAREFUL>
 __global__ __launch_bounds__(SCOL, 3) void score_kernel(
     const T* __restrict__ xp, const T* __restrict__ yp, Shape s, const float* __restrict__ lev, Plan p,
     const float* __restrict__ gsm, double* __restrict__ out) {
@@ -777,9 +838,10 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
   __shared__ float4 coef[NG / 4];
 
   int i = FIRST ? 0 : 1;
-  long b = blockIdx.x;
-  for (; b >= static_cast<long>(p.planes) * p.blocks(i); ++i) b -= static_cast<long>(p.planes) * p.blocks(i);
+  int64_t b = blockIdx.x;
+  for (; b >= static_cast<int64_t>(p.planes) * p.blocks(i); ++i) b -= static_cast<int64_t>(p.planes) * p.blocks(i);
   const Level& l = p.l[i];
+  if (CAREFUL && out[l.part + NP * b] != LOST) return;
   const int tx = threadIdx.x;
   const int x0 = static_cast<int>(b % l.cols) * SCOL;
   const int y0 = static_cast<int>(b / l.cols % l.strips) * l.tile;
@@ -787,11 +849,11 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
   const Source<T> f = source<T>(p, i, plane, xp, yp, s, lev);
   const bool parent = i < p.s - 2, use = x0 + tx + HALO < l.w;
   const int hp = p.l[i + 1].h, wp = p.l[i + 1].w;
-  const float* band = lev + p.l[i + 1].par + static_cast<long>(plane) * hp * wp;
+  const float* band = lev + p.l[i + 1].par + static_cast<int64_t>(plane) * hp * wp;
   const Lerp pc = parent_at(min(x0 + tx + 5, l.w - 2), wp);
   const int rows = min(l.tile + HALO, l.h - y0);
   if (tx < NG / 4)
-    coef[tx] = reinterpret_cast<const float4*>(gsm)[static_cast<long>(NG / 4) * (plane * (p.s - 1) + i) + tx];
+    coef[tx] = reinterpret_cast<const float4*>(gsm)[static_cast<int64_t>(NG / 4) * (plane * (p.s - 1) + i) + tx];
 
   float ring[KW][4];
   float last[2][3], box[2][5];                       // of the two rows before: 2 x, sums of three
@@ -800,6 +862,7 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
 #pragma unroll
   for (int k = 0; k < 5; ++k) box[0][k] = box[1][k] = 0.0f;
   float sw = 0.0f, swe = 0.0f, se = 0.0f;
+  bool lost = false;
 
   int slot = 0;
   for (int r0 = 0; r0 < rows; r0 += GR) {
@@ -887,24 +950,36 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
           const float syy = fmaxf(fmaf(-2.0f, sxd, sxx + sdd), 0.0f);
           const float u = sxd + EPS, t = u * rcp(sxx + EPS);
           const bool no_x = sxx < EPS, no_y = syy < EPS;
-          const float gain = no_x || no_y ? 0.0f : 1.0f - t;
+          float gain = no_x || no_y ? 0.0f : 1.0f - t;
           const float res = no_y ? 0.0f : no_x ? syy : fmaxf(fmaf(-t, u, sdd + EPS), 0.0f);
-          const float P = fmaf(res, p.isn, 1.0f), Q = fmaf(gain, gain, P) * ss;
+          float P = fmaf(res, p.isn, 1.0f);
+          const bool bad = use && sdd * p.isn > p.lost_at * P;
+          if (!CAREFUL) {
+            lost |= bad;
+          } else if (bad) {
+            const float2 fit = fit_small_y(f, y0 + r - 1, x0 + tx + 5, v);
+            gain = fit.x;
+            P = fmaf(fit.y, p.isn, 1.0f);
+          }
+          const float Q = fmaf(gain, gain, P) * ss;
           // sum over k of log2(P + Q lam[k]), two or three factors at a time
           // unless their product could overflow
           Product z = {1.0f, 0};
-          const float last = parent ? fmaf(Q, lam[9], P) : 1.0f;
+          float info;
           if (fmaf(Q, top, P) < 0x1p42f) {
             z.mul(fmaf(Q, lam[0], P) * fmaf(Q, lam[1], P) * fmaf(Q, lam[2], P));
             z.mul(fmaf(Q, lam[3], P) * fmaf(Q, lam[4], P) * fmaf(Q, lam[5], P));
             z.mul(fmaf(Q, lam[6], P) * fmaf(Q, lam[7], P));
-            z.mul(fmaf(Q, lam[8], P) * last);
-          } else {
+            z.mul(fmaf(Q, lam[8], P) * (parent ? fmaf(Q, lam[9], P) : 1.0f));
+            info = z.log2();
+          } else {                                   // Q lam is of second order in the variances
+            const float ps = P * 0x1p-64f, qs = Q * 0x1p-64f;
 #pragma unroll
-            for (int a = 0; a < 9; ++a) z.mul(fmaf(Q, lam[a], P));
-            z.mul(last);
+            for (int a = 0; a < 9; ++a) z.mul(fmaf(qs, lam[a], ps));
+            z.mul(parent ? fmaf(qs, lam[9], ps) : 0x1p-64f);
+            z.e += 640;
+            info = fmaf(qs, top, ps) <= FLT_MAX ? z.log2() : NAN;
           }
-          const float info = z.log2();
           *delay = info < EPS ? 0.0f : info;
         }
       }
@@ -921,41 +996,45 @@ __global__ __launch_bounds__(SCOL, 3) void score_kernel(
       if (g + 1 < group) step(g + 1, std::integral_constant<int, 1>());
     }
   }
+
+  lost = __syncthreads_or(lost);
   FF acc[NP] = {{sw, 0.0f}, {swe, 0.0f}, {se, 0.0f}};
   double sum[NP];
   block_sum_ff(acc, smem, sum);
   if (tx == 0) {
     double* o = out + l.part + NP * b;
 #pragma unroll
-    for (int k = 0; k < NP; ++k) o[k] = sum[k];
+    for (int k = 0; k < NP; ++k) o[k] = k == 0 && lost ? LOST : sum[k];
   }
 }
 
 // SSIM of the last low-pass level, whose values reach 2^(s-1) times the data
 // range: moments about each window's centre pixel. Tiny, so not separable.
+// Images without anything in common come close to 0 here and the exponent then
+// magnifies the error, so a small ssim is summed for what it is.
 __global__ __launch_bounds__(SCOL) void coarse_kernel(const float* __restrict__ lev, Plan p, double* __restrict__ out) {
   __shared__ float2 smem[NP * 32];
   const Level& l = p.l[p.s - 1];
   const int nb = p.blocks(p.s - 1), plane = blockIdx.x / nb, tx = threadIdx.x;
   const int wo = l.w - HALO, npx = (l.h - HALO) * wo;
-  const long pl = static_cast<long>(l.h) * l.w;
+  const int64_t pl = static_cast<int64_t>(l.h) * l.w;
   const float* x = lev + l.lo + plane * pl;
   const float* y = x + p.planes * pl;
   const float c1 = static_cast<float>(p.c1), c2 = static_cast<float>(p.c2d);
   FF se = {0.0f, 0.0f};
   for (int at = (blockIdx.x % nb) * SCOL + tx; at < npx; at += nb * SCOL) {
-    const long o = static_cast<long>(at / wo) * l.w + at % wo;
-    const float x0 = x[o + 5L * l.w + 5], y0 = y[o + 5L * l.w + 5];
-    float ma = 0.0f, mb = 0.0f, md = 0.0f, saa = 0.0f, sbb = 0.0f, sdd = 0.0f;
+    const int64_t o = static_cast<int64_t>(at / wo) * l.w + at % wo;
+    const float x0 = x[o + int64_t{5} * l.w + 5], y0 = y[o + int64_t{5} * l.w + 5];
+    float ma = 0.0f, mb = 0.0f, md = 0.0f, saa = 0.0f, sbb = 0.0f, sdd = 0.0f, sab = 0.0f;
     const float d0 = x0 - y0;
     for (int r = 0; r < KW; ++r) {
       float a[KW], c[KW];
 #pragma unroll
       for (int j = 0; j < KW; ++j) {
-        a[j] = x[o + static_cast<long>(r) * l.w + j];
-        c[j] = y[o + static_cast<long>(r) * l.w + j];
+        a[j] = x[o + static_cast<int64_t>(r) * l.w + j];
+        c[j] = y[o + static_cast<int64_t>(r) * l.w + j];
       }
-      float ha = 0.0f, hb = 0.0f, hd = 0.0f, haa = 0.0f, hbb = 0.0f, hdd = 0.0f;
+      float ha = 0.0f, hb = 0.0f, hd = 0.0f, haa = 0.0f, hbb = 0.0f, hdd = 0.0f, hab = 0.0f;
 #pragma unroll
       for (int j = 0; j < KW; ++j) {
         const float w = p.tap[j < 5 ? 5 - j : j - 5];
@@ -966,6 +1045,7 @@ __global__ __launch_bounds__(SCOL) void coarse_kernel(const float* __restrict__ 
         haa = fmaf(w * u, u, haa);
         hbb = fmaf(w * v, v, hbb);
         hdd = fmaf(w * d, d, hdd);
+        hab = fmaf(w * u, v, hab);
       }
       const float w = p.tap[r < 5 ? 5 - r : r - 5];
       ma = fmaf(w, ha, ma);
@@ -974,17 +1054,25 @@ __global__ __launch_bounds__(SCOL) void coarse_kernel(const float* __restrict__ 
       saa = fmaf(w, haa, saa);
       sbb = fmaf(w, hbb, sbb);
       sdd = fmaf(w, hdd, sdd);
+      sab = fmaf(w, hab, sab);
     }
     const float va = fmaf(-ma, ma, saa), vb = fmaf(-mb, mb, sbb), vd = fmaf(-md, md, sdd);
     const float mx = ma + x0, my = mb + y0, dm = md + d0;
-    const float el = dm * dm / (mx * mx + my * my + c1), ec = vd / (va + vb + c2);
-    se.add(fmaf(-el, ec, el + ec));                  // 1 - (1 - el)(1 - ec)
+    const float dl = mx * mx + my * my + c1, dc = va + vb + c2;
+    const float el = dm * dm / dl, ec = vd / dc, e = fmaf(-el, ec, el + ec);     // 1 - (1 - el)(1 - ec)
+    if (e > 0.5f) {
+      const float cov = fmaf(-ma, mb, sab);
+      se.add(1.0f);
+      se.add(-(fmaf(2.0f * mx, my, c1) / dl) * (fmaf(2.0f, cov, c2) / dc));
+    } else {
+      se.add(e);
+    }
   }
   FF acc[NP] = {{0.0f, 0.0f}, {0.0f, 0.0f}, se};
   double sum[NP];
   block_sum_ff(acc, smem, sum);
   if (tx == 0)
-    for (int k = 0; k < NP; ++k) out[l.part + static_cast<long>(NP) * blockIdx.x + k] = sum[k];
+    for (int k = 0; k < NP; ++k) out[l.part + static_cast<int64_t>(NP) * blockIdx.x + k] = sum[k];
 }
 
 // 256 threads: four channels at a time, eight threads to a scale.
@@ -997,7 +1085,7 @@ __global__ void combine_kernel(const double* __restrict__ part, Plan p, double* 
     double v[NP] = {0.0, 0.0, 0.0};
     if (on) {
       const int nb = p.blocks(i);
-      const double* q = part + p.l[i].part + static_cast<long>(NP) * nb * (blockIdx.x * p.c + c0 + ch);
+      const double* q = part + p.l[i].part + static_cast<int64_t>(NP) * nb * (blockIdx.x * p.c + c0 + ch);
       for (int b = sub; b < nb; b += 32) {
         double t[4][NP];                             // four loads under way at a time
 #pragma unroll
@@ -1017,7 +1105,7 @@ __global__ void combine_kernel(const double* __restrict__ part, Plan p, double* 
       double t = 1.0;
       if (on) {
         const double npx = static_cast<double>(p.l[i].h - HALO) * (p.l[i].w - HALO);
-        t = v[0] > 0.0 ? 1.0 - v[1] / v[0] : 1.0 - v[2] / npx;
+        t = v[0] == 0.0 ? 1.0 - v[2] / npx : 1.0 - v[1] / v[0];
         t = t <= 0.0 ? pow(0.0, p.weight[i]) : exp(p.weight[i] * log(t));
       }
       term[tx >> 3] = t;
@@ -1031,6 +1119,19 @@ __global__ void combine_kernel(const double* __restrict__ part, Plan p, double* 
       }
   }
   if (tx == 0) out[blockIdx.x] = total / p.c;
+}
+
+template <bool CAREFUL>
+int launch_score(const void* x, const void* y, int dtype, const int64_t (&blocks)[2], const Shape& s, const float* lev,
+                 const Plan& p, const float* gsm, double* part, cudaStream_t st) {
+  FA_IQA_DISPATCH(dtype, {
+    score_kernel<scalar_t, true, CAREFUL><<<static_cast<unsigned>(blocks[0]), SCOL, 0, st>>>(
+        static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), s, lev, p, gsm, part);
+  })
+  if (blocks[1])
+    score_kernel<float, false, CAREFUL><<<static_cast<unsigned>(blocks[1]), SCOL, 0, st>>>(nullptr, nullptr, s, lev, p,
+                                                                                          gsm, part);
+  return FA_OK;
 }
 
 // Rows per tile, `halo` less than a multiple of GR: tall tiles waste less on the
@@ -1069,19 +1170,19 @@ FA_API int fa_iqa_cuda_iw_ssim(const void* x, const void* y, int dtype, int N, i
   p.n = N;
   p.c = C;
   p.planes = N * C;
-  long nf = 0, nd = 0, nc = 0, blocks[2] = {}, cblocks[2] = {}, pblocks = 0;
+  int64_t nf = 0, nd = 0, nc = 0, blocks[2] = {}, cblocks[2] = {}, pblocks = 0;
   constexpr int PTILE = 4 * GR;
   for (int i = 0, h = H, w = W; i < p.s; ++i, h = (h + 1) / 2, w = (w + 1) / 2) {
     if (h < KW || w < KW) return FA_E_SHAPE;
     Level& l = p.l[i];
     l.h = h;
     l.w = w;
-    const long size = static_cast<long>(p.planes) * h * w;
+    const int64_t size = static_cast<int64_t>(p.planes) * h * w;
     if (i) { l.lo = nf; nf += 2 * size; }
     if (i && i < p.s - 1) {
       l.par = nf;
       nf += size;
-      pblocks += static_cast<long>(p.planes) * div_up(w, SCOL) * div_up(h, PTILE);
+      pblocks += static_cast<int64_t>(p.planes) * div_up(w, SCOL) * div_up(h, PTILE);
     }
     l.part = nd;
     if (i < p.s - 1) {
@@ -1094,16 +1195,16 @@ FA_API int fa_iqa_cuda_iw_ssim(const void* x, const void* y, int dtype, int N, i
       l.frames = div_up(4 * (w + h), 4 * SCOL);
       l.cov = nc;
       nc += p.planes * p.csize(i);
-      blocks[i > 0] += static_cast<long>(p.planes) * p.blocks(i);
+      blocks[i > 0] += static_cast<int64_t>(p.planes) * p.blocks(i);
       cblocks[i > 0] += p.cblocks(i);
     } else {
       l.cols = min(div_up((h - HALO) * (w - HALO), SCOL), 512);
       l.strips = 1;
     }
-    nd += static_cast<long>(NP) * p.planes * p.blocks(i);
+    nd += static_cast<int64_t>(NP) * p.planes * p.blocks(i);
   }
-  nc = (nc + 3) & ~3L;
-  const long ng = static_cast<long>(NG) * p.planes * (p.s - 1);
+  nc = (nc + 3) & ~int64_t{3};
+  const int64_t ng = static_cast<int64_t>(NG) * p.planes * (p.s - 1);
   if (!work) {
     if (!work_bytes) return FA_E_ARG;
     *work_bytes = nd * 8 + (ng + nc + nf) * 4 + 8;
@@ -1122,6 +1223,9 @@ FA_API int fa_iqa_cuda_iw_ssim(const void* x, const void* y, int dtype, int N, i
   p.c2 = static_cast<float>(2.0 * c2);
   p.sn = sn;
   p.isn = static_cast<float>(1.0 / sn);
+  // uint8 samples cannot get there with the default noise variance and data range
+  const bool may_lose = dtype != FA_U8 || sn < 0.25;
+  p.lost_at = may_lose ? 4e4f : FLT_MAX;
 
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
@@ -1136,9 +1240,9 @@ FA_API int fa_iqa_cuda_iw_ssim(const void* x, const void* y, int dtype, int N, i
     const Level& l = p.l[i];
     const Level& m = p.l[i + 1];
     float* ox = lev + m.lo;
-    float* oy = ox + static_cast<long>(planes) * m.h * m.w;
+    float* oy = ox + static_cast<int64_t>(planes) * m.h * m.w;
     int tile = 54;                                   // 2 * 54 + 3 = 111 of 112 staged rows
-    while (tile > 14 && static_cast<long>(planes) * div_up(m.w, SCOL / 2) * div_up(m.h, tile) < 240) tile -= 8;
+    while (tile > 14 && static_cast<int64_t>(planes) * div_up(m.w, SCOL / 2) * div_up(m.h, tile) < 240) tile -= 8;
     const dim3 grid(div_up(m.w, SCOL / 2), div_up(m.h, tile), planes);
     if (i == 0) {
       FA_IQA_DISPATCH(dtype, {
@@ -1146,7 +1250,7 @@ FA_API int fa_iqa_cuda_iw_ssim(const void* x, const void* y, int dtype, int N, i
                                                       static_cast<const scalar_t*>(y), s, tile, ox, oy);
       })
     } else {
-      const long pl = static_cast<long>(l.h) * l.w;
+      const int64_t pl = static_cast<int64_t>(l.h) * l.w;
       const Shape t{N, C, l.h, l.w, C * pl, pl, l.w};
       const float* f = lev + l.lo;
       reduce_kernel<float><<<grid, SCOL, 0, st>>>(f, f + planes * pl, t, tile, ox, oy);
@@ -1164,13 +1268,9 @@ FA_API int fa_iqa_cuda_iw_ssim(const void* x, const void* y, int dtype, int N, i
   FA_LAUNCH_CHECK();
   solve_kernel<<<planes * (p.s - 1), SCOL, 0, st>>>(cov, p, gsm);
   FA_LAUNCH_CHECK();
-  FA_IQA_DISPATCH(dtype, {
-    score_kernel<scalar_t, true><<<static_cast<unsigned>(blocks[0]), SCOL, 0, st>>>(
-        static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), s, lev, p, gsm, part);
-  })
-  if (blocks[1])
-    score_kernel<float, false><<<static_cast<unsigned>(blocks[1]), SCOL, 0, st>>>(nullptr, nullptr, s, lev, p, gsm,
-                                                                                part);
+  int rc = launch_score<false>(x, y, dtype, blocks, s, lev, p, gsm, part, st);
+  if (rc == FA_OK && may_lose) rc = launch_score<true>(x, y, dtype, blocks, s, lev, p, gsm, part, st);
+  if (rc != FA_OK) return rc;
   coarse_kernel<<<planes * p.blocks(p.s - 1), SCOL, 0, st>>>(lev, p, part);
   FA_LAUNCH_CHECK();
   combine_kernel<<<N, 256, 0, st>>>(part, p, out);

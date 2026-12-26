@@ -137,19 +137,64 @@ def test_batch_crop_luma_and_reduction(device):
     assert torch.allclose(luma, reference(x, y, 255.0, luma="matlab", crop_border=4), rtol=0, atol=3e-7)
 
 
-def test_far_out_of_range(device):
-    """Factors too large to multiply two or three at a time."""
+def test_nothing_in_common(device):
+    """SSIM next to 0 at the coarsest scale: 1 - (1 - ssim) has no digits left."""
+    noise = pair((1, 1, 180, 190), device=device)[1]
+    black, white = torch.zeros_like(noise), torch.ones_like(noise)
+    for a, b in ((black, noise), (black, white), (noise, black), (white, black)):
+        got = fa.iw_ssim(a, b, data_range=1.0, reduction="none")
+        assert torch.allclose(got, reference(a, b, 1.0), rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("scale", [1e5, 3e6, 1e9, 1e12])
+def test_far_out_of_range(device, scale, calls):
+    """Factors too large to multiply two or three at a time, or for float32."""
     x, y = pair((1, 1, 180, 180), device=device)
-    x, y = x * 1e5, y * 1e5
-    assert torch.allclose(fa.iw_ssim(x, y, data_range=1.0, reduction="none"), reference(x, y, 1.0),
-                          rtol=0, atol=1e-5)
-
-
-def test_nan_propagates(device):
-    x, y = pair((2, 1, 180, 180), device=device)
-    y[1, 0, 60, 70] = float("nan")
+    x, y = x * scale, y * scale
     got = fa.iw_ssim(x, y, data_range=1.0, reduction="none")
-    assert torch.isfinite(got[0]) and torch.isnan(got[1])
+    assert calls and torch.allclose(got, reference(x, y, 1.0), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("gain", [30.0, 1e3, 1e5])
+def test_one_image_far_brighter(device, gain):
+    """y = x - (x - y) keeps no digit of y where x dwarfs it."""
+    x, y = pair((1, 1, 180, 190), device=device, noise=0.2)
+    bright = x.clone()
+    bright[..., 50:120, 40:101] *= gain                  # odd edges: blocks on either side of them
+    for a, b in ((bright, y), (y, bright), (bright[..., 45:, 41:], y[..., 45:, 41:])):
+        got = fa.iw_ssim(a, b, data_range=1.0, reduction="none", num_scales=4)
+        assert torch.allclose(got, reference(a, b, 1.0, num_scales=4), rtol=0, atol=1e-6)
+
+
+def test_uint8_far_above_the_data_range(device):
+    x, y = pair((1, 1, 180, 190), torch.uint8, device=device)
+    y = y // 100
+    got = fa.iw_ssim(x, y, data_range=1.0, reduction="none")
+    assert torch.allclose(got, reference(x, y, 1.0), rtol=0, atol=1e-6)
+
+
+def test_no_number_where_float32_ends(device):
+    x, y = pair((1, 1, 180, 180), device=device)
+    for scale in (1e15, 1e18, 1e25):
+        assert torch.isnan(fa.iw_ssim(x * scale, y * scale, data_range=1.0))
+
+
+def test_scratch_is_never_read(device):
+    """The buffers of one call reach the next as they are."""
+    x, y = pair((1, 1, 181, 203), device=device)
+    first = fa.iw_ssim(x, y, data_range=1.0)
+    fa.iw_ssim(x, y * float("nan"), data_range=1.0)
+    assert torch.equal(fa.iw_ssim(x, y, data_range=1.0), first)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_nan_propagates(device, bad):
+    """In the reference too, where torch.linalg.eigh raises."""
+    x, y = pair((3, 1, 180, 183), device=device)
+    y[1, 0, 60, 70] = bad
+    x[2, 0, 60, 182] = bad
+    got = fa.iw_ssim(x, y, data_range=1.0, reduction="none")
+    assert torch.isfinite(got[0]) and torch.isnan(got[1:]).all()
 
 
 def test_other_paths_stay_pytorch(device, calls):

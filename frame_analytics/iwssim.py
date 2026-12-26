@@ -3,7 +3,9 @@
 Forward scoring in float32 with the default 3x3 + parent GSM weights runs in a
 fused kernel (``csrc/iqa/iw_ssim.{cu,cpp}``); everything else -- gradients,
 float64, other window or block sizes, the scalar weight modes -- is the PyTorch
-formulation below. Shared input front end comes from
+formulation below. NaN or inf in the reference scores NaN in the kernel, which
+cannot raise without waiting for the device; ``torch.linalg.eigh`` raises.
+Shared input front end comes from
 :mod:`frame_analytics.functional` (:func:`_prep`, :func:`_apply_luma`,
 :func:`_work_dtype`, :func:`_no_autocast`, :func:`_maybe_compile`,
 :func:`gaussian_window_1d`); no local duplicates. ``torch.compile`` uses
@@ -23,6 +25,7 @@ Color: every channel scored independently and product-pooled, then averaged
 from __future__ import annotations
 
 import ctypes
+import threading
 import types
 from typing import Optional, Sequence
 
@@ -619,6 +622,7 @@ def _region(fn, t: torch.Tensor, grad: bool):
 
 
 _NATIVE_MAX_SCALES = 8
+_last = threading.local()          # .native: did the fused kernel do this thread's last call
 
 
 def _native(x4, y4, sigma, C1, C2, snsq, w):
@@ -630,6 +634,13 @@ def _native(x4, y4, sigma, C1, C2, snsq, w):
     run(x4, "iw_ssim", "ppi iiii lll dddd i pp", x4, y4, code, *shape, *strides,
         float(sigma), C1, C2, snsq, len(w), ctypes.addressof(weights), out)
     return out
+
+
+def _runs_native(*args, **kwargs) -> bool:
+    """Score once and tell whether the fused kernel did it. A CUDA graph can
+    then hold the same call; ``torch.linalg.eigh`` waits for the device."""
+    iw_ssim(*args, **kwargs)
+    return _last.native
 
 
 def iw_ssim(
@@ -695,10 +706,12 @@ def iw_ssim(
             f"{win_size}x{win_size} window; needs at least {need} px on a side"
         )
 
+    _last.native = False
     if (weight_mode == "gsm" and win_size == 11 and blk_size == 3 and parent
             and 2 <= num_scales <= _NATIVE_MAX_SCALES and _iqa_native.usable(x4, y4, wdt)):
         try:
             per_image = _native(x4, y4, sigma, C1, C2, snsq, w)
+            _last.native = True
             if reduction == "none":
                 return per_image
             # one image: a view, not another reduction kernel
