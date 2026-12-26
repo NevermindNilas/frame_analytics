@@ -272,7 +272,7 @@ int run(const T* x, const T* y, const View& v, const Consts& k, double L, int m,
     // repeats the horizontal pass of kw - 1 rows.
     const int strips = (w + sw - 1) / sw;
     int segs = 1;
-    while (planes * strips * segs < 12 * num_threads() && h / (segs + 1) >= 8 * kw) ++segs;
+    while (planes * strips * segs < 12 * num_threads() && h / (segs + 1) >= 3 * kw) ++segs;
     const int seg = (div_up(h, segs) + 1) & ~1, tiles = strips * segs;
     sums.resize(2 * static_cast<size_t>(planes) * tiles);
     const int rc = parallel_for(static_cast<int64_t>(planes) * tiles, [&](int64_t t) {

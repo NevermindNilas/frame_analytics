@@ -820,7 +820,7 @@ int run(const T* x, const T* y, const View& v, const Consts& k, int S, const dou
   nt = 0;
   for (int i = 0; i < S; ++i) {
     const int h = l[i].h - HALO, w = l[i].w - HALO;
-    if (i + 1 < S) add_tiles(tiles, nt, i, planes, h, w, SW, 64, 12 * threads);
+    if (i + 1 < S) add_tiles(tiles, nt, i, planes, h, w, SW, 40, 12 * threads);
     else add_tiles(tiles, nt, i, planes, h, w, w, 8, 2 * threads);
   }
   Buf<double> sums(static_cast<size_t>(3) * nt), all(static_cast<size_t>(3) * planes * S);
