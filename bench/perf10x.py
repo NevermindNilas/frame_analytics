@@ -167,10 +167,13 @@ def worker(argv):
 
 
 class Arm:
-    def __init__(self, tree, *cfg):
+    def __init__(self, tree, *cfg, ref=False):
         env = dict(os.environ)
         env["PYTHONPATH"] = str(tree)
-        env.setdefault("FA_BUILD_DIR", str(Path.home() / ".cache/fa10x/build"))
+        # one library cache per tree: in a shared one each arm rebuilds the
+        # other's libraries on every run
+        own = env.get("FA_BUILD_DIR") or str(Path.home() / ".cache/fa10x/build")
+        env["FA_BUILD_DIR"] = (env.get("FA_REF_BUILD_DIR") or own + "-ref") if ref else own
         self.p = subprocess.Popen(
             [sys.executable, str(HERE), "--worker", str(tree), *map(str, cfg)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -228,7 +231,8 @@ def main():
                     arms = {}
                     try:
                         for k, tr in trees.items():
-                            arms[k] = Arm(tr, m, a.device, shape, dt, mode, a.threads)
+                            arms[k] = Arm(tr, m, a.device, shape, dt, mode, a.threads,
+                                          ref=k == "ref")
                         ts = {k: [] for k in arms}
                         t0 = time.perf_counter()
                         i = 0
