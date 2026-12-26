@@ -5,7 +5,9 @@
 //               (3 colours x 4 x 4 pixel phases) of a quarter-resolution grid:
 //               F(6x6, 3x3)
 //   conv2       F(4x4, 5x5), the same eight points
-//   conv3..5    F(6x6, 3x3), or F(3x3, 3x3) for small inputs
+//   conv3..5    F(6x6, 3x3)
+//
+// or, on small images, F(3x3, 3x3) and F(2x2, 5x5).
 //
 // Tiles are multiplied three positions at a time, both images together: six rows
 // of the GEMM kernel. AlexNet's activations are 60-90% zeros and cluster by
@@ -20,8 +22,11 @@
 // frequency point, sized to stay in the shared cache. The three advance
 // together, so a layer reads its input while that is still in the cache and only
 // a few tile rows of every activation are kept. An input of few tiles spends its
-// time reading those weights, not multiplying: the smaller F(3x3, 3x3) set
-// (10 MB at most per layer) then wins although it multiplies more.
+// time reading those weights, not multiplying: the set of the smaller tiles (10 MB
+// at most per layer) then wins although it multiplies more. It is also the more
+// accurate one, which counts where few positions are averaged: the large tiles
+// lose twice what direct convolution does over the network, four times in conv1;
+// the small ones lose less.
 //
 // A 3x3/2 pool window straddles tile groups: a pooled patch carries a leading
 // halo row and column with this group's share of the neighbours' last cells,
@@ -35,11 +40,13 @@ namespace fa {
 namespace iqa {
 namespace {
 
-constexpr int WN = 8, WP = WN * WN;         // points per axis, per tile
-constexpr int points(int m) { return m == 3 ? 5 : WN; }   // ... of a tile with m outputs per axis
+constexpr int WN = 8, WP = WN * WN;         // points per axis, per tile, at most
+// ... of a tile with m outputs per axis: 3 and 6 for 3x3 kernels, 2 and 4 for 5x5
+constexpr int points(int m) { return m == 3 ? 5 : m == 2 ? 6 : WN; }
 constexpr float NORM_EPS = 1e-10f;
 constexpr int64_t STRIP_FLOATS = 7 << 20;   // V + Z of a conv3..5 strip
 constexpr int GT = 3;                       // tile positions per group
+constexpr int MOST1 = 9, MOST2 = 6;         // blocks per conv1 and conv2 task: V + Z fit in L2
 
 // --------------------------------------------------------------------------
 // Winograd, points 0, +-1, +-2, +-1/2, inf. Every coefficient is exact.
@@ -74,11 +81,28 @@ FA_INLINE void fwd5(const vf* x, int s, vf* o, int t) {
   o[4 * t] = fnmadd(two, a, x4 - x2);
 }
 
+// points 0, +-1, +-2, inf
+FA_INLINE void fwd6(const vf* x, int s, vf* o, int t) {
+  const vf x0 = x[0], x1 = x[s], x2 = x[2 * s], x3 = x[3 * s], x4 = x[4 * s], x5 = x[5 * s];
+  const vf four(4.0f), five(5.0f);
+  const vf a = fnmadd(four, x2, x4), b = fnmadd(four, x1, x3), c = x4 - x2, d = x3 - x1;
+  o[0] = fmadd(four, x0, fnmadd(five, x2, x4));
+  o[t] = a + b;
+  o[2 * t] = a - b;
+  o[3 * t] = c + (d + d);
+  o[4 * t] = c - (d + d);
+  o[5 * t] = fmadd(four, x1, fnmadd(five, x3, x5));
+}
+
 // M points out, for tiles of points(M)
 template <int M>
 FA_INLINE void inv(const vf* z, int s, vf* y, int t) {
   const vf a = z[s] + z[2 * s], b = z[s] - z[2 * s];
-  if constexpr (M == 3) {
+  if constexpr (M == 2) {
+    const vf d = z[3 * s] - z[4 * s];
+    y[0] = z[0] + a + (z[3 * s] + z[4 * s]);
+    y[t] = z[5 * s] + b + (d + d);
+  } else if constexpr (M == 3) {
     const vf c = z[3 * s];
     y[0] = z[0] + a + c;
     y[t] = b + (c + c);
@@ -173,6 +197,7 @@ template <int Q>
 FA_INLINE void tile_fwd(const vf* in, float* V, int64_t ps) {
   const auto fwd = [](const vf* x, int st, vf* o) {
     if constexpr (Q == 5) fwd5(x, st, o, 1);
+    else if constexpr (Q == 6) fwd6(x, st, o, 1);
     else fwd8(x, st, o, 1);
   };
   vf tmp[Q * Q], o[Q];
@@ -224,44 +249,50 @@ FA_INLINE vf hsum8(const vf* a) {
 #endif
 }
 
-// Sum of the tap over n positions in a row, C channels each
+// Sum of the tap over n positions in a row, C channels each. The norms come
+// first: with fs the smaller-normed image's features, the difference of the unit
+// vectors is e / n_larger - fs (n0 - n1) / (n0 n1), and no term of that is large
+// next to the result, whatever the ratio of the norms.
 double tap_row(const float* FA_RESTRICT f0, const float* FA_RESTRICT f1, const float* FA_RESTRICT lin,
                int C, int n) {
   double sum = 0.0;
   for (int x = 0; x < n; x += VL) {
-    vf q[5][VL];                                     // f1^2, e (f0 + f1), l e^2, l e f1, l f1^2
-    for (int r = 0; r < VL; ++r) {
-      vf vs(0.0f), vg(0.0f), vd(0.0f), vm(0.0f), vb(0.0f);
-      if (x + r < n) {
-        const float* p0 = f0 + static_cast<int64_t>(x + r) * C;
-        const float* p1 = f1 + static_cast<int64_t>(x + r) * C;
-        for (int c = 0; c < C; c += VL) {
-          const vf a = vf::load(p0 + c), b = vf::load(p1 + c), l = vf::load(lin + c);
-          const vf e = a - b, we = l * e;
-          vs = fmadd(b, b, vs);
-          vg = fmadd(e, a + b, vg);
-          vd = fmadd(we, e, vd);
-          vm = fmadd(we, b, vm);
-          vb = fmadd(l * b, b, vb);
-        }
+    const int m = std::min(VL, n - x);
+    const float* p0 = f0 + static_cast<int64_t>(x) * C;
+    const float* p1 = f1 + static_cast<int64_t>(x) * C;
+    vf q[4][VL];                                     // f0^2, f1^2, e (f0 + f1), l diff^2
+    for (int r = 0; r < VL; ++r) q[0][r] = q[1][r] = q[2][r] = q[3][r] = vf(0.0f);
+    for (int r = 0; r < m; ++r) {
+      vf s0(0.0f), s1(0.0f), g(0.0f);
+      for (int c = r * C; c < (r + 1) * C; c += VL) {
+        const vf a = vf::load(p0 + c), b = vf::load(p1 + c);
+        s0 = fmadd(a, a, s0);
+        s1 = fmadd(b, b, s1);
+        g = fmadd(a - b, a + b, g);
       }
-      q[0][r] = vs;
-      q[1][r] = vg;
-      q[2][r] = vd;
-      q[3][r] = vm;
-      q[4][r] = vb;
+      q[0][r] = s0;
+      q[1][r] = s1;
+      q[2][r] = g;
     }
-    const vf zero(0.0f), one(1.0f), two(2.0f), eps(NORM_EPS);
-    const vf s1 = hsum8(q[0]), g = hsum8(q[1]), d = hsum8(q[2]), m = hsum8(q[3]), b = hsum8(q[4]);
-    const vf r1 = vsqrt(s1), r0 = vsqrt(vmax(zero, s1 + g));
-    const vf i0 = one / (r0 + eps), i1 = one / (r1 + eps);
-    const vf k = g / (r0 + r1) * i0 * i1;            // (n0 - n1) / (n0 n1)
-    // e is scaled by the larger of the two norms
-    const vf v0 = (d * i0) * i0 - two * (m * i0) * k + (b * k) * k;
-    const vf v1 = (d * i1) * i1 - two * ((m + d) * i1) * k + ((b + two * m + d) * k) * k;
-    const vf v = select(r0 >= r1, v0, v1);
-    const vf same = mask_and(vabs(g) <= zero, vabs(d) <= zero);
-    sum += hsum(select(mask_and(same, one) > zero, zero, select(v < zero, zero, v)));   // keeps NaN
+    const vf zero(0.0f), one(1.0f), eps(NORM_EPS);
+    const vf r0 = vsqrt(hsum8(q[0])), r1 = vsqrt(hsum8(q[1])), g = hsum8(q[2]);
+    const vf i0 = one / (r0 + eps), i1 = one / (r1 + eps), swap = r0 < r1;
+    float scale[VL], shift[VL];
+    select(swap, i1, i0).store(scale);
+    select(vabs(g) <= zero, zero, g / (r0 + r1) * i0 * i1).store(shift);   // 0 / 0 for two zero vectors
+    const int first = movemask(swap);                // positions where image 0 has the smaller norm
+    for (int r = 0; r < m; ++r) {
+      const float* fs = first >> r & 1 ? p0 : p1;
+      const vf vs(scale[r]), vk(shift[r]);
+      vf d(0.0f);
+      for (int c = 0; c < C; c += VL) {
+        const int64_t i = static_cast<int64_t>(r) * C + c;
+        const vf t = fnmadd(vk, vf::load(fs + i), (vf::load(p0 + i) - vf::load(p1 + i)) * vs);
+        d = fmadd(vf::load(lin + c) * t, t, d);
+      }
+      q[3][r] = d;
+    }
+    sum += hsum(hsum8(q[3]));
   }
   return sum;
 }
@@ -306,23 +337,23 @@ struct Patches {
           continue;
         }
         const int px = x / sx, lx = x - px * sx;
-        const int n = std::min(std::min(sx - lx, w - x), cols - j);
+        const int run = std::min(std::min(sx - lx, w - x), cols - j);
         const float* s = at(img, py, px) + (static_cast<int64_t>(ly + e) * (sx + e) + lx + e) * c;
-        std::memcpy(o + static_cast<int64_t>(j) * c, s, cb * n);
+        std::memcpy(o + static_cast<int64_t>(j) * c, s, cb * run);
         if (e) {
-          const bool right = lx + n == sx && px + 1 < nx;
+          const bool right = lx + run == sx && px + 1 < nx;
           const auto merge = [&](const float* q, int k) {
             float* d = o + static_cast<int64_t>(j + k) * c;
             for (int v = 0; v < c; v += VL) vmax(vf::load(d + v), vf::load(q + v)).store(d + v);
           };
-          if (right) merge(at(img, py, px + 1) + static_cast<int64_t>(ly + 1) * (sx + 1) * c, n - 1);
+          if (right) merge(at(img, py, px + 1) + static_cast<int64_t>(ly + 1) * (sx + 1) * c, run - 1);
           if (down) {
             const float* q = at(img, py + 1, px);
-            for (int k = 0; k < n; ++k) merge(q + static_cast<int64_t>(lx + 1 + k) * c, k);
-            if (right) merge(at(img, py + 1, px + 1), n - 1);
+            for (int k = 0; k < run; ++k) merge(q + static_cast<int64_t>(lx + 1 + k) * c, k);
+            if (right) merge(at(img, py + 1, px + 1), run - 1);
           }
         }
-        j += n;
+        j += run;
       }
     }
   }
@@ -388,29 +419,32 @@ struct Arena {
 // conv1 and conv2: everything about a group of tiles in one task
 // --------------------------------------------------------------------------
 
-// GEMM, inverse, tap and pool of a run of tiles; V is ready. Returns the tap's sum
-template <int M>
+// GEMM, inverse, tap and pool of a run of blocks of B x B outputs. V is ready: the
+// blocks' tiles of M x M outputs in raster order. Returns the tap's sum
+template <int B, int M>
 double finish_run(const Net& net, int l, const float* V, int64_t vs, float* Z, int64_t zs, float* f,
-                  const uint16_t* idx, const int* cnt, int tiles, int K, int O, int y0, int x0, int h,
+                  const uint16_t* idx, const int* cnt, int blocks, int K, int O, int y0, int x0, int h,
                   int w, const Patches& P, int n, int N, int py, int px) {
-  const int cols = M * tiles;
+  constexpr int S = B / M;
+  const int cols = B * blocks, tx = S * blocks;      // positions, tiles in a row
   const float* tab = net.tab[l];
-  for (int p = 0; p < WP; ++p)
+  for (int p = 0; p < points(M) * points(M); ++p)
     gemm(V + p * vs, net.w[l] + static_cast<int64_t>(p) * K * O, Z + p * zs, idx, cnt, 0,
-         div_up(tiles, GT), tiles, K, O);
-  const int64_t img = static_cast<int64_t>(M) * cols * O;
-  for (int t = 0; t < 2 * tiles; ++t) {
-    float* o = f + (t & 1) * img + static_cast<int64_t>(t >> 1) * M * O;
+         S * div_up(tx, GT), tx, K, O);
+  const int64_t img = static_cast<int64_t>(B) * cols * O;
+  for (int t = 0; t < 2 * S * tx; ++t) {
+    const int u = t >> 1;
+    float* o = f + (t & 1) * img + (static_cast<int64_t>(u / tx) * cols + u % tx) * M * O;
     for (int c = 0; c < O; c += VL)
       tile_inv<M>(Z + static_cast<int64_t>(t) * O + c, zs, vf::load(tab + c), o + c,
                   static_cast<int64_t>(cols) * O, O);
   }
   double s = 0.0;
-  for (int y = 0; y < M && y0 + y < h; ++y) {
+  for (int y = 0; y < B && y0 + y < h; ++y) {
     const float* a = f + static_cast<int64_t>(y) * cols * O;
     s += tap_row(a, a + img, tab + O, O, std::min(cols, w - x0));
   }
-  for (int i = 0; i < 2; ++i) pool_patch(f + i * img, M, cols, O, P, P.at(i * N + n, py, px), Z);
+  for (int i = 0; i < 2; ++i) pool_patch(f + i * img, B, cols, O, P, P.at(i * N + n, py, px), Z);
   return s;
 }
 
@@ -424,53 +458,56 @@ void pixel_row(const T* p, int w, int x0, int n, float gain, float off, float* F
   for (; i < n; ++i) out[i] = 0.0f;
 }
 
-template <typename T>
+// M: outputs per axis of a tile, 6 or 3; tasks and patches count in blocks of 6
+template <int M, typename T>
 double conv1_task(const T* x, const T* y, const Input& in, const Net& net, int h, int w,
                   const Patches& P, int tg, int n, int ty, int g) {
-  constexpr int M = 6, K = 48, O = 64;
-  const int tx0 = g * tg, tiles = std::min(tg, div_up(w, M) - tx0), TT = 2 * tiles;
-  const int px = 4 * M * tiles + 8;                  // pixels across the group
+  constexpr int B = 6, K = 48, O = 64, Q = points(M), NP = Q * Q, S = B / M;
+  const int tx0 = g * tg, blocks = std::min(tg, div_up(w, B) - tx0), tx = S * blocks, TT = 2 * S * tx;
+  const int px = 4 * B * blocks + 8;                 // pixels across the group
   const int64_t vs = point_stride(TT, K), zs = point_stride(TT, O);
-  Arena a(vs * WP + zs * WP + 2LL * M * M * tiles * O + 32LL * px + 256);
-  uint16_t idx[K * 8];                               // every channel of every group
-  int cnt[8];
-  for (int i = 0; i < K * 8; ++i) idx[i] = static_cast<uint16_t>(i % K);
-  std::fill(cnt, cnt + 8, K);
-  float* V = a.take(vs * WP);
-  float* Z = a.take(zs * WP);
-  float* f = a.take(2LL * M * M * tiles * O);
+  Arena a(vs * NP + zs * NP + 2LL * B * B * blocks * O + 32LL * px + 256);
+  constexpr int GROUPS = S * (S * MOST1 / GT);
+  uint16_t idx[K * GROUPS];                          // every channel of every group
+  int cnt[GROUPS];
+  for (int i = 0; i < K * GROUPS; ++i) idx[i] = static_cast<uint16_t>(i % K);
+  std::fill(cnt, cnt + GROUPS, K);
+  float* V = a.take(vs * NP);
+  float* Z = a.take(zs * NP);
+  float* f = a.take(2LL * B * B * blocks * O);
   float* rows = a.take(32LL * px);
   for (int i = 0; i < 2; ++i)
     for (int c = 0; c < 3; ++c) {
       const T* src = (i ? y : x) + n * in.sn + c * in.sc;
       for (int r = 0; r < 32; ++r) {
-        const int yy = 4 * M * ty + r - 2;
+        const int yy = 4 * B * ty + r - 2;
         if (yy < 0 || yy >= in.h) std::memset(rows + r * px, 0, sizeof(float) * px);
-        else pixel_row(src + yy * in.sh, in.w, 4 * M * tx0 - 2, px, in.gain[c], in.off[c], rows + r * px);
+        else pixel_row(src + yy * in.sh, in.w, 4 * B * tx0 - 2, px, in.gain[c], in.off[c], rows + r * px);
       }
-      for (int t = 0; t < tiles; ++t)
+      for (int t = 0; t < S * tx; ++t)
         for (int half = 0; half < 2; ++half) {       // phases (2 half + {0, 1}) x {0..3}
-          vf v[WP];
-          for (int gy = 0; gy < WN; ++gy) {
-            const float* r0 = rows + static_cast<int64_t>(4 * gy + 2 * half) * px + 4 * M * t;
+          const int y0 = t / tx * M, x0 = t % tx * M;
+          vf v[NP];
+          for (int gy = 0; gy < Q; ++gy) {
+            const float* r0 = rows + static_cast<int64_t>(4 * (y0 + gy) + 2 * half) * px + 4 * x0;
             const float* r1 = r0 + px;
-            for (int gx = 0; gx < WN; ++gx) {
+            for (int gx = 0; gx < Q; ++gx) {
 #if defined(FA_AVX2)
-              v[gy * WN + gx] = _mm256_insertf128_ps(
+              v[gy * Q + gx] = _mm256_insertf128_ps(
                   _mm256_castps128_ps256(_mm_loadu_ps(r0 + 4 * gx)), _mm_loadu_ps(r1 + 4 * gx), 1);
 #else
               float q[VL];
               std::memcpy(q, r0 + 4 * gx, 16);
               std::memcpy(q + 4, r1 + 4 * gx, 16);
-              v[gy * WN + gx] = vf::load(q);
+              v[gy * Q + gx] = vf::load(q);
 #endif
             }
           }
-          tile_fwd<WN>(v, V + static_cast<int64_t>(2 * t + i) * K + 16 * c + 8 * half, vs);
+          tile_fwd<Q>(v, V + static_cast<int64_t>(2 * t + i) * K + 16 * c + 8 * half, vs);
         }
     }
-  return finish_run<M>(net, 0, V, vs, Z, zs, f, idx, cnt, tiles, K, O, M * ty, M * tx0, h, w, P, n, in.n,
-                       ty, g);
+  return finish_run<B, M>(net, 0, V, vs, Z, zs, f, idx, cnt, blocks, K, O, B * ty, B * tx0, h, w, P, n,
+                          in.n, ty, g);
 }
 
 // The channels with a bit set in any of the masks nz[tiles][C / 8]
@@ -512,24 +549,29 @@ void fwd_tiles(const Patches& S, int img0, int img1, int ty, int tx, int tiles, 
   }
 }
 
-double conv2_task(const Patches& S, const Net& net, const Patches& P, int tg, int N, int n, int ty, int g) {
-  constexpr int M = 4, K = 64, O = 192;
-  const int tx0 = g * tg, tiles = std::min(tg, div_up(S.w, M) - tx0);
-  const int64_t vs = point_stride(2 * tiles, K), zs = point_stride(2 * tiles, O);
-  const int64_t nt = 2LL * WN * (M * GT + WN - M) * K, nf = 2LL * M * M * tiles * O;
-  Arena a(vs * WP + zs * WP + std::max(nt, nf) + 256);
-  float* V = a.take(vs * WP);
-  float* Z = a.take(zs * WP);
+// M: outputs per axis of a tile, 4 or 2; tasks and patches count in blocks of 4
+template <int M>
+double conv2_task(const Patches& in, const Net& net, const Patches& P, int tg, int N, int n, int ty, int g) {
+  constexpr int B = 4, K = 64, O = 192, Q = points(M), NP = Q * Q, S = B / M;
+  const int tx0 = g * tg, blocks = std::min(tg, div_up(in.w, B) - tx0), tx = S * blocks;
+  const int64_t vs = point_stride(2 * S * tx, K), zs = point_stride(2 * S * tx, O);
+  const int64_t nt = 2LL * Q * (M * GT + Q - M) * K, nf = 2LL * B * B * blocks * O;
+  Arena a(vs * NP + zs * NP + std::max(nt, nf) + 256);
+  float* V = a.take(vs * NP);
+  float* Z = a.take(zs * NP);
   float* f = a.take(std::max(nt, nf));
-  uint16_t idx[K * 8];
-  int cnt[8];
-  for (int t = 0; t < tiles; t += GT) {
-    uint8_t nz[K / VL];
-    fwd_tiles<M>(S, n, N + n, ty, tx0 + t, std::min(GT, tiles - t), 2, f, V + 2LL * t * K, vs, nz);
-    cnt[t / GT] = active(nz, 1, K, idx + t / GT * K);
-  }
-  return finish_run<M>(net, 1, V, vs, Z, zs, f, idx, cnt, tiles, K, O, M * ty, M * tx0, S.h, S.w, P, n, N,
-                       ty, g);
+  constexpr int GROUPS = S * (S * MOST2 / GT);
+  uint16_t idx[K * GROUPS];
+  int cnt[GROUPS], k = 0;
+  for (int sy = 0; sy < S; ++sy)
+    for (int t = 0; t < tx; t += GT, ++k) {
+      uint8_t nz[K / VL];
+      fwd_tiles<M>(in, n, N + n, S * ty + sy, S * tx0 + t, std::min(GT, tx - t), 2, f,
+                   V + 2LL * (sy * tx + t) * K, vs, nz);
+      cnt[k] = active(nz, 1, K, idx + k * K);
+    }
+  return finish_run<B, M>(net, 1, V, vs, Z, zs, f, idx, cnt, blocks, K, O, B * ty, B * tx0, in.h, in.w, P, n,
+                          N, ty, g);
 }
 
 // --------------------------------------------------------------------------
@@ -633,7 +675,7 @@ class Frame {
   Buf<float> own_;
 };
 
-// M: outputs per axis of a conv3..5 tile
+// M: outputs per axis of a tile of conv1 and conv3..5
 template <int M, typename T>
 int run(const T* x, const T* y, const Input& in, const Net& net, float* out) {
   const int N = in.n;
@@ -641,11 +683,12 @@ int run(const T* x, const T* y, const Input& in, const Net& net, float* out) {
   const int h2 = (h1 - 3) / 2 + 1, w2 = (w1 - 3) / 2 + 1;
   const int h3 = (h2 - 3) / 2 + 1, w3 = (w2 - 3) / 2 + 1;
   if (h3 < 1 || w3 < 1) return FA_E_SHAPE;
-  // tiles per task: V + Z fit in L2, fewer on small images to keep threads busy
-  const auto run_of = [&](int tiles, int most) {
-    return std::min(most, GT * std::max(1, tiles * N / (GT * 6 * num_threads())));
+  // blocks per task, fewer on small images to keep threads busy; never more than a
+  // row has, a patch is that wide
+  const auto run_of = [&](int ny, int nx, int most) {
+    return std::min(std::min(most, nx), GT * std::max(1, ny * nx * N / (GT * 6 * num_threads())));
   };
-  const int tg1 = run_of(div_up(h1, 6) * div_up(w1, 6), 9), tg2 = run_of(div_up(h2, 4) * div_up(w2, 4), 6);
+  const int tg1 = run_of(div_up(h1, 6), div_up(w1, 6), MOST1), tg2 = run_of(div_up(h2, 4), div_up(w2, 4), MOST2);
   Buf<double> score(static_cast<size_t>(N));
   std::fill(score.data(), score.data() + N, 0.0);
 
@@ -722,14 +765,14 @@ int run(const T* x, const T* y, const Input& in, const Net& net, float* out) {
     // reads up to pooled row 4 t + 5, which the patch after may complete
     const int a1 = bands && a ? std::min(p1.ny, std::max(4 * b - 2, 0) / 3 + p1.ring) : std::min(p1.ny, p1.ring);
     int rc = layer(p1, a, a1, static_cast<double>(h1) * w1, [&](int n, int ty, int g) {
-      return conv1_task(x, y, in, net, h1, w1, p1, tg1, n, ty, g);
+      return conv1_task<M>(x, y, in, net, h1, w1, p1, tg1, n, ty, g);
     });
     if (rc != FA_OK) return rc;
     a = a1;
     int b1 = b;
     while (b1 < p2.ny && (a == p1.ny || (4 * b1 + 5) / 3 + 1 < a)) ++b1;
     rc = layer(p2, b, b1, static_cast<double>(h2) * w2, [&](int n, int ty, int g) {
-      return conv2_task(p1, net, p2, tg2, N, n, ty, g);
+      return conv2_task<M == 3 ? 2 : 4>(p1, net, p2, tg2, N, n, ty, g);
     });
     b = b1;
     // likewise conv3: up to pooled row M (t + 1)
@@ -748,7 +791,8 @@ extern "C" {
 
 // consts: 10 host pointers, the transformed weights of conv1..conv5 and then
 // {bias, lin} per layer; frame_analytics/perceptual.py builds them once.
-// tile: 3 or 6, the outputs per axis the weights of conv3..conv5 are made for.
+// tile: 3 or 6, the outputs per axis the weights of conv1 and conv3..5 are for;
+// conv2's are for 2 with the former and 4 with the latter.
 // out: N floats.
 FA_API int fa_iqa_cpu_lpips(const void* x, const void* y, int dtype, int N, int C, int H, int W,
                             int64_t sn, int64_t sc, int64_t sh, double L, int tile,
@@ -756,6 +800,10 @@ FA_API int fa_iqa_cpu_lpips(const void* x, const void* y, int dtype, int N, int 
   using namespace fa::iqa;
   if (N < 1 || C != 3 || H < 32 || W < 32) return FA_E_SHAPE;
   if (!x || !y || !consts || !out || (tile != 3 && tile != 6)) return FA_E_ARG;
+  // the last rows and columns the stride never reaches: a NaN there is no one's,
+  // but every output of a tile sees all of the tile's input
+  H = std::min(H, (H - 7) / 4 * 4 + 9);
+  W = std::min(W, (W - 7) / 4 * 4 + 9);
   Input in{N, H, W, sn, sc, sh, {0, 0, 0}, {0, 0, 0}};
   const double shift[3] = {-0.030, -0.088, -0.188}, scale[3] = {0.458, 0.448, 0.450};
   for (int c = 0; c < 3; ++c) {

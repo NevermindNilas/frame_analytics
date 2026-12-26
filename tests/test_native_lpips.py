@@ -94,6 +94,44 @@ def test_many_tiny_images(dev, h, w):
     _check(dev, *_u8(x, y), data_range=255.0)
 
 
+def _blobs(n, h, w, cell, seed):
+    g = torch.Generator().manual_seed(seed)
+    z = torch.rand((n, 3, h // cell + 3, w // cell + 3), generator=g)
+    return torch.nn.functional.interpolate(z, size=(h, w), mode="bicubic").clamp_(0, 1)
+
+
+@pytest.mark.parametrize("h,w", [(32, 32), (64, 64), (96, 96)])
+def test_feature_norms_far_apart(dev, h, w):
+    """Flat against busy images: at some positions one feature vector is hundreds
+    of times the other, which no term of the tap may square."""
+    y = _blobs(24, h, w, 8, seed=h)
+    y[..., :h // 2, :] = (y[..., :h // 2, :] > 0.5).float()
+    grey = torch.full_like(y, 0.5) + 0.02 * (_pair(24, h, w)[0] - 0.5)
+    for x in (torch.ones_like(y), grey):
+        want = _truth(*_u8(x, y), data_range=255.0)
+        for a, b in ((x, y), (y, x)):
+            got = fa.lpips(*(t.to(dev) for t in _u8(a, b)), data_range=255.0, reduction="none")
+            assert (got.double().cpu() - want).abs().max() < TOL_TINY
+
+
+@pytest.mark.parametrize("h,w", [(35, 39), (49, 62), (96, 96)])
+def test_small_images_are_as_accurate_as_pytorch(dev, h, w):
+    """Transform-domain rounding shows where few positions are averaged, whatever
+    the size of the batch."""
+    g = torch.Generator().manual_seed(1)
+    x = torch.rand((80, 3, h, w), generator=g)
+    blur = torch.nn.functional.avg_pool2d(x, 5, 1, 2, count_include_pad=False)
+    new, ref = [], []
+    for y in (blur, _blobs(80, h, w, 16, seed=2)):
+        a, b = (t.to(dev) for t in _u8(x, y))
+        want = _truth(a, b, data_range=255.0)
+        new.append(fa.lpips(a, b, data_range=255.0, reduction="none").double().cpu() - want)
+        with _iqa_native.disabled():
+            ref.append(fa.lpips(a, b, data_range=255.0, reduction="none").double().cpu() - want)
+    new, ref = (torch.cat(e).pow(2).mean().sqrt() for e in (new, ref))
+    assert new < 1.3 * ref
+
+
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16, torch.float32])
 def test_dtypes(dev, dtype):
     x, y = _pair(2, 120, 151)
@@ -181,11 +219,21 @@ def test_nan_reaches_the_score(dev, only_native):
     assert torch.isnan(fa.lpips(x.to(dev), y.to(dev), data_range=1.0))
 
 
+def test_nan_no_convolution_reads(dev, only_native):
+    """The stride skips the last rows and columns of most sizes."""
+    x, y = (t.to(dev) for t in _pair(1, 70, 90))
+    want = float(fa.lpips(x, y, data_range=1.0))
+    x[..., 69, :] = x[..., :, 89] = float("nan")
+    assert float(fa.lpips(x, y, data_range=1.0)) == pytest.approx(want, abs=TOL_TINY)
+
+
 def test_calls_left_to_pytorch(dev, never_native):
     x, y = (t.to(dev) for t in _pair(1, 64, 72))
     fa.lpips(x.double(), y.double(), data_range=1.0)
     fa.lpips(x, y, data_range=1.0, dtype=torch.float64)
     assert fa.lpips(x, y, data_range=1.0, return_map=True).shape == (1, 1, 64, 72)
+    with pytest.raises(ZeroDivisionError):
+        fa.lpips(x, y, data_range=0.0)
     x.requires_grad_(True)
     fa.lpips(x, y, data_range=1.0).backward()
     assert x.grad is not None and bool(x.grad.abs().sum() > 0)
@@ -193,16 +241,50 @@ def test_calls_left_to_pytorch(dev, never_native):
         fa.lpips(x, y, data_range=1.0)
 
 
+def _blob_at(path, monkeypatch, change):
+    blob = torch.load(fa.lpips_weights_path(), weights_only=False)
+    change(blob)
+    torch.save(blob, path)
+    monkeypatch.setenv("FA_LPIPS_WEIGHTS", str(path))
+
+
 def test_other_weights_use_pytorch(dev, monkeypatch, tmp_path):
     """FA_LPIPS_WEIGHTS may name a trunk of another shape."""
-    blob = torch.load(fa.lpips_weights_path(), weights_only=False)
-    blob["channels"] = blob["channels"][:4]
-    for k in ("pool_before", "trunk", "lin"):
-        blob[k] = blob[k][:4]
-    torch.save(blob, tmp_path / "w.pt")
-    monkeypatch.setenv("FA_LPIPS_WEIGHTS", str(tmp_path / "w.pt"))
-    monkeypatch.setattr(perceptual, "_cache", {})
+    def four_layers(blob):
+        for k in ("channels", "pool_before", "trunk", "lin"):
+            blob[k] = blob[k][:4]
+    _blob_at(tmp_path / "w.pt", monkeypatch, four_layers)
     x, y = _pair(1, 64, 64)
     got = fa.lpips(x.to(dev), y.to(dev), data_range=1.0)
     want = fa.lpips(x.double().to(dev), y.double().to(dev), data_range=1.0)
     assert abs(float(got) - float(want)) < 5e-7
+
+
+def test_weights_changed_after_the_first_call(dev, monkeypatch, tmp_path, only_native):
+    """The kernels' copy of the trunk follows FA_LPIPS_WEIGHTS, there and back."""
+    x, y = (t.to(dev) for t in _pair(1, 64, 64))
+    before = float(fa.lpips(x, y, data_range=1.0))
+
+    def twice(blob):
+        blob["lin"] = [2 * w for w in blob["lin"]]
+    with monkeypatch.context() as m:
+        _blob_at(tmp_path / "w.pt", m, twice)
+        assert float(fa.lpips(x, y, data_range=1.0)) == pytest.approx(2 * before, rel=1e-6)
+    assert float(fa.lpips(x, y, data_range=1.0)) == before
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_scratch_does_not_grow_with_the_batch(only_native):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("needs FP16 tensor cores that take FP32 sums")
+    peak = []
+    for n in (128, 1500):
+        x, y = (t.cuda() for t in _u8(*_pair(1, 32, 32)))
+        x, y = x.expand(n, -1, -1, -1), y.expand(n, -1, -1, -1)
+        fa.lpips(x, y, data_range=255.0)
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        each = fa.lpips(x, y, data_range=255.0, reduction="none")
+        peak.append(torch.cuda.max_memory_allocated() - base)
+        assert each.shape == (n,) and bool((each == each[0]).all())
+    assert peak[1] < 1.3 * peak[0]

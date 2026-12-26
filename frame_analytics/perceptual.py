@@ -38,7 +38,8 @@ Native kernels
 A score without gradients in float32 does not go through PyTorch at all but
 through ``csrc/iqa/lpips.cu`` or ``lpips.cpp``: the same network, evaluated with
 fast convolution algorithms, the taps and max-pools fused into the inverse
-transforms, in strips so that memory stays bounded for any image and batch.
+transforms, in strips of the image and parts of the batch: the scratch on CUDA is
+110 MiB for any number of 1080p pairs, 235 MiB for 4K ones.
 
 * CUDA (Ampere and later): FP16 tensor-core products of operands split into a
   high and a low half, which together carry float32's precision -- not the
@@ -48,9 +49,16 @@ transforms, in strips so that memory stays bounded for any image and batch.
   are zero all over a group of tiles are skipped, so the time depends a little
   on the content.
 
-Both keep the trunk in the transform domain, built on first use: 70 MiB of GPU
-memory, or 62 MiB of RAM (27 MiB while only small images are scored). The CPU
-kernel also keeps up to 80 MiB of activation buffers between calls.
+Rounding errors of a transform spread over its tile, relative to the largest value
+in it. That is no worse than PyTorch's float32 up to samples of a thousand times
+``data_range`` amid ordinary ones; with a lone sample of 1e4 the score is off by
+up to 6e-7, with one of 1e6 by up to 5e-4. ``dtype=torch.float64`` is there for
+such data.
+
+Both keep the trunk in the transform domain, built on first use and shared by all
+threads: 70 MiB of GPU memory, or 25 MiB of RAM for small images and 62 MiB for
+large ones. The CPU kernel also keeps up to 80 MiB of activation buffers between
+calls, one set for the process, and a megabyte per thread.
 
 Gradients, float64, ``return_map=True``, other trunks via ``FA_LPIPS_WEIGHTS``
 and older GPUs use the PyTorch path below.
@@ -59,6 +67,7 @@ and older GPUs use the PyTorch path below.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import pathlib
 import threading
@@ -224,9 +233,34 @@ def _lpips_layer_mean(f0, f1, lin):
     return _lpips_layer_map(f0, f1, lin).mean(dim=(2, 3))
 
 
+def _key(net: str, *rest) -> tuple:
+    """Cache key of something made from ``net``'s weights: another
+    ``FA_LPIPS_WEIGHTS`` is another trunk, for every path alike."""
+    return (net, os.environ.get("FA_LPIPS_WEIGHTS"), *rest)
+
+
+def _read_net(net: str) -> _LpipsNet:
+    path = lpips_weights_path(net)
+    try:
+        try:
+            blob = torch.load(path, map_location="cpu", weights_only=True,
+                              mmap=True)
+        except TypeError:
+            blob = torch.load(path, map_location="cpu", weights_only=True)
+    except (TypeError, RuntimeError):
+        # torch<2.6 rejects some of the plain-python entries under
+        # weights_only; the file is our own package data either way.
+        blob = torch.load(path, map_location="cpu")
+    if int(blob.get("format_version", 0)) != 1:
+        raise RuntimeError(
+            f"{path} has format_version {blob.get('format_version')!r}, "
+            "expected 1 -- stale package data next to newer sources")
+    return _LpipsNet(blob)
+
+
 @torch.inference_mode(False)  # cached: must stay usable under autograd
 def _load_net(net: str, device: torch.device, dtype: torch.dtype) -> _LpipsNet:
-    key = (net, device, dtype)
+    key = _key(net, device, dtype)
     hit = _cache.get(key)
     if hit is not None:
         return hit
@@ -234,22 +268,7 @@ def _load_net(net: str, device: torch.device, dtype: torch.dtype) -> _LpipsNet:
         hit = _cache.get(key)
         if hit is not None:
             return hit
-        path = lpips_weights_path(net)
-        try:
-            try:
-                blob = torch.load(path, map_location="cpu", weights_only=True,
-                                  mmap=True)
-            except TypeError:
-                blob = torch.load(path, map_location="cpu", weights_only=True)
-        except (TypeError, RuntimeError):
-            # torch<2.6 rejects some of the plain-python entries under
-            # weights_only; the file is our own package data either way.
-            blob = torch.load(path, map_location="cpu")
-        if int(blob.get("format_version", 0)) != 1:
-            raise RuntimeError(
-                f"{path} has format_version {blob.get('format_version')!r}, "
-                "expected 1 -- stale package data next to newer sources")
-        model = _LpipsNet(blob).to(device=device, dtype=dtype).eval()
+        model = _read_net(net).to(device=device, dtype=dtype).eval()
         for p in model.parameters():
             p.requires_grad_(False)
         _cache[key] = model
@@ -285,13 +304,16 @@ _WINO_A = (
     (0, 1, -1, 8, -8, 4, -4, 0),
     (0, 1, 1, 16, 16, 2, 2, 0),
     (0, 1, -1, 32, -32, 1, -1, 1))
-# F(3x3, 3x3) at 0, +-1, 2, inf
+# the CPU's smaller tiles: F(3x3, 3x3) at 0, +-1, 2, inf and F(2x2, 5x5) at 0, +-1, +-2, inf
 _WINO_B5 = ((2, -1, -2, 1, 0), (0, -2, -1, 1, 0), (0, 2, -3, 1, 0), (0, -1, 0, 1, 0),
             (0, 2, -1, -2, 1))
 _WINO_A5 = ((1, 1, 1, 1, 0), (0, 1, -1, 2, 0), (0, 1, 1, 4, 1))
+_WINO_B6 = ((4, 0, -5, 0, 1, 0), (0, -4, -4, 1, 1, 0), (0, 4, -4, -1, 1, 0),
+            (0, -2, -1, 2, 1, 0), (0, 2, -1, -2, 1, 0), (0, 4, 0, -5, 0, 1))
+_WINO_A6 = ((1, 1, 1, 1, 1, 0), (0, 1, -1, 2, -2, 1))
 
 
-def _wino_weights(w: torch.Tensor, a=_WINO_A, b=_WINO_B) -> torch.Tensor:
+def _wino_weights(w: torch.Tensor, a, b) -> torch.Tensor:
     """``(O, K, r, r)`` weights as ``(points, K, O)`` in the Winograd domain. The
     1-D weight transform is the ``G`` for which ``sum_p A[i,p] G[p,j] B[p,l] ==
     (l == i + j)``, i.e. exact correlation."""
@@ -307,7 +329,12 @@ def _wino_weights(w: torch.Tensor, a=_WINO_A, b=_WINO_B) -> torch.Tensor:
             rhs[i, i + j, j] = 1.0
     g = torch.linalg.lstsq(torch.einsum("ip,pl->ilp", a, b).reshape(-1, q),
                            rhs.reshape(-1, r)).solution
-    return torch.einsum("pi,qj,okij->pqko", g, g, w).reshape(q * q, w.shape[1], w.shape[0])
+    g = (g * 92160).round() / 92160                          # 90 x 1024: exactly
+    # sums in a fixed order, not einsum's: the result often lies half way between two
+    # float32s, and which one it becomes must not depend on the number of threads
+    for _ in range(2):
+        w = sum(g[:, j].view(-1, 1, 1, 1) * w[..., j] for j in range(r))
+    return w.transpose(2, 3).flatten(0, 1)                   # was (p, q, O, K)
 
 
 def _fft_points(w: torch.Tensor) -> torch.Tensor:
@@ -340,13 +367,13 @@ def _pack_mma(w: torch.Tensor):
 def _cuda_consts(net: str, device: torch.device):
     """The trunk as the CUDA kernels want it: ``(tensors, pointers, scales)``,
     or None when ``FA_LPIPS_WEIGHTS`` names something that is not this AlexNet."""
-    key = (net, device, "native")
+    key = _key(net, device, "native")
     if key in _cache:
         return _cache[key]
-    n64 = _net64(net)
     with _cache_lock:
         if key in _cache:
             return _cache[key]
+        n64 = _read_net(net).to(torch.float64)
         if not _is_alex(n64):
             _cache[key] = None
             return None
@@ -363,7 +390,7 @@ def _cuda_consts(net: str, device: torch.device):
             elif i == 1:
                 m = _fft_points(w)
             else:
-                m = _wino_weights(w)
+                m = _wino_weights(w, _WINO_A, _WINO_B)
             h, s = _pack_mma(m)
             if i == 0:
                 tab.append((w.sum(dim=(2, 3)).t() * s).reshape(-1))
@@ -377,45 +404,49 @@ def _cuda_consts(net: str, device: torch.device):
 
 
 def _cpu_tile(n: int, h: int, w: int) -> int:
-    """Outputs per axis of a conv3..5 tile on the CPU, 3 or 6. The larger tile
-    multiplies less but reads 35 MiB more weights per pass, worth about 0.35
-    GMAC: too much for a small image on its own."""
-    def cells(v):
-        return (((v - 7) // 4 - 2) // 2 - 1) // 2 + 1
-
-    def points(m):
-        return (25 if m == 3 else 64) * -(-cells(h) // m) * -(-cells(w) // m)
+    """Outputs per axis of a tile on the CPU, 3 or 6 (conv2: 2 or 4). The large
+    tiles multiply less but read 37 MiB more weights per pass, worth about 0.4
+    GMAC: too much for a small image on its own. They are also the less accurate
+    ones, which shows where few positions are averaged: below 256x256 images get
+    the small tiles however many there are."""
+    if h * w < 256 * 256:
+        return 3
     n = min(n, max(1, (1 << 21) // (h * w)))                 # images per pass, see lpips.cpp
-    return 3 if n * (points(3) - points(6)) < 700 else 6
+    h1, w1 = (h - 7) // 4 + 1, (w - 7) // 4 + 1
+    h2, w2 = (h1 - 1) // 2, (w1 - 1) // 2
+    h3, w3 = (h2 - 1) // 2, (w2 - 1) // 2
+
+    def tiles(rows, cols, m):
+        return -(-rows // m) * -(-cols // m)
+    # 48 x 64, 64 x 192 and (192 x 384 + 384 x 256 + 256 x 256) channels
+    extra = ((4 * 25 - 64) * 3072 * tiles(h1, w1, 6) + (4 * 36 - 64) * 12288 * tiles(h2, w2, 4)
+             + 237568 * (25 * tiles(h3, w3, 3) - 64 * tiles(h3, w3, 6)))
+    return 3 if 2 * n * extra < 400e6 else 6
 
 
 @torch.inference_mode(False)
 def _cpu_consts(net: str, tile: int):
-    """:func:`_cuda_consts` for lpips.cpp: every layer in the Winograd domain,
-    conv3..5 for ``tile`` outputs per axis."""
-    key = (net, "native", tile)
+    """:func:`_cuda_consts` for lpips.cpp: every layer in the Winograd domain, for
+    tiles of ``tile`` outputs per axis (conv2: 2 or 4)."""
+    key = _key(net, "native", tile)
     if key in _cache:
         return _cache[key]
-    n64 = _net64(net)
-    other = _cache.get((net, "native", 9 - tile))
     with _cache_lock:
         if key in _cache:
             return _cache[key]
+        n64 = _read_net(net).to(torch.float64)
         if not _is_alex(n64):
             _cache[key] = None
             return None
         packed, tables = [], []
         for i in range(5):
-            if other is not None and i < 2:                  # the same for both
-                packed.append(other[0][i])
-                tables.append(other[0][5 + i])
-                continue
             w, b, lin = n64.buf(f"w{i}"), n64.buf(f"b{i}"), n64.buf(f"lin{i}").reshape(-1)
             if i == 0:
                 # stride 4: a tap 4 j + phase belongs to channel (colour, phase)
                 w = F.pad(w, (0, 1, 0, 1)).reshape(64, 3, 3, 4, 3, 4)
                 w = w.permute(0, 1, 3, 5, 2, 4).reshape(64, 48, 3, 3)
-            m = _wino_weights(w, _WINO_A5, _WINO_B5) if i > 1 and tile == 3 else _wino_weights(w)
+            small = (_WINO_A6, _WINO_B6) if i == 1 else (_WINO_A5, _WINO_B5)
+            m = _wino_weights(w, *(small if tile == 3 else (_WINO_A, _WINO_B)))
             p, k, o = m.shape
             packed.append(m.reshape(p, k, o // 16, 16).permute(0, 2, 1, 3).float().contiguous())
             tables.append(torch.cat([b, lin]).float())
@@ -423,18 +454,6 @@ def _cpu_consts(net: str, tile: int):
         ptrs = (ctypes.c_void_p * 10)(*[t.data_ptr() for t in tensors])
         _cache[key] = (tensors, ptrs)
         return _cache[key]
-
-
-def _net64(net: str) -> _LpipsNet:
-    """The float64 trunk the kernels' weights are derived from; not cached on
-    their account."""
-    dev = torch.device("cpu")
-    key = (net, dev, torch.float64)
-    kept = key in _cache
-    model = _load_net(net, dev, torch.float64)
-    if not kept:
-        _cache.pop(key, None)
-    return model
 
 
 def _is_alex(net: _LpipsNet) -> bool:
@@ -559,7 +578,8 @@ def lpips(
             f"LPIPS needs at least 32x32 after cropping, got {h}x{w}: the "
             "trunk's stride-4 conv and two max-pools leave nothing behind")
 
-    if not return_map and _iqa_native.usable(x4, y4, wdt):
+    # 0, inf and nan as data_range are the PyTorch path's to reject or to spread
+    if not return_map and 0 < abs(L) < math.inf and _iqa_native.usable(x4, y4, wdt):
         try:
             per_image = _native(x4, y4, net, L)
             if per_image is not None:

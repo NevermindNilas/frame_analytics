@@ -21,6 +21,9 @@
 
 #include "iqa_cuda.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace fa {
 namespace iqa {
 namespace {
@@ -85,12 +88,12 @@ struct Patches {
 template <int SY, int SX, int E>
 struct PatchOps {
   static constexpr int ROW = SX + E, CELLS = (SY + E) * (SX + E);
-  __host__ __device__ static long floats(const Patches& s) {
-    return static_cast<long>(CELLS) * s.c * s.tiles;
+  __host__ __device__ static int64_t floats(const Patches& s) {
+    return static_cast<int64_t>(CELLS) * s.c * s.tiles;
   }
   // start of (image, tile, channel group of c), halo included
-  __device__ __forceinline__ static long at(const Patches& s, int img, int tile, int c) {
-    return ((static_cast<long>(img) * s.tiles + tile) * s.c + (c & ~(CG - 1))) * CELLS + (c & (CG - 1));
+  __device__ __forceinline__ static int64_t at(const Patches& s, int img, int tile, int c) {
+    return ((static_cast<int64_t>(img) * s.tiles + tile) * s.c + (c & ~(CG - 1))) * CELLS + (c & (CG - 1));
   }
 };
 
@@ -112,7 +115,7 @@ __device__ __forceinline__ void cell_row(const float* P, const Patches& s, int i
   const int ty = (y + SY) / SY - 1, ly = y - ty * SY;
   const bool down = E && ly == SY - 1 && ty * s.tx + s.tx < s.tiles;
   const float* base = P + OPS::at(s, img, ty * s.tx, c);
-  const long tile = static_cast<long>(OPS::CELLS) * s.c;
+  const int64_t tile = static_cast<int64_t>(OPS::CELLS) * s.c;
   const float* row = base + (ly + E) * OPS::ROW * CG;
   const float* next = base + s.tx * tile;
 #pragma unroll
@@ -121,11 +124,11 @@ __device__ __forceinline__ void cell_row(const float* P, const Patches& s, int i
     zero_of(out[i]);
     if (!(row_in && x >= 0 && x < s.w)) continue;
     const int tx = x / SX, lx = x - tx * SX;
-    const long o = tx * tile + (lx + E) * CG;
+    const int64_t o = tx * tile + (lx + E) * CG;
     out[i] = *reinterpret_cast<const VEC*>(row + o);
     if (E) {
       const bool right = lx == SX - 1 && tx + 1 < s.tx;
-      const long r = (tx + 1) * tile;
+      const int64_t r = (tx + 1) * tile;
       if (right) out[i] = maxv(out[i], *reinterpret_cast<const VEC*>(row + r));
       if (down) out[i] = maxv(out[i], *reinterpret_cast<const VEC*>(next + o));
       if (down && right) out[i] = maxv(out[i], *reinterpret_cast<const VEC*>(next + r));
@@ -137,42 +140,42 @@ __device__ __forceinline__ void cell_row(const float* P, const Patches& s, int i
 // the tap: sum_c w_c (f0_c / n0 - f1_c / n1)^2, n = |f| + eps
 //
 // Accumulated from e = f0 - f1, so nearly identical images lose no digits and
-// identical ones give exactly 0.
+// identical ones give exactly 0: up to its sign the difference is
+// e / n_larger - k f_smaller, k = 1 / n_smaller - 1 / n_larger. Which image has the
+// smaller norm shows only at the end, so both get their sums; deriving one's from
+// the other's would multiply a rounding error of the larger by k^2.
 // --------------------------------------------------------------------------
 
 struct Tap {
-  float s1, g, d, m, b;   // sums of f1^2, e (f0 + f1), w e^2, w e f1, w f1^2
-  __device__ __forceinline__ void zero() { s1 = g = d = m = b = 0.0f; }
+  // sums of f0^2, f1^2, e (f0 + f1), w e^2; w e f, w f^2 for either image
+  float s0, s1, g, d, m0, m1, b0, b1;
+  __device__ __forceinline__ void zero() { s0 = s1 = g = d = m0 = m1 = b0 = b1 = 0.0f; }
   __device__ __forceinline__ void add(float f0, float f1, float w) {
     const float e = f0 - f1, we = w * e;
+    s0 = fmaf(f0, f0, s0);
     s1 = fmaf(f1, f1, s1);
     g = fmaf(e, f0 + f1, g);
     d = fmaf(we, e, d);
-    m = fmaf(we, f1, m);
-    b = fmaf(w * f1, f1, b);
+    m0 = fmaf(we, f0, m0);
+    m1 = fmaf(we, f1, m1);
+    b0 = fmaf(w * f0, f0, b0);
+    b1 = fmaf(w * f1, f1, b1);
   }
   // plus the lane `d` away
   __device__ __forceinline__ void merge(int d) {
-    s1 += __shfl_xor_sync(0xffffffffu, s1, d);
-    g += __shfl_xor_sync(0xffffffffu, g, d);
-    this->d += __shfl_xor_sync(0xffffffffu, this->d, d);
-    m += __shfl_xor_sync(0xffffffffu, m, d);
-    b += __shfl_xor_sync(0xffffffffu, b, d);
+    float* v[8] = {&s0, &s1, &g, &this->d, &m0, &m1, &b0, &b1};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) *v[i] += __shfl_xor_sync(0xffffffffu, *v[i], d);
   }
   __device__ __forceinline__ float value() const {
-    const float r1 = sqrtf(s1), r0 = sqrtf(fmaxf(s1 + g, 0.0f));
-    const float n0 = r0 + NORM_EPS, n1 = r1 + NORM_EPS;
     if (g == 0.0f && d == 0.0f) return 0.0f;
-    const float dn = g / (r0 + r1);                 // n0 - n1
-    const float i0 = 1.0f / n0, i1 = 1.0f / n1;
-    // the difference is scaled by the larger norm, the other image by delta
-    if (r0 >= r1) {
-      const float k = -dn * i0 * i1;                // 1/n0 - 1/n1
-      return fmaxf((d * i0) * i0 + 2.0f * (m * i0) * k + (b * k) * k, 0.0f);
-    }
-    const float k = dn * i0 * i1;                   // 1/n1 - 1/n0
-    const float m0 = m + d, b0 = b + 2.0f * m + d;  // against f0
-    return fmaxf((d * i1) * i1 - 2.0f * (m0 * i1) * k + (b0 * k) * k, 0.0f);
+    const float r0 = sqrtf(s0), r1 = sqrtf(s1);
+    const float i0 = 1.0f / (r0 + NORM_EPS), i1 = 1.0f / (r1 + NORM_EPS);
+    const float k = fabsf(g) / (r0 + r1) * i0 * i1;
+    const bool lt = r0 < r1;                        // e is smaller - larger then
+    const float i = lt ? i1 : i0, m = lt ? -m0 : m1, b = lt ? b0 : b1;
+    const float v = (d * i) * i - 2.0f * (m * i) * k + (b * k) * k;
+    return v < 0.0f ? 0.0f : v;                     // keeps NaN
   }
 };
 
@@ -203,7 +206,8 @@ struct Conv1 {
   float fscale;        // power of two: data_range * fscale in [1, 2)
 };
 
-// Eight samples x.. of a row, clamped reads masked by the caller.
+// Eight samples from p on, read as the aligned words around them: up to three
+// samples more, which must exist
 __device__ __forceinline__ uint2 bytes8(const unsigned char* p) {
   const unsigned sh = static_cast<unsigned>(reinterpret_cast<size_t>(p) & 3) * 8;
   const unsigned* q = reinterpret_cast<const unsigned*>(reinterpret_cast<size_t>(p) & ~static_cast<size_t>(3));
@@ -260,7 +264,7 @@ __global__ __launch_bounds__(32 * WX * WY, 2) void conv1_kernel(
         const __half2 off = __float2half2_rn(g.off[c]), k = __float2half2_rn(1024.0f);
         const unsigned pad = half_bits(g.pad[c]);
         uint4 v = make_uint4(pad | pad << 16, pad | pad << 16, pad | pad << 16, pad | pad << 16);
-        if (row_in && px >= 0 && px + 8 <= s.w) {
+        if (row_in && px >= 0 && px + 11 <= s.w) {
           const uint2 b = bytes8(reinterpret_cast<const unsigned char*>(src));
           const uint2 lo = center4(b.x, k, off), hi = center4(b.y, k, off);
           v = make_uint4(lo.x, lo.y, hi.x, hi.y);
@@ -470,8 +474,8 @@ __global__ __launch_bounds__(32 * WX * WY, 2) void conv1_kernel(
       }
     __syncthreads();
   }
-  const long blk = static_cast<long>(blockIdx.y) * gridDim.x + blockIdx.x;
-  const long per = static_cast<long>(gridDim.x) * gridDim.y;
+  const int64_t blk = static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
+  const int64_t per = static_cast<int64_t>(gridDim.x) * gridDim.y;
 #pragma unroll
   for (int a = 0; a < 2; ++a) {
     float4* o = reinterpret_cast<float4*>(P + ((a * gridDim.z + n) * per + blk) * (CX * CY * C1));
@@ -505,8 +509,8 @@ __global__ __launch_bounds__(128) void gemm_kernel(const uint4* __restrict__ V, 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int mw = warp >> 1, nw = warp & 1;
   const int p = blockIdx.z, t0 = blockIdx.x * 64, o0 = blockIdx.y * 128;
-  const uint4* Vp = V + (static_cast<long>(blockIdx.x) * gridDim.z + p) * K16 * 256;
-  const uint4* Wp = W + static_cast<long>(p) * (CPLX ? K16 / 2 : K16) * O * 4;
+  const uint4* Vp = V + (static_cast<int64_t>(blockIdx.x) * gridDim.z + p) * K16 * 256;
+  const uint4* Wp = W + static_cast<int64_t>(p) * (CPLX ? K16 / 2 : K16) * O * 4;
   const int left = T - t0;
   uint4 ra[2], rb[4];
   float c[2][8][4];
@@ -523,7 +527,7 @@ __global__ __launch_bounds__(128) void gemm_kernel(const uint4* __restrict__ V, 
       ra[i] = (e >> 2) < left ? Vp[k * 256 + e] : make_uint4(0, 0, 0, 0);
     }
     const bool im = CPLX && k >= K16 / 2;
-    const uint4* w = Wp + static_cast<long>(im ? k - K16 / 2 : k) * O * 4;
+    const uint4* w = Wp + static_cast<int64_t>(im ? k - K16 / 2 : k) * O * 4;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       int e = o0 * 4 + tid + i * NT;                       // 32 per 8 columns
@@ -591,7 +595,7 @@ __global__ __launch_bounds__(128) void gemm_kernel(const uint4* __restrict__ V, 
           for (int e = 0; e < 4; ++e) c[i][j + h][e] += d[i][h][e];
     }
   }
-  float* Zp = Z + (static_cast<long>(t0) * gridDim.z + p) * O + o0 + nw * 64 + 2 * (lane & 3);
+  float* Zp = Z + (static_cast<int64_t>(t0) * gridDim.z + p) * O + o0 + nw * 64 + 2 * (lane & 3);
 #pragma unroll
   for (int i = 0; i < 2; ++i)
 #pragma unroll
@@ -600,7 +604,7 @@ __global__ __launch_bounds__(128) void gemm_kernel(const uint4* __restrict__ V, 
       if (r < left)
 #pragma unroll
         for (int j = 0; j < 8; ++j)
-          *reinterpret_cast<float2*>(Zp + static_cast<long>(r) * gridDim.z * O + j * 8) =
+          *reinterpret_cast<float2*>(Zp + static_cast<int64_t>(r) * gridDim.z * O + j * 8) =
               make_float2(c[i][j][2 * h], c[i][j][2 * h + 1]);
     }
 }
@@ -660,7 +664,7 @@ __device__ __forceinline__ void fft16(float2 (&z)[16]) {
     }
 }
 // where tile t's 16 channels k16 of point p go: hi at [0], [1], lo at [2], [3]
-__device__ __forceinline__ uint4* v_slot(uint4* V, long t, int P, int p, int K16, int k16) {
+__device__ __forceinline__ uint4* v_slot(uint4* V, int64_t t, int P, int p, int K16, int k16) {
   return V + ((((t >> 6) * P + p) * K16 + k16) * 64 + (t & 63)) * 4;
 }
 
@@ -689,7 +693,7 @@ __global__ __launch_bounds__(256) void fft_fwd_kernel(const float* __restrict__ 
   for (int i = 0; i < 16; ++i) sm[(i * 16 + ln) * 16 + pr] = z[i];
   __syncthreads();
 
-  const long t = static_cast<long>(img) * gridDim.x + blockIdx.x;
+  const int64_t t = static_cast<int64_t>(img) * gridDim.x + blockIdx.x;
   constexpr int K16 = 2 * CH / 16;
   const int c = c0 + 2 * pr;
   auto put = [&](int p, float2 f, float2 m) {              // values at (u, v) and (-u, -v)
@@ -733,7 +737,7 @@ __global__ __launch_bounds__(256) void fft_inv_kernel(const float* __restrict__ 
   const int limg = lo16 >> 3, pr = lo16 & 7;
   const float inv0 = unit / scale_to(__uint_as_float(peak[n]), 15 - 9);
   const float inv1 = unit / scale_to(__uint_as_float(peak[N + n]), 15 - 9);
-  const float* Zt = Z + ((static_cast<long>(limg) * N + n) * gridDim.x + blockIdx.x) * FP * (2 * CH) + 2 * pr;
+  const float* Zt = Z + ((static_cast<int64_t>(limg) * N + n) * gridDim.x + blockIdx.x) * FP * (2 * CH) + 2 * pr;
   const float zs = limg ? inv1 : inv0;
   Tap tap[3];                                              // 4 channels of a position each
 #pragma unroll
@@ -816,7 +820,7 @@ __global__ __launch_bounds__(256) void fft_inv_kernel(const float* __restrict__ 
         if (yy >= 0 && xx >= 0 && yy < FM && xx < FM)
           m = maxv(m, reinterpret_cast<const float4*>(sm)[((yy * 16 + xx) * 2 + im) * 4 + (it & 3)]);
       }
-      const long t = (static_cast<long>(im) * N + n) * tiles + tile;
+      const int64_t t = (static_cast<int64_t>(im) * N + n) * tiles + tile;
       const int c = c0 + 4 * (it & 3);
       *reinterpret_cast<float4*>(P + (t * CH + (c & ~(CG - 1))) * CS * CS + ce * CG + (c & (CG - 1))) = m;
       top[im] = fmaxf(top[im], fmaxf(fmaxf(m.x, m.y), fmaxf(m.z, m.w)));
@@ -837,7 +841,7 @@ __global__ __launch_bounds__(256) void fft_inv_kernel(const float* __restrict__ 
     for (int d = 1; d < 4; d <<= 1) tap[i].merge(d);
     if (!(it & 3) && pos < FM * FM && y0 + pos / FM < H && x0 + pos % FM < W) acc.add(tap[i].value());
   }
-  finish_tap(acc, smd, partial + static_cast<long>(n) * tiles + tile);
+  finish_tap(acc, smd, partial + static_cast<int64_t>(n) * tiles + tile);
 }
 
 // --------------------------------------------------------------------------
@@ -876,17 +880,26 @@ __device__ __forceinline__ void wino_inv(const float (&z)[8], float (&y)[6]) {
   y[5] = z[7] + b + fmaf(32.0f, d, f);
 }
 
-// four tiles of one image, 32 channels per block
+// Where a grid of n <= 6 positions starts in its only tile. With so few positions
+// to average, the tile's rounding shows in the score, and 2 or 4 of them collect
+// two to three times less of it one position further in; other numbers gain nothing.
+// Positions of conv3..5 count from the tile's corner; those before the grid hold
+// zeros, as padding does.
+__host__ __forceinline__ int wino_origin(int n) { return n == 2 || n == 4; }
+
+// four tiles of one image, 32 channels per block. (oy, ox): position of the source's
+// first cell
 template <int E>
-__global__ __launch_bounds__(128) void wino_fwd_kernel(const float* __restrict__ P, Patches s, int tx,
-                                                       int tile0, int nt, const unsigned* __restrict__ peak,
+__global__ __launch_bounds__(128) void wino_fwd_kernel(const float* __restrict__ P, Patches s, int oy, int ox,
+                                                       int tx, int tile0, int nt,
+                                                       const unsigned* __restrict__ peak,
                                                        uint4* __restrict__ V) {
   __shared__ float4 sm[64 * 32];                           // [y][x][tile][32 channels]
   const int tid = threadIdx.x, grp = tid & 15, ln = tid >> 4;
   const int k = blockIdx.x * 4 + (grp >> 2), c = blockIdx.z * 32 + 8 * (grp & 3);
   const int img = blockIdx.y, tile = tile0 + k;
   const bool on = k < nt;
-  const int y0 = (tile / tx) * WM - 1, x0 = (tile % tx) * WM - 1;
+  const int y0 = (tile / tx) * WM - 1 - oy, x0 = (tile % tx) * WM - 1 - ox;
   const float sc = scale_to(__uint_as_float(peak[img]), 15 - 8);
   float v[8][8];                                           // [channel][point]
   if (on) {
@@ -925,8 +938,8 @@ __global__ __launch_bounds__(128) void wino_fwd_kernel(const float* __restrict__
     }
 #pragma unroll
   for (int j = 0; j < 8; ++j) wino_fwd(v[j]);
-  uint4* o = v_slot(V, static_cast<long>(img) * nt + k, WN * WN, ln, s.c / 16, c >> 4) + ((c >> 3) & 1);
-  const long step = 8L * (s.c / 16) * 256;                 // eight points on
+  uint4* o = v_slot(V, static_cast<int64_t>(img) * nt + k, WN * WN, ln, s.c / 16, c >> 4) + ((c >> 3) & 1);
+  const int64_t step = 8L * (s.c / 16) * 256;              // eight points on
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     float w[8];
@@ -939,9 +952,10 @@ __global__ __launch_bounds__(128) void wino_fwd_kernel(const float* __restrict__
   }
 }
 
-// one tile of an image pair: all channels, 64 at a time. P may be null (last tap)
+// one tile of an image pair: all channels, 64 at a time. P may be null (last tap).
+// The grid is [oy, H) x [ox, W)
 __global__ __launch_bounds__(128) void wino_inv_kernel(const float* __restrict__ Z, int CH, int tx, int tile0,
-                                                       int tiles, int H, int W, float unit,
+                                                       int tiles, int oy, int ox, int H, int W, float unit,
                                                        const unsigned* __restrict__ peak,
                                                        const float* __restrict__ tab, float* __restrict__ P,
                                                        unsigned* __restrict__ peak_out,
@@ -951,10 +965,11 @@ __global__ __launch_bounds__(128) void wino_inv_kernel(const float* __restrict__
   const int tid = threadIdx.x, N = gridDim.y, n = blockIdx.y;
   const int grp = tid & 7, img = (tid >> 3) & 1, ln = tid >> 4;
   const int tile = tile0 + blockIdx.x, y0 = (tile / tx) * WM, x0 = (tile % tx) * WM;
-  const long t = (static_cast<long>(img) * N + n) * gridDim.x + blockIdx.x;
+  const int64_t t = (static_cast<int64_t>(img) * N + n) * gridDim.x + blockIdx.x;
   const float zs = unit / scale_to(__uint_as_float(peak[img * N + n]), 15 - 8);
   const int pos = tid < 72 ? tid >> 1 : -1, half = tid & 1;
-  const bool in = pos >= 0 && y0 + pos / 6 < H && x0 + pos % 6 < W;
+  auto inside = [&](int y, int x) { return y >= oy && y < H && x >= ox && x < W; };
+  const bool in = pos >= 0 && inside(y0 + pos / 6, x0 + pos % 6);
   Tap tap;
   tap.zero();
   float top = 0.0f;
@@ -1004,11 +1019,11 @@ __global__ __launch_bounds__(128) void wino_inv_kernel(const float* __restrict__
         const float b = tab[c + k];
 #pragma unroll
         for (int i = 0; i < 6; ++i) {
-          v[k][i] = relu(o[i] + b);
-          if (y0 + ln < H && x0 + i < W) top = fmaxf(top, v[k][i]);
+          v[k][i] = inside(y0 + ln, x0 + i) ? relu(o[i] + b) : 0.0f;
+          top = fmaxf(top, v[k][i]);
         }
       }
-      const long tp = (static_cast<long>(img) * N + n) * tiles + tile;
+      const int64_t tp = (static_cast<int64_t>(img) * N + n) * tiles + tile;
 #pragma unroll
       for (int i = 0; i < 6; ++i)
 #pragma unroll
@@ -1047,7 +1062,7 @@ __global__ __launch_bounds__(128) void wino_inv_kernel(const float* __restrict__
   tap.merge(1);
   FF acc = {0.0f, 0.0f};
   if (in && !half) acc.add(tap.value());
-  finish_tap(acc, smd, partial + static_cast<long>(n) * tiles + tile);
+  finish_tap(acc, smd, partial + static_cast<int64_t>(n) * tiles + tile);
 }
 
 // --------------------------------------------------------------------------
@@ -1056,7 +1071,7 @@ __global__ __launch_bounds__(128) void wino_inv_kernel(const float* __restrict__
 
 struct Score {
   int blocks[5];
-  long offset[5];      // of layer i's partial sums, in doubles
+  int64_t offset[5];   // of layer i's partial sums, in doubles
   double weight[5];    // 1 / positions
 };
 
@@ -1064,7 +1079,7 @@ __global__ void score_kernel(const double* __restrict__ partial, Score s, float*
   __shared__ double smem[32];
   double v[1] = {0.0};
   for (int l = 0; l < 5; ++l) {
-    const double* p = partial + s.offset[l] + static_cast<long>(blockIdx.x) * s.blocks[l];
+    const double* p = partial + s.offset[l] + static_cast<int64_t>(blockIdx.x) * s.blocks[l];
     double a = 0.0;
     for (int i = threadIdx.x; i < s.blocks[l]; i += blockDim.x) a += p[i];
     v[0] += a * s.weight[l];
@@ -1073,25 +1088,10 @@ __global__ void score_kernel(const double* __restrict__ partial, Score s, float*
   if (threadIdx.x == 0) out[blockIdx.x] = static_cast<float>(v[0]);
 }
 
-}  // namespace
-}  // namespace iqa
-}  // namespace fa
-
-extern "C" {
-
-// consts: 10 device pointers, the packed weights of conv1..conv5 and then the
-// tables (bias, lin; conv1 also its weight sums). wscale: the power of two each
-// layer's packed weights were multiplied by. All of it is built once per
-// device by frame_analytics/perceptual.py.
-// budget: bytes one layer's transform-domain tensors may take; the tiles are
-// processed in strips that fit. out: N device floats.
-// work == null: only report the scratch size.
-FA_API int fa_iqa_cuda_lpips(const void* x, const void* y, int dtype, int N, int C, int H, int W,
-                             int64_t sn, int64_t sc, int64_t sh, double L, int64_t budget,
-                             const void* const* consts, const double* wscale, float* out,
-                             void* work, int64_t* work_bytes, int device, void* stream) {
-  using namespace fa::iqa;
-  if (N < 1 || N > 30000 || C != 3 || H < 32 || W < 32) return FA_E_SHAPE;
+// The images of one part of a batch, at once; arguments as below
+int lpips_part(const void* x, const void* y, int dtype, int N, int H, int W, int64_t sn, int64_t sc,
+               int64_t sh, double L, int64_t budget, const void* const* consts, const double* wscale,
+               float* out, void* work, int64_t* work_bytes, int device, cudaStream_t st) {
   const int ch[6] = {3, 64, 192, 384, 256, 256};
 
   Conv1 g{};
@@ -1118,22 +1118,24 @@ FA_API int fa_iqa_cuda_lpips(const void* x, const void* y, int dtype, int N, int
   const Patches p1{h2, w2, gx, gx * gy, ch[1]};
   const int tx2 = div_up(w2, FM), t2 = tx2 * div_up(h2, FM);
   const Patches p2{h3, w3, tx2, t2, ch[2]};
-  const int tx3 = div_up(w3, WM), t3 = tx3 * div_up(h3, WM);
-  const Patches f3{h3, w3, tx3, t3, ch[3]};
-  const Patches f4{h3, w3, tx3, t3, ch[4]};
+  const int oy = wino_origin(h3), ox = wino_origin(w3), h4 = h3 + oy, w4 = w3 + ox;
+  const int tx3 = div_up(w4, WM), t3 = tx3 * div_up(h4, WM);
+  const Patches f3{h4, w4, tx3, t3, ch[3]};
+  const Patches f4{h4, w4, tx3, t3, ch[4]};
   typedef PatchOps<WM, WM, 1> Pooled;
   typedef PatchOps<WM, WM, 0> Plain;
 
   // strips: tiles per pass, rounded so that the GEMM's 64-row blocks are full
+  // unless the budget is smaller than that
   int strip[5] = {0, 0, 0, 0, 0};
-  long vf[5] = {0}, zf[5] = {0};         // floats of V and Z per pass
+  int64_t vf[5] = {0}, zf[5] = {0};      // floats of V and Z per pass
   for (int l = 1; l < 5; ++l) {
-    const long tiles = l == 1 ? t2 : t3, pts = l == 1 ? 2 * FP : WN * WN;
-    const long v = 2L * N * pts * ch[l], z = 2L * N * pts * ch[l + 1];
-    long k = budget / (4 * (v + z)), step = 32;
+    const int64_t tiles = l == 1 ? t2 : t3, pts = l == 1 ? 2 * FP : WN * WN;
+    const int64_t v = 2L * N * pts * ch[l], z = 2L * N * pts * ch[l + 1];
+    int64_t k = budget / (4 * (v + z)), step = 32;
     while (step > 1 && (N * step) % 64 == 0) step /= 2;
-    k = k / step * step;
-    if (k < step) k = step;
+    if (k >= step) k = k / step * step;
+    if (k < 1) k = 1;
     if (k > tiles) k = tiles;
     strip[l] = static_cast<int>(k);
     vf[l] = (2 * N * k + 63) / 64 * 64 * pts * ch[l];     // whole GEMM blocks
@@ -1141,11 +1143,10 @@ FA_API int fa_iqa_cuda_lpips(const void* x, const void* y, int dtype, int N, int
   }
 
   Score sc_{};
-  const long blocks[5] = {p1.tiles, t2, t3, t3, t3};
-  const long cells[5] = {static_cast<long>(g.h) * g.w, static_cast<long>(h2) * w2,
-                         static_cast<long>(h3) * w3, static_cast<long>(h3) * w3,
-                         static_cast<long>(h3) * w3};
-  long nd = 0;
+  const int64_t blocks[5] = {p1.tiles, t2, t3, t3, t3};
+  const int64_t cells3 = static_cast<int64_t>(h3) * w3;
+  const int64_t cells[5] = {static_cast<int64_t>(g.h) * g.w, static_cast<int64_t>(h2) * w2, cells3, cells3, cells3};
+  int64_t nd = 0;
   for (int l = 0; l < 5; ++l) {
     sc_.blocks[l] = static_cast<int>(blocks[l]);
     sc_.offset[l] = nd;
@@ -1154,32 +1155,32 @@ FA_API int fa_iqa_cuda_lpips(const void* x, const void* y, int dtype, int N, int
   }
 
   // [partials, peaks][p2 | f4][ p1, V2, Z2 | f3, V3, Z3 | f3, V4, Z4 | V5, Z5 ]
-  auto mx = [](long a, long b) { return a > b ? a : b; };
-  const long small = 2 * nd + 8L * N;
-  const long na = (2L * N * mx(Pooled::floats(p2), Plain::floats(f4)) + 63) / 64 * 64;
-  const long n1 = 2L * N * (exact ? PatchOps<4, 8, 1>::floats(p1) : PatchOps<4, 4, 1>::floats(p1));
-  const long n3 = 2L * N * Plain::floats(f3);
-  long nb = n1 + vf[1] + zf[1];
+  auto mx = [](int64_t a, int64_t b) { return a > b ? a : b; };
+  const int64_t few = 2 * nd + 8L * N;
+  const int64_t na = (2L * N * mx(Pooled::floats(p2), Plain::floats(f4)) + 63) / 64 * 64;
+  const int64_t n1 = 2L * N * (exact ? PatchOps<4, 8, 1>::floats(p1) : PatchOps<4, 4, 1>::floats(p1));
+  const int64_t n3 = 2L * N * Plain::floats(f3);
+  int64_t nb = n1 + vf[1] + zf[1];
   nb = mx(nb, n3 + vf[2] + zf[2]);
   nb = mx(nb, n3 + vf[3] + zf[3]);
   nb = mx(nb, vf[4] + zf[4]);
-  const long head = (small + 63) / 64 * 64;
+  const int64_t head = (few + 63) / 64 * 64;
   if (!work) {
-    if (!work_bytes) return FA_E_ARG;
     *work_bytes = 4 * (head + na + nb);
     return FA_OK;
   }
-  if (!x || !y || !consts || !wscale || !out) return FA_E_ARG;
   FA_DEVICE_SCOPE(device);
-  int major = 0;
-  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  if (major < 8) return FA_E_ARG;
-  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  // mma() is empty in code for older architectures, which is also what a new GPU
+  // gets from a build that carries nothing but their PTX
+  cudaFuncAttributes code{};
+  cudaError_t e = cudaFuncGetAttributes(&code, score_kernel);
+  if (e != cudaSuccess) return -static_cast<int>(e);
+  if (code.ptxVersion < 80) return FA_E_ARG;
   double* partial = static_cast<double*>(work);
   unsigned* peak = reinterpret_cast<unsigned*>(partial + nd);     // [layer][2 N]
   float* a = static_cast<float*>(work) + head;
   float* b = a + na;
-  const cudaError_t e = cudaMemsetAsync(peak, 0, 8L * N * 4, st);
+  e = cudaMemsetAsync(peak, 0, 8L * N * 4, st);
   if (e != cudaSuccess) return -static_cast<int>(e);
   const float* tab[5];
   const uint4* wt[5];
@@ -1190,7 +1191,7 @@ FA_API int fa_iqa_cuda_lpips(const void* x, const void* y, int dtype, int N, int
 
   g.unit = static_cast<float>(1.0 / (L * wscale[0]));
   g.fscale = static_cast<float>(L > 1e-30 && L < 1e30 ? exp2(-floor(log2(L))) : 1.0);
-  const Shape s{N, C, H, W, sn, sc, sh};
+  const Shape s{N, 3, H, W, sn, sc, sh};
   const dim3 grid1(gx, gy, N);
   if (exact) {
     conv1_kernel<uint8_t, 2, 4, true><<<grid1, 256, 0, st>>>(
@@ -1228,18 +1229,68 @@ FA_API int fa_iqa_cuda_lpips(const void* x, const void* y, int dtype, int N, int
                                                          pout, partial + sc_.offset[l]);
       } else {
         const dim3 grid(div_up(nt, 4), 2 * N, ch[l] / 32);
-        if (l == 2) wino_fwd_kernel<1><<<grid, 128, 0, st>>>(src, in, tx3, t0, nt, pin, V);
-        else wino_fwd_kernel<0><<<grid, 128, 0, st>>>(src, in, tx3, t0, nt, pin, V);
+        if (l == 2) wino_fwd_kernel<1><<<grid, 128, 0, st>>>(src, in, oy, ox, tx3, t0, nt, pin, V);
+        else wino_fwd_kernel<0><<<grid, 128, 0, st>>>(src, in, 0, 0, tx3, t0, nt, pin, V);
         gemm_kernel<false><<<dim3(div_up(T, 64), ch[l + 1] / 128, WN * WN), 128, 0, st>>>(V, wt[l], T, ch[l] / 16,
                                                                                   ch[l + 1], Z);
-        wino_inv_kernel<<<dim3(nt, N), 128, 0, st>>>(Z, ch[l + 1], tx3, t0, t3, h3, w3, unit, pin, tab[l],
-                                                     dst, dst ? pout : nullptr, partial + sc_.offset[l]);
+        wino_inv_kernel<<<dim3(nt, N), 128, 0, st>>>(Z, ch[l + 1], tx3, t0, t3, oy, ox, h4, w4, unit, pin,
+                                                     tab[l], dst, dst ? pout : nullptr,
+                                                     partial + sc_.offset[l]);
       }
       FA_LAUNCH_CHECK();
     }
   }
   score_kernel<<<N, 128, 0, st>>>(partial, sc_, out);
   FA_LAUNCH_CHECK();
+  return FA_OK;
+}
+
+}  // namespace
+}  // namespace iqa
+}  // namespace fa
+
+extern "C" {
+
+// consts: 10 device pointers, the packed weights of conv1..conv5 and then the
+// tables (bias, lin; conv1 also its weight sums). wscale: the power of two each
+// layer's packed weights were multiplied by. All of it is built once per
+// device by frame_analytics/perceptual.py.
+// budget: bytes one layer's transform-domain tensors may take; the tiles are
+// processed in strips that fit. out: N device floats.
+// work == null: only report the scratch size.
+FA_API int fa_iqa_cuda_lpips(const void* x, const void* y, int dtype, int N, int C, int H, int W,
+                             int64_t sn, int64_t sc, int64_t sh, double L, int64_t budget,
+                             const void* const* consts, const double* wscale, float* out,
+                             void* work, int64_t* work_bytes, int device, void* stream) {
+  using namespace fa::iqa;
+  if (N < 1 || C != 3 || H < 32 || W < 32) return FA_E_SHAPE;
+  if (work ? !x || !y || !consts || !wscale || !out : !work_bytes) return FA_E_ARG;
+  if (dtype < FA_U8 || dtype > FA_F32) return FA_E_DTYPE;
+  // a batch in parts of about one 1080p frame whose conv2 fits the budget with a
+  // tile of every image: memory does not grow with N
+  const int64_t tile = 2LL * 2 * FP * (64 + 192) * 4;
+  const int64_t most = std::max<int64_t>(1, std::min<int64_t>((int64_t{1} << 21) / (static_cast<int64_t>(H) * W),
+                                                              budget / tile));
+  const int step = static_cast<int>(std::min<int64_t>(N, most));
+  const int64_t size = dtype == FA_F32 ? 4 : dtype == FA_U8 ? 1 : 2;
+  const cudaStream_t st = static_cast<cudaStream_t>(stream);
+  if (!work) {
+    // a smaller last part may round its strips to more tiles
+    int64_t whole = 0, last = 0;
+    int rc = lpips_part(nullptr, nullptr, dtype, step, H, W, sn, sc, sh, L, budget, nullptr, nullptr, nullptr,
+                        nullptr, &whole, device, st);
+    if (rc == FA_OK)
+      rc = lpips_part(nullptr, nullptr, dtype, (N - 1) % step + 1, H, W, sn, sc, sh, L, budget, nullptr,
+                      nullptr, nullptr, nullptr, &last, device, st);
+    *work_bytes = std::max(whole, last);
+    return rc;
+  }
+  for (int n = 0; n < N; n += step) {
+    const int rc = lpips_part(static_cast<const char*>(x) + n * sn * size,
+                              static_cast<const char*>(y) + n * sn * size, dtype, std::min(step, N - n), H, W,
+                              sn, sc, sh, L, budget, consts, wscale, out + n, work, nullptr, device, st);
+    if (rc != FA_OK) return rc;
+  }
   return FA_OK;
 }
 
