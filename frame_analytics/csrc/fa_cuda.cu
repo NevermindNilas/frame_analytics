@@ -1535,8 +1535,9 @@ static int ssim_bwd_scatter(const T* x, const T* y, const float* ab,
 constexpr int GCOL = 128;          // output columns per block
 constexpr int GTHR = GCOL / 2;     // threads per block, two columns each
 
-// Four neighbours in one load.
+// Four neighbours in one load, or two.
 template <typename T> struct Quad {
+  __device__ static __forceinline__ float2 two(typename Pr<T>::raw v) { return Pr<T>::fl(v); }
   using raw = uint2;               // half_t, bf16_t
   __device__ static __forceinline__ float4 cv(raw v) {
     const float2 a = Pr<T>::fl(v.x), b = Pr<T>::fl(v.y);
@@ -1544,10 +1545,14 @@ template <typename T> struct Quad {
   }
 };
 template <> struct Quad<float> {
+  __device__ static __forceinline__ float2 two(float2 v) { return v; }
   using raw = float4;
   __device__ static __forceinline__ float4 cv(raw v) { return v; }
 };
 template <> struct Quad<unsigned char> {
+  __device__ static __forceinline__ float2 two(unsigned short v) {
+    return make_float2(v & 255u, v >> 8);
+  }
   using raw = uchar4;
   __device__ static __forceinline__ float4 cv(raw v) { return make_float4(v.x, v.y, v.z, v.w); }
 };
@@ -1558,6 +1563,9 @@ template <> struct Quad<unsigned char> {
 template <typename T, bool DOWN>
 __device__ __forceinline__ float2 gmsd_pair(const T* p, int W, int Wd, int c, bool wide) {
   if constexpr (!DOWN) {
+    if constexpr (!std::is_same<T, double>::value) {
+      if (wide) return Quad<T>::two(*reinterpret_cast<const typename Pr<T>::raw*>(p + min(c, Wd - 2)));
+    }
     return make_float2(Ld<T>::get(p, min(c, Wd - 1)), Ld<T>::get(p, min(c + 1, Wd - 1)));
   } else {
     if constexpr (!std::is_same<T, double>::value) {
@@ -1670,14 +1678,16 @@ __global__ __launch_bounds__(GTHR, 8) void gmsd_kernel(
 // Most strips a plane is cut into; sizes the partial sums, as fwd_max_gy.
 static int gmsd_max_gy(int Hout) { return std::max(1, std::min(Hout / 4, 128)); }
 
-// Strips per plane, as fwd_grid picks them.
+// Strips per plane, as fwd_grid picks them, but preferably no more blocks than
+// run at once (8 per SM): in 4K frames a second wave streams from so many places
+// that DRAM throughput can drop by a quarter.
 static int gmsd_gy(int Hout, int gx, int planes, int nsm) {
   double best = 1e300;
   int gy = 1;
   for (int g = 1; g <= gmsd_max_gy(Hout); ++g) {
     const long blocks = static_cast<long>(gx) * g * planes;
     const double per_sm = std::max(8.0, static_cast<double>((blocks + nsm - 1) / nsm));
-    const double cost = ((Hout + g - 1) / g + 2 + 6) * per_sm;
+    const double cost = ((Hout + g - 1) / g + 2 + 6) * per_sm * (per_sm > 8 ? 1.1 : 1.0);
     if (cost < best) {
       best = cost;
       gy = g;
@@ -2954,15 +2964,15 @@ FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,
   FA_DISPATCH(dtype, {
     const scalar_t* xs = static_cast<const scalar_t*>(x);
     const scalar_t* ys = static_cast<const scalar_t*>(y);
-    const uintptr_t four = 4 * sizeof(scalar_t);
-    const bool wide = W % 4 == 0 && reinterpret_cast<uintptr_t>(x) % four == 0 &&
-                      reinterpret_cast<uintptr_t>(y) % four == 0;
+    const int n = downsample ? 4 : 2;   // samples per load
+    const bool wide = W % n == 0 && reinterpret_cast<uintptr_t>(x) % (n * sizeof(scalar_t)) == 0 &&
+                      reinterpret_cast<uintptr_t>(y) % (n * sizeof(scalar_t)) == 0;
     if (downsample) {
       gmsd_kernel<scalar_t, true><<<gx * gy * planes, GTHR, 0, st>>>(
           xs, ys, psum, psumsq, H, W, Hd, Wd, k2, ev, Tv, gx, gy, wide);
     } else {
       gmsd_kernel<scalar_t, false><<<gx * gy * planes, GTHR, 0, st>>>(
-          xs, ys, psum, psumsq, H, W, Hd, Wd, k2, ev, Tv, gx, gy, false);
+          xs, ys, psum, psumsq, H, W, Hd, Wd, k2, ev, Tv, gx, gy, wide);
     }
   })
   FA_LAUNCH_CHECK();
