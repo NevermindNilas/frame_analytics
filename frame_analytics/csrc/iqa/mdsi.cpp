@@ -39,6 +39,26 @@ struct Params {
 template <typename S> struct Acc { typedef float type; };
 template <> struct Acc<uint8_t> { typedef uint16_t type; };
 
+// acc = the sum of `rows` rows from r on
+template <typename S, typename A>
+FA_INLINE void add_rows(const S* r, int64_t sh, int rows, int w, A* FA_RESTRICT acc) {
+  const auto at = [&](int y, int i) { return static_cast<A>(r[y * sh + i]); };
+  int y = rows % 4;
+  if (y == 0) {
+    y = 4;
+    for (int i = 0; i < w; ++i) acc[i] = static_cast<A>((at(0, i) + at(1, i)) + (at(2, i) + at(3, i)));
+  } else if (y == 1) {
+    for (int i = 0; i < w; ++i) acc[i] = at(0, i);
+  } else if (y == 2) {
+    for (int i = 0; i < w; ++i) acc[i] = static_cast<A>(at(0, i) + at(1, i));
+  } else {
+    for (int i = 0; i < w; ++i) acc[i] = static_cast<A>(at(0, i) + at(1, i) + at(2, i));
+  }
+  for (; y < rows; y += 4)
+    for (int i = 0; i < w; ++i)
+      acc[i] = static_cast<A>(acc[i] + ((at(y, i) + at(y + 1, i)) + (at(y + 2, i) + at(y + 3, i))));
+}
+
 // out[j] = sum of acc over the j-th box, for the boxes wholly inside the row
 template <int K, typename A>
 FA_INLINE void box_row(const A* FA_RESTRICT a, int n, int k, float* FA_RESTRICT out) {
@@ -51,42 +71,83 @@ FA_INLINE void box_row(const A* FA_RESTRICT a, int n, int k, float* FA_RESTRICT 
   }
 }
 
+// Whole boxes straight from the pixels, eight at a time; returns how many of
+// the n it did. Only uint8 with a factor of 2, 4 or 8 has such a shortcut.
+template <typename S>
+FA_INLINE int direct_boxes(const S*, int64_t, int, int, int, float*) { return 0; }
+#if defined(FA_AVX2)
+template <>
+FA_INLINE int direct_boxes<uint8_t>(const uint8_t* p, int64_t sh, int rows, int k, int n, float* out) {
+  const auto load = [](const uint8_t* q) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)); };
+  int j = 0;
+  if (k == 2) {
+    for (; j + 8 <= n; j += 8, p += 16) {
+      __m128i s = _mm_setzero_si128();
+      for (int y = 0; y < rows; ++y)
+        s = _mm_add_epi16(s, _mm_maddubs_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + y * sh)),
+                                               _mm_set1_epi8(1)));
+      _mm256_storeu_ps(out + j, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(s)));
+    }
+  } else if (k == 4) {
+    for (; j + 8 <= n; j += 8, p += 32) {
+      __m256i s = _mm256_setzero_si256();
+      for (int y = 0; y < rows; ++y)
+        s = _mm256_add_epi16(s, _mm256_maddubs_epi16(load(p + y * sh), _mm256_set1_epi8(1)));
+      _mm256_storeu_ps(out + j, _mm256_cvtepi32_ps(_mm256_madd_epi16(s, _mm256_set1_epi16(1))));
+    }
+  } else if (k == 8) {
+    const __m256i zero = _mm256_setzero_si256();
+    for (; j + 8 <= n; j += 8, p += 64) {
+      __m256i a = zero, b = zero;
+      for (int y = 0; y < rows; ++y) {
+        a = _mm256_add_epi64(a, _mm256_sad_epu8(load(p + y * sh), zero));
+        b = _mm256_add_epi64(b, _mm256_sad_epu8(load(p + y * sh + 32), zero));
+      }
+      const __m256i s = _mm256_or_si256(a, _mm256_slli_epi64(b, 32));      // a0 b0 a1 b1 | ...
+      _mm256_storeu_ps(out + j, _mm256_cvtepi32_ps(
+          _mm256_permutevar8x32_epi32(s, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7))));
+    }
+  }
+  return j;
+}
+#endif
+
 // one decimated row of one plane
 template <typename S>
 void decimate(const S* p, const Params& P, int j, typename Acc<S>::type* FA_RESTRICT acc,
               float* FA_RESTRICT out) {
-  typedef typename Acc<S>::type acc_t;
   const int k = P.k, w = P.w;
   if (k == 1) {
     load_row(p + j * P.sh, w, 1.0f, out);
     return;
   }
   const int pad = (k - 1) / 2;
-  const int y0 = std::max(j * k - pad, 0), y1 = std::min(j * k - pad + k, P.h);
-  const S* FA_RESTRICT r = p + y0 * P.sh;
-  for (int i = 0; i < w; ++i) acc[i] = static_cast<acc_t>(r[i]);
-  for (int y = y0 + 1; y < y1; ++y) {
-    r += P.sh;
-    for (int i = 0; i < w; ++i) acc[i] = static_cast<acc_t>(acc[i] + static_cast<acc_t>(r[i]));
-  }
+  const int y0 = std::max(j * k - pad, 0), rows = std::min(j * k - pad + k, P.h) - y0;
+  const S* r = p + y0 * P.sh;
   // the first box loses `pad` columns to the zero padding, the last few some more
-  const auto clipped = [&](int c) {
+  const auto box = [&](int c) {
     float s = 0.0f;
-    for (int i = std::max(c * k - pad, 0), e = std::min(c * k - pad + k, w); i < e; ++i)
-      s += static_cast<float>(acc[i]);
+    for (int y = 0; y < rows; ++y)
+      for (int i = std::max(c * k - pad, 0), e = std::min(c * k - pad + k, w); i < e; ++i)
+        s += static_cast<float>(r[y * P.sh + i]);
     return s;
   };
   const int full = std::max((w + pad) / k, 1);      // boxes 1 .. full-1 are whole
-  out[0] = clipped(0);
-  const acc_t* a = acc + k - pad;
-  switch (k) {
-    case 2: box_row<2>(a, full - 1, k, out + 1); break;
-    case 3: box_row<3>(a, full - 1, k, out + 1); break;
-    case 4: box_row<4>(a, full - 1, k, out + 1); break;
-    case 8: box_row<8>(a, full - 1, k, out + 1); break;
-    default: box_row<0>(a, full - 1, k, out + 1);
+  int c = 1 + direct_boxes<S>(r + k - pad, P.sh, rows, k, full - 1, out + 1);
+  if (full - c >= 8) {
+    const int x0 = c * k - pad, n = full - c;
+    add_rows(r + x0, P.sh, rows, n * k, acc);
+    switch (k) {
+      case 2: box_row<2>(acc, n, k, out + c); break;
+      case 3: box_row<3>(acc, n, k, out + c); break;
+      case 4: box_row<4>(acc, n, k, out + c); break;
+      case 8: box_row<8>(acc, n, k, out + c); break;
+      default: box_row<0>(acc, n, k, out + c);
+    }
+    c = full;
   }
-  for (int c = full; c < P.wd; ++c) out[c] = clipped(c);
+  out[0] = box(0);
+  for (; c < P.wd; ++c) out[c] = box(c);
 }
 
 struct Pass1 { };
@@ -178,7 +239,9 @@ void similarity_row(const float* lx, const float* ly, int pitch, const Params& P
     const vf f2 = fmadd(fx, fx, fy * fy);
     const vf a = vsqrt(a2), b = vsqrt(b2), f = vsqrt(f2);
     const vf ab = a - b, af = a - f, bf = b - f;
-    const vf gs = ab * ab / (a2 + b2 + c1) + (af * af / (a2 + f2 + c2) - bf * bf / (b2 + f2 + c2));
+    // ab^2 / A + af^2 / B - bf^2 / F in one division
+    const vf A = a2 + b2 + c1, B = a2 + f2 + c2, F = b2 + f2 + c2;
+    const vf gs = fmadd(ab * ab, B * F, (af * af * F - bf * bf * B) * A) / (A * B * F);
     const vf dc = vf::load(v + c);
     vf re, im;
     encode(fmadd(alpha, gs - dc, dc), P, re, im).store(v + c);
@@ -194,9 +257,9 @@ void similarity_row(const float* lx, const float* ly, int pitch, const Params& P
   sum[1].add(si);
 }
 
-double deviation(const float* map, int64_t pitch, const Params& P, float mr, float mi) {
+double deviation(const float* map, int64_t pitch, const Params& P, int rows, float mr, float mi) {
   VSum sum;
-  for (int r = 0; r < P.hd; ++r, map += pitch) {
+  for (int r = 0; r < rows; ++r, map += pitch) {
     vf s(0.0f);
     for (int c = 0; c < P.wd; c += VL) {
       vf re, im;
@@ -213,6 +276,8 @@ double deviation(const float* map, int64_t pitch, const Params& P, float mr, flo
   }
   return sum.sum();
 }
+
+constexpr int CHUNK = 16384;     // samples of a pass 3 task, about 2 us
 
 struct Planes { };
 
@@ -258,13 +323,26 @@ int run(const S* x, const S* y, int N, const Params& P, double expo, double* out
   if (rc != FA_OK) return rc;
 
   const double count = static_cast<double>(P.hd) * P.wd;
-  return parallel_for(N, [&](int64_t n) {
-    double re = 0.0, im = 0.0;
-    for (int64_t t = n * bands; t < (n + 1) * bands; ++t) { re += sums[2 * t]; im += sums[2 * t + 1]; }
-    const double s = deviation(row(static_cast<int>(n), 2, 0), pitch, P, static_cast<float>(re / count),
-                               static_cast<float>(im / count));
-    out[n] = std::pow(s / count, expo);
+  Buf<float> mean(static_cast<size_t>(2) * N);
+  for (int n = 0; n < N; ++n) {
+    double m[2] = {0.0, 0.0};
+    for (int64_t t = 2 * static_cast<int64_t>(n) * bands; t < 2 * static_cast<int64_t>(n + 1) * bands; ++t)
+      m[t % 2] += sums[t];
+    for (int k = 0; k < 2; ++k) mean[2 * n + k] = static_cast<float>(m[k] / count);
+  }
+  const int chunk = std::max(1, CHUNK / P.wd), chunks = (P.hd + chunk - 1) / chunk;
+  Buf<double> dev(static_cast<size_t>(N) * chunks);
+  rc = parallel_for(static_cast<int64_t>(N) * chunks, [&](int64_t t) {
+    const int n = static_cast<int>(t / chunks), j = static_cast<int>(t % chunks) * chunk;
+    dev[t] = deviation(row(n, 2, j), pitch, P, std::min(chunk, P.hd - j), mean[2 * n], mean[2 * n + 1]);
   });
+  if (rc != FA_OK) return rc;
+  for (int n = 0; n < N; ++n) {
+    double s = 0.0;
+    for (int64_t t = static_cast<int64_t>(n) * chunks; t < static_cast<int64_t>(n + 1) * chunks; ++t) s += dev[t];
+    out[n] = std::pow(s / count, expo);
+  }
+  return FA_OK;
 }
 
 }  // namespace
