@@ -360,6 +360,7 @@ def _usable(x: torch.Tensor, y: torch.Tensor) -> bool:
         x.dtype in _SUPPORTED
         and x.dtype == y.dtype
         and not grad_wanted
+        and x.numel() > 0
     )
 
 
@@ -607,7 +608,8 @@ def try_mse_flat(x: torch.Tensor, y: torch.Tensor, *, per_image: bool,
                                per_image=per_image, psnr_bias=bias)
         return None
     except Exception as exc:
-        _warn_once(exc)
+        if x.numel():   # an empty batch is no failure
+            _warn_once(exc)
         return None
 
 
@@ -983,13 +985,13 @@ def try_ssim_cs(x: torch.Tensor, y: torch.Tensor, *, win: torch.Tensor,
 # --------------------------------------------------------------------------- #
 
 
-def _ms_workspace(ext: _Native, h: int, w: int, k: int, planes: int, m: int):
-    key = ("ms", h, w, k, planes, m)
+def _ms_workspace(ext: _Native, code: int, h: int, w: int, k: int, planes: int, m: int):
+    key = ("ms", code, h, w, k, planes, m)
     hit = _ws_cache.get(key)
     if hit is None:
         pf = ctypes.c_int64(0)
         mb = ctypes.c_int(0)
-        _check(ext.cuda.fa_cuda_ms_ssim_workspace(h, w, k, planes, m,
+        _check(ext.cuda.fa_cuda_ms_ssim_workspace(code, h, w, k, planes, m,
                                                   ctypes.byref(pf),
                                                   ctypes.byref(mb)), ext)
         hit = (int(pf.value), int(mb.value))
@@ -1029,7 +1031,7 @@ def try_ms_ssim(x: torch.Tensor, y: torch.Tensor, *, win: torch.Tensor,
             u8 = x.dtype == torch.uint8
             if u8 and m > 5:
                 return None  # the fixed-point pyramid holds four pooled levels
-            pf, mb = _ms_workspace(ext, h, w, k, planes, m)
+            pf, mb = _ms_workspace(ext, code, h, w, k, planes, m)
             pyr = (torch.empty((pf,), device=x.device,
                                dtype=torch.int16 if u8 else torch.float32)
                    if pf else None)

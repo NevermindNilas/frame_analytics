@@ -1,10 +1,9 @@
 // Fused CUDA kernels for frame_analytics, behind the C ABI in fa_abi.h.
 //
-// The kernels are unchanged from the torch-extension version; what changed is
-// the boundary. Nothing here includes torch, so the resulting binary links
-// only against a statically linked CUDA runtime (which dlopens the driver) and
-// the C runtime -- one .dll/.so per platform, valid for every Python and every
-// torch build. Consequently:
+// Nothing here includes torch, so the resulting binary links only against a
+// statically linked CUDA runtime (which dlopens the driver) and the C runtime
+// -- one .dll/.so per platform, valid for every Python and every torch build.
+// Consequently:
 //
 //   * shapes and dtypes arrive as ints, not as torch::Tensor
 //   * every output buffer, including scratch, is allocated by the caller.
@@ -161,6 +160,10 @@ __device__ __forceinline__ void two_sum_acc(float& hi, float& lo, float v) {
   lo = __fadd_rn(lo, __fadd_rn(__fsub_rn(hi, __fsub_rn(s, bp)), __fsub_rn(v, bp)));
   hi = s;
 }
+// The sum. Once hi is infinite lo is NaN, and the sum is still infinite.
+__device__ __forceinline__ double two_sum_value(float hi, float lo) {
+  return static_cast<double>(hi) + (hi - hi == 0.0f ? static_cast<double>(lo) : 0.0);
+}
 
 // --------------------------------------------------------------------------
 // Final reduction
@@ -311,8 +314,7 @@ __global__ void pixel_kernel(const T* __restrict__ a, const T* __restrict__ b,
       two_sum_acc(thi, tlo, pix_term<OP, float>(d, static_cast<float>(param)));
     }
   }
-  const double mine = WIDE_TERM ? acc
-                                : static_cast<double>(thi) + static_cast<double>(tlo);
+  const double mine = WIDE_TERM ? acc : two_sum_value(thi, tlo);
   const double s = block_reduce_sum(mine, warp_sums);
   if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
 }
@@ -374,9 +376,7 @@ __global__ void pixel_kernel_vec(const T* __restrict__ a, const T* __restrict__ 
     }
   }
   const double s = block_reduce_sum(
-      EXACT ? static_cast<double>(iacc)
-            : static_cast<double>(thi) + static_cast<double>(tlo),
-      warp_sums);
+      EXACT ? static_cast<double>(iacc) : two_sum_value(thi, tlo), warp_sums);
   if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
 }
 
@@ -750,7 +750,7 @@ template <int KW, int NL> struct FwdArgs {
   int n;
   float w[KW];
   float shift, C1, C2;
-  int wide;          // the denominator may leave the range `quot` handles
+  int wide;          // constants outside the range of `quot`
   double* sum;
   double* sum_cs;    // FWD_BOTH
   float* map;        // FWD_MAP: [planes][Hout][Wout]
@@ -848,23 +848,27 @@ template <> struct Pr<bf16_t> : PrF<bf16_t> {
 
 // num / den to within an ulp, and exactly 1 when they are equal: a hardware
 // reciprocal and one residual correction. A full IEEE divide costs 8% of the
-// kernel. Needs den away from both ends of the float range, which the host
-// checks from the constants (FwdArgs::wide).
-__device__ __forceinline__ float quot(float num, float den, bool wide) {
-  if (wide) return num / den;
+// kernel. Needs den > 1e-37, is 0 from 2^126 on and NaN once den overflows.
+__device__ __forceinline__ float quot(float num, float den) {
   float rc;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rc) : "f"(den));
   const float q = num * rc;
   return fmaf(fmaf(-q, den, num), rc, q);
 }
+template <bool WIDE>
+__device__ __forceinline__ float ssim_quot(float A1, float A2, float B1, float B2) {
+  return WIDE ? (A1 / B1) * (A2 / B2) : quot(A1 * A2, B1 * B2);
+}
 
-template <typename T, int MODE, int KW, int NL>
-__global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(const FwdArgs<KW, NL> a) {
+// One block of ssim_fwd_kernel: this thread's two columns, summed. WIDE takes
+// denominators of any size, with two IEEE divisions a pixel.
+template <typename T, int MODE, int KW, int NL, bool WIDE>
+__device__ __forceinline__ void fwd_block(const FwdArgs<KW, NL>& a,
+                                          float4 (*s_px)[FTHR + KW / 2],
+                                          double* sum, double* sum_cs) {
   constexpr int HK = KW - 1;
   constexpr int HP = HK / 2;               // halo pairs
   using R = typename Pr<T>::raw;
-  __shared__ float4 s_px[KW][FTHR + HP];   // (x0, y0, x1, y1) of a sample pair
-  __shared__ double s_warp[64];
 
   int l = 0;
   if (NL > 1) while (l + 1 < a.n && static_cast<int>(blockIdx.x) >= a.lv[l + 1].first) ++l;
@@ -875,7 +879,7 @@ __global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(
   const int by = (b - plane * (gx * gy)) / gx;
   const int bx = b - plane * (gx * gy) - by * gx;
   const float mul = a.lv[l].mul, add = a.lv[l].add;
-  const bool pairs = a.lv[l].pairs, wide = a.wide, lum = a.lv[l].lum;
+  const bool pairs = a.lv[l].pairs, lum = a.lv[l].lum;
 
   // Strip rows. FWD_CS pools row pairs, so its strips start on even rows.
   int y0 = static_cast<int>(static_cast<long>(by) * Hout / gy);
@@ -914,7 +918,7 @@ __global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(
                    : nullptr;
 
   float ring[KW][2 * NPLANE];
-  float hi[2] = {0.f, 0.f}, lo[2] = {0.f, 0.f};     // the block's first output
+  float hi[2] = {0.f, 0.f}, lo[2] = {0.f, 0.f};
   float chi[2] = {0.f, 0.f}, clo[2] = {0.f, 0.f};   // FWD_BOTH: cs
 
   for (int r0 = 0; r0 < total; r0 += KW) {
@@ -976,10 +980,13 @@ __global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(
         #pragma unroll
         for (int k = 0; k < 2 * NPLANE; ++k) m[k] = 0.f;
         #pragma unroll
-        for (int j = 0; j <= HP; ++j) {
+        for (int i = 0; i <= HP; ++i) {
+          // from both ends inwards, as the vertical sum below
+          const int j = i & 1 ? HP - i / 2 : i / 2;
           const float4 v = s_px[s][tx + j];
           #pragma unroll
-          for (int q = 0; q < 2; ++q) {
+          for (int p = 0; p < 2; ++p) {
+            const int q = p ^ (i & 1);
             const int t = 2 * j + q;       // sample's column, from c0
             const float X = q ? v.z : v.x, Y = q ? v.w : v.y;
             const float D = X - Y, XY = X * Y, DD = D * D;
@@ -1019,7 +1026,7 @@ __global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(
         const float B2 = A2 + fmaf(-du, du, m[3]);
         float v;
         if (MODE == FWD_CS) {
-          v = quot(A2, B2, wide);
+          v = WIDE ? A2 / B2 : quot(A2, B2);
         } else {
           float A1 = fmaf(2.0f * (m[0] + a.shift), m[1] + a.shift, a.C1);
           float B1 = fmaf(du, du, A1);
@@ -1027,8 +1034,8 @@ __global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(
             A1 = lum ? A1 : 1.0f;
             B1 = lum ? B1 : 1.0f;
           }
-          v = quot(A1 * A2, B1 * B2, wide);
-          if (MODE == FWD_BOTH) gc[q] = __fadd_rn(gc[q], quot(A2, B2, wide));
+          v = ssim_quot<WIDE>(A1, A2, B1, B2);
+          if (MODE == FWD_BOTH) gc[q] = __fadd_rn(gc[q], WIDE ? A2 / B2 : quot(A2, B2));
         }
         g[q] = __fadd_rn(g[q], v);
         if (MODE == FWD_MAP) {
@@ -1043,20 +1050,45 @@ __global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(
     }
   }
 
-  const double v = (ok0 ? static_cast<double>(hi[0]) + static_cast<double>(lo[0]) : 0.0) +
-                   (ok1 ? static_cast<double>(hi[1]) + static_cast<double>(lo[1]) : 0.0);
+  *sum = (ok0 ? static_cast<double>(hi[0]) + static_cast<double>(lo[0]) : 0.0) +
+         (ok1 ? static_cast<double>(hi[1]) + static_cast<double>(lo[1]) : 0.0);
+  if (MODE == FWD_BOTH)
+    *sum_cs = (ok0 ? static_cast<double>(chi[0]) + static_cast<double>(clo[0]) : 0.0) +
+              (ok1 ? static_cast<double>(chi[1]) + static_cast<double>(clo[1]) : 0.0);
+}
+
+template <typename T, int MODE, int KW, int NL>
+__device__ __noinline__ void fwd_block_wide(const FwdArgs<KW, NL>& a,
+                                            float4 (*s_px)[FTHR + KW / 2],
+                                            double* sum, double* sum_cs) {
+  fwd_block<T, MODE, KW, NL, true>(a, s_px, sum, sum_cs);
+}
+
+template <typename T, int MODE, int KW, int NL>
+__global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(
+    const __grid_constant__ FwdArgs<KW, NL> a) {
+  __shared__ float4 s_px[KW][FTHR + KW / 2];   // (x0, y0, x1, y1) of a sample pair
+  __shared__ double s_warp[64];
+  double v = 0.0, c = 0.0;
+  // Samples 1e9 times the data range overflow a denominator: start over then
+  bool wide = a.wide;
+  if (!wide) {
+    fwd_block<T, MODE, KW, NL, false>(a, s_px, &v, &c);
+    if (std::is_same<T, float>::value || std::is_same<T, bf16_t>::value)
+      wide = __syncthreads_or(!(v + c == v + c));
+  }
+  if (wide) fwd_block_wide<T, MODE, KW, NL>(a, s_px, &v, &c);
+
   if (MODE == FWD_BOTH) {
-    const double c = (ok0 ? static_cast<double>(chi[0]) + static_cast<double>(clo[0]) : 0.0) +
-                     (ok1 ? static_cast<double>(chi[1]) + static_cast<double>(clo[1]) : 0.0);
     double s = 0.0, sc = 0.0;
     block_reduce_sum2(v, c, s_warp, &s, &sc);
-    if (tx == 0) {
+    if (threadIdx.x == 0) {
       a.sum[blockIdx.x] = s;
       a.sum_cs[blockIdx.x] = sc;
     }
   } else {
     const double s = block_reduce_sum(v, s_warp);
-    if (tx == 0) a.sum[blockIdx.x] = s;
+    if (threadIdx.x == 0) a.sum[blockIdx.x] = s;
   }
 }
 
@@ -1529,7 +1561,8 @@ static int ssim_bwd_scatter(const T* x, const T* y, const float* ab,
 //
 // takes one square root instead of two, and gives equal patches exactly 1.
 // Dividing s and T by T leaves q alone and keeps s1 * s2 inside float32 unless
-// a gradient is 1e9 times the data range.
+// a gradient is 1e9 times the data range; a thread that meets one starts over
+// with a root each, in the original units (WIDE).
 // --------------------------------------------------------------------------
 
 constexpr int GCOL = 128;          // output columns per block
@@ -1585,13 +1618,88 @@ __device__ __forceinline__ float2 gmsd_pair(const T* p, int W, int Wd, int c, bo
   }
 }
 
+struct GmsdConst { float k2, eps, T; };   // k2: of a squared Prewitt sum
+
+// sum(q) and sum(q^2) of columns c0 and, if `two`, c0 + 1. `total`: input rows.
+template <typename T, bool DOWN, bool WIDE>
+__device__ __forceinline__ void gmsd_columns(const T* xp, const T* yp, int W, int Wd, int c0,
+                                             bool two, int total, bool wide,
+                                             const GmsdConst& k, double* s, double* ssq) {
+  constexpr int GROUP = 3;          // rows whose loads go out together
+  constexpr int F = DOWN ? 2 : 1;
+  float v[2][GROUP + 2][4];         // [image][row r0 - 2 ..][column c0 ..]
+  float s_hi = 0.f, s_lo = 0.f, q_hi = 0.f, q_lo = 0.f;
+  for (int r0 = 0; r0 < total; r0 += GROUP) {
+    #pragma unroll
+    for (int j = 0; j < GROUP; ++j) {
+      const long o = static_cast<long>(min(r0 + j, total - 1)) * (F * W);
+      #pragma unroll
+      for (int im = 0; im < 2; ++im) {
+        const T* p = (im ? yp : xp) + o;
+        const float2 l = gmsd_pair<T, DOWN>(p, W, Wd, c0, wide);
+        const float2 h = gmsd_pair<T, DOWN>(p, W, Wd, c0 + 2, wide);
+        v[im][j + 2][0] = l.x;
+        v[im][j + 2][1] = l.y;
+        v[im][j + 2][2] = h.x;
+        v[im][j + 2][3] = h.y;
+      }
+    }
+    #pragma unroll
+    for (int j = 0; j < GROUP; ++j) {
+      if (r0 + j >= total) break;
+      if (r0 + j < 2) continue;
+      float g[2][2];                // [image][output column]
+      #pragma unroll
+      for (int im = 0; im < 2; ++im) {
+        const float(*u)[4] = v[im] + j;
+        float d[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) d[c] = u[0][c] - u[2][c];
+        const float mid = d[1] + d[2];
+        #pragma unroll
+        for (int q = 0; q < 2; ++q) {
+          const float dx = ((u[0][q] - u[0][q + 2]) + (u[1][q] - u[1][q + 2])) +
+                           (u[2][q] - u[2][q + 2]);
+          const float dy = mid + d[3 * q];
+          g[im][q] = fmaf(fmaf(dx, dx, dy * dy), k.k2, k.eps);
+        }
+      }
+      #pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        if (q && !two) break;
+        const float a = g[0][q], b = g[1][q], B = (a + b) + k.T;
+        float t;
+        if (WIDE) {
+          const float d = sqrtf(a) - sqrtf(b);
+          t = 1.0f - d * d / B;
+        } else {
+          const float num = fmaf(2.0f, sqrtf(a * b), k.T);
+          t = k.T == 1.0f ? quot(num, B) : num / B;
+        }
+        two_sum_acc(s_hi, s_lo, t);
+        // t*t split exactly into p + e: the variance is a small difference
+        const float p = __fmul_rn(t, t);
+        two_sum_acc(q_hi, q_lo, p);
+        q_lo += fmaf(t, t, -p);
+      }
+    }
+    #pragma unroll
+    for (int im = 0; im < 2; ++im)
+      #pragma unroll
+      for (int j = 0; j < 2; ++j)
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) v[im][j][c] = v[im][GROUP + j][c];
+  }
+  *s = static_cast<double>(s_hi) + static_cast<double>(s_lo);
+  *ssq = static_cast<double>(q_hi) + static_cast<double>(q_lo);
+}
+
 template <typename T, bool DOWN>
 __global__ __launch_bounds__(GTHR, 8) void gmsd_kernel(
     const T* __restrict__ xp, const T* __restrict__ yp,
     double* __restrict__ psum, double* __restrict__ psumsq,
-    int H, int W, int Hd, int Wd, float k2, float eps, float Tc, int gx, int gy,
+    int H, int W, int Hd, int Wd, GmsdConst k, GmsdConst plain, int gx, int gy,
     bool wide) {
-  constexpr int GROUP = 3;          // rows whose loads go out together
   constexpr int F = DOWN ? 2 : 1;
   __shared__ double s_warp[64];
   const int Hout = Hd - 2, Wout = Wd - 2;
@@ -1607,65 +1715,9 @@ __global__ __launch_bounds__(GTHR, 8) void gmsd_kernel(
   double s = 0.0, ssq = 0.0;
   if (c0 < Wout) {
     const bool two = c0 + 1 < Wout;
-    float v[2][GROUP + 2][4];       // [image][row r0 - 2 ..][column c0 ..]
-    float s_hi = 0.f, s_lo = 0.f;   // sum(q)
-    float q_hi = 0.f, q_lo = 0.f;   // sum(q^2)
-    for (int r0 = 0; r0 < total; r0 += GROUP) {
-      #pragma unroll
-      for (int k = 0; k < GROUP; ++k) {
-        const long o = base + static_cast<long>(min(r0 + k, total - 1)) * (F * W);
-        #pragma unroll
-        for (int im = 0; im < 2; ++im) {
-          const T* p = (im ? yp : xp) + o;
-          const float2 l = gmsd_pair<T, DOWN>(p, W, Wd, c0, wide);
-          const float2 h = gmsd_pair<T, DOWN>(p, W, Wd, c0 + 2, wide);
-          v[im][k + 2][0] = l.x;
-          v[im][k + 2][1] = l.y;
-          v[im][k + 2][2] = h.x;
-          v[im][k + 2][3] = h.y;
-        }
-      }
-      #pragma unroll
-      for (int k = 0; k < GROUP; ++k) {
-        if (r0 + k >= total) break;
-        if (r0 + k < 2) continue;
-        float g[2][2];              // [image][output column]
-        #pragma unroll
-        for (int im = 0; im < 2; ++im) {
-          const float(*u)[4] = v[im] + k;
-          float d[4];
-          #pragma unroll
-          for (int c = 0; c < 4; ++c) d[c] = u[0][c] - u[2][c];
-          const float mid = d[1] + d[2];
-          #pragma unroll
-          for (int q = 0; q < 2; ++q) {
-            const float dx = ((u[0][q] - u[0][q + 2]) + (u[1][q] - u[1][q + 2])) +
-                             (u[2][q] - u[2][q + 2]);
-            const float dy = mid + d[3 * q];
-            g[im][q] = fmaf(fmaf(dx, dx, dy * dy), k2, eps);
-          }
-        }
-        #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-          if (q && !two) break;
-          const float r = sqrtf(g[0][q] * g[1][q]);
-          const float t = quot(fmaf(2.0f, r, Tc), (g[0][q] + g[1][q]) + Tc, Tc != 1.0f);
-          two_sum_acc(s_hi, s_lo, t);
-          // t*t split exactly into p + e: the variance is a small difference
-          const float p = __fmul_rn(t, t);
-          two_sum_acc(q_hi, q_lo, p);
-          q_lo += fmaf(t, t, -p);
-        }
-      }
-      #pragma unroll
-      for (int im = 0; im < 2; ++im)
-        #pragma unroll
-        for (int k = 0; k < 2; ++k)
-          #pragma unroll
-          for (int c = 0; c < 4; ++c) v[im][k][c] = v[im][GROUP + k][c];
-    }
-    s = static_cast<double>(s_hi) + static_cast<double>(s_lo);
-    ssq = static_cast<double>(q_hi) + static_cast<double>(q_lo);
+    gmsd_columns<T, DOWN, false>(xp + base, yp + base, W, Wd, c0, two, total, wide, k, &s, &ssq);
+    if (!std::is_same<T, unsigned char>::value && !isfinite(ssq))
+      gmsd_columns<T, DOWN, true>(xp + base, yp + base, W, Wd, c0, two, total, wide, plain, &s, &ssq);
   }
   double ts = 0.0, tsq = 0.0;
   block_reduce_sum2(s, ssq, s_warp, &ts, &tsq);
@@ -1869,7 +1921,7 @@ __global__ void gmsd_finalize_kernel(const double* __restrict__ psum,
     const double m = sa / npix;
     const double var = sb / npix - m * m;
     out_mean[img] = m;
-    out_std[img] = sqrt(var > 0.0 ? var : 0.0);
+    out_std[img] = sqrt(var < 0.0 ? 0.0 : var);   // NaN stays NaN
   }
 }
 
@@ -2074,21 +2126,27 @@ __global__ void ms_sums_kernel(const MsSums a) {
 
 // Pyramid geometry, shared by the workspace query and the launch. Offsets are
 // in elements of the pooled type; multiples of 16 keep paired loads aligned.
+// Large float levels 3 and up go where level 1 was, once that is scored: two
+// more launches, about 7 us, for 6% of the memory. The uint8 ones take half the
+// memory and all stay.
 struct MsLevel { int H, W; long off; };
+constexpr long MS_REUSE_ELEMS = 1L << 20;
 
-static int ms_levels(int H, int W, int K, int M, int planes, MsLevel* lv,
+static int ms_levels(int dtype, int H, int W, int K, int M, int planes, MsLevel* lv,
                      long* pyr_elems, int* bpp) {
-  long off = 0;
+  long off = 0, end = 0;
   int b = 0;
   for (int i = 0; i < M; ++i) {
     const int h = i ? lv[i - 1].H / 2 : H;
     const int w = i ? lv[i - 1].W / 2 : W;
     if (h < K || w < K) return FA_E_SHAPE;
+    if (i == 3 && dtype != FA_U8 && lv[2].off >= MS_REUSE_ELEMS) off = 0;
     lv[i] = MsLevel{h, w, off};
     if (i) off += (2L * planes * h * w + 15) & ~15L;   // x then y
+    end = std::max(end, off);
     b += fwd_max_bpp(h, w, K);
   }
-  *pyr_elems = off;
+  *pyr_elems = end;
   *bpp = b;
   return FA_OK;
 }
@@ -2218,8 +2276,7 @@ __global__ void luma_pixel_kernel(const T* __restrict__ xs, const T* __restrict_
       two_sum_acc(thi, tlo, pix_term<OP, float>(lx - ly, param));
     }
   }
-  const double s = block_reduce_sum(
-      static_cast<double>(thi) + static_cast<double>(tlo), warp_sums);
+  const double s = block_reduce_sum(two_sum_value(thi, tlo), warp_sums);
   if (threadIdx.x == 0) partial[static_cast<long>(img) * blocks_per_image + blockIdx.x] = s;
 }
 
@@ -2507,12 +2564,13 @@ FA_API int fa_cuda_ssim_cs(const void* x, const void* y, int dtype,
 // MS-SSIM, whole pyramid in one call
 //
 // Level 0 is scored and pooled by the same launch, since that kernel already
-// holds every sample. One small launch pools the rest, one launch scores all
-// the coarse levels side by side -- a level of 270x480 cannot fill the GPU on
-// its own -- and two reduce and combine.
+// holds every sample. The coarse levels are pooled by one small launch and
+// scored side by side by another -- a level of 270x480 cannot fill the GPU on
+// its own -- or in two groups, see ms_levels. Two more launches reduce and
+// combine.
 // --------------------------------------------------------------------------
 
-FA_API int fa_cuda_ms_ssim_workspace(int H, int W, int K, int C_planes,
+FA_API int fa_cuda_ms_ssim_workspace(int dtype, int H, int W, int K, int C_planes,
                                      int n_scales, int64_t* out_pyr_elems,
                                      int* out_max_bpp) {
   if (!out_pyr_elems || !out_max_bpp) return FA_E_ARG;
@@ -2521,7 +2579,7 @@ FA_API int fa_cuda_ms_ssim_workspace(int H, int W, int K, int C_planes,
   MsLevel lv[MS_MAX_SCALES];
   long pf = 0;
   int mb = 0;
-  const int rc = ms_levels(H, W, K, n_scales, C_planes, lv, &pf, &mb);
+  const int rc = ms_levels(dtype, H, W, K, n_scales, C_planes, lv, &pf, &mb);
   if (rc != FA_OK) return rc;
   *out_pyr_elems = pf;
   *out_max_bpp = mb;
@@ -2546,7 +2604,7 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
   MsLevel lv[MS_MAX_SCALES];
   long pf = 0;
   int mb = 0;
-  const int rc = ms_levels(H, W, K, n_scales, planes, lv, &pf, &mb);
+  const int rc = ms_levels(dtype, H, W, K, n_scales, planes, lv, &pf, &mb);
   if (rc != FA_OK) return rc;
   if (mb > max_bpp || (pf > 0 && !pyr)) return FA_E_ARG;
   const bool fixed = dtype == FA_U8;
@@ -2579,15 +2637,16 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
                                               const_cast<void*>(fl[1].y), st);
   })
   if (r != FA_OK) return r;
-  const int used0 = fl[0].gx * fl[0].gy * planes;
+  int used = fl[0].gx * fl[0].gy * planes;
 
-  if (n_scales > 1) {
-    for (int i = 1; i + 1 < n_scales; i += 3) {
+  for (int g = 1, end; g < n_scales; g = end) {   // levels [g, end) go together
+    end = g == 1 && n_scales > 3 && lv[3].off == 0 ? 3 : n_scales;
+    for (int i = std::max(1, g - 1); i + 1 < end; i += 3) {
       PyrArgs p{};
       p.src = fl[i].x;
       p.H = fl[i].H;
       p.W = fl[i].W;
-      p.levels = std::min(3, n_scales - 1 - i);
+      p.levels = std::min(3, end - 1 - i);
       for (int k = 0; k < p.levels; ++k) p.dst[k] = const_cast<void*>(fl[i + 1 + k].x);
       p.RH = (p.H / 2 + 3) / 4;
       p.RW = (p.W / 2 + 3) / 4;
@@ -2597,15 +2656,20 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
       else       pyr_kernel<float><<<blocks, 256, 0, st>>>(p);
       FA_LAUNCH_CHECK();
     }
-    fwd_grid(fl + 1, n_scales - 1, K, planes, nsm);
+    fwd_grid(fl + g, end - g, K, planes, nsm);
     constexpr int NL = MS_MAX_SCALES - 1;
-    r = fixed ? fwd_launch<unsigned short, FWD_PYR, NL>(K, fl + 1, n_scales - 1, planes, win,
-                                                        sh, C1, C2, partial + used0, nullptr,
+    r = fixed ? fwd_launch<unsigned short, FWD_PYR, NL>(K, fl + g, end - g, planes, win, sh,
+                                                        C1, C2, partial + used, nullptr,
                                                         nullptr, nullptr, nullptr, st)
-              : fwd_launch<float, FWD_PYR, NL>(K, fl + 1, n_scales - 1, planes, win, sh, C1,
-                                               C2, partial + used0, nullptr, nullptr, nullptr,
+              : fwd_launch<float, FWD_PYR, NL>(K, fl + g, end - g, planes, win, sh, C1, C2,
+                                               partial + used, nullptr, nullptr, nullptr,
                                                nullptr, st);
     if (r != FA_OK) return r;
+    const int from = used;
+    for (int i = g; i < end; ++i) {
+      used += fl[i].gx * fl[i].gy * planes;
+      fl[i].first += from;
+    }
   }
 
   MsSums ms{};
@@ -2614,7 +2678,7 @@ FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,
   ms.cs_all = cs_all;
   ms.n = n_scales;
   for (int i = 0; i < n_scales; ++i) {
-    ms.lv[i].first = (i ? used0 : 0) + fl[i].first;
+    ms.lv[i].first = fl[i].first;
     ms.lv[i].bpp = fl[i].gx * fl[i].gy;
     ms.lv[i].npix = static_cast<double>(fl[i].H - K + 1) * (fl[i].W - K + 1);
   }
@@ -2958,8 +3022,9 @@ FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,
   // see the kernel: everything in units of T, when T is a sane number
   const bool scale = Tc >= 1e-12 && Tc <= 1e30;
   const double t = scale ? Tc : 1.0, u = downsample ? 1.0 / 12.0 : 1.0 / 3.0;
-  const float k2 = static_cast<float>(u * u / t), ev = static_cast<float>(eps / t);
-  const float Tv = scale ? 1.0f : static_cast<float>(Tc);
+  const GmsdConst k{static_cast<float>(u * u / t), static_cast<float>(eps / t),
+                    scale ? 1.0f : static_cast<float>(Tc)};
+  const GmsdConst plain{static_cast<float>(u * u), static_cast<float>(eps), static_cast<float>(Tc)};
 
   FA_DISPATCH(dtype, {
     const scalar_t* xs = static_cast<const scalar_t*>(x);
@@ -2969,10 +3034,10 @@ FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,
                       reinterpret_cast<uintptr_t>(y) % (n * sizeof(scalar_t)) == 0;
     if (downsample) {
       gmsd_kernel<scalar_t, true><<<gx * gy * planes, GTHR, 0, st>>>(
-          xs, ys, psum, psumsq, H, W, Hd, Wd, k2, ev, Tv, gx, gy, wide);
+          xs, ys, psum, psumsq, H, W, Hd, Wd, k, plain, gx, gy, wide);
     } else {
       gmsd_kernel<scalar_t, false><<<gx * gy * planes, GTHR, 0, st>>>(
-          xs, ys, psum, psumsq, H, W, Hd, Wd, k2, ev, Tv, gx, gy, wide);
+          xs, ys, psum, psumsq, H, W, Hd, Wd, k, plain, gx, gy, wide);
     }
   })
   FA_LAUNCH_CHECK();

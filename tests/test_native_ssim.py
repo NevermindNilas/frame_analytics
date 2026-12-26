@@ -88,6 +88,61 @@ def test_ms_ssim_other_pyramids(device, scales, dtype):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [U8, F32])
+def test_deep_pyramid(device, dtype):
+    """Small, and large enough for its levels to share memory on CUDA."""
+    for shape in ((2, 1, 389, 520), (2, 1, 1031, 1100)):
+        x, y, L = pair(shape, dtype, device)
+        for n in (5, 8):
+            kw = dict(weights=[1 / n] * n, win_size=3, sigma=0.8)
+            close(fa.ms_ssim(x, y, data_range=L, **kw), ref(fa.ms_ssim, x, y, L, **kw), 3e-7)
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="needs CUDA")
+def test_ms_ssim_memory():
+    """Two float32 levels at a time: not the whole pyramid."""
+    x, y, _ = pair((1, 3, 1080, 1920), F32, "cuda")
+    fa.ms_ssim(x, y, data_range=1.0)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    fa.ms_ssim(x, y, data_range=1.0)
+    assert torch.cuda.max_memory_allocated() - before < 15.0 * 2 ** 20
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("v", [1e12, 1e16])
+def test_samples_far_outside_the_range(device, v):
+    """The products of the SSIM denominator overflow float32."""
+    x, y, _ = pair((2, 1, 200, 211), F32, device)
+    x[1, 0, 77, 100] = v
+    for fn in (fa.ssim, fa.ms_ssim):
+        close(fn(x, y, data_range=1.0, reduction="none"), ref(fn, x, y, 1.0, reduction="none"), 3e-6)
+    m = fa.ssim(x, y, data_range=1.0, return_map=True)
+    close(m, ref(fa.ssim, x, y, 1.0, return_map=True), 2e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nan_reaches_the_score(device):
+    x, y, _ = pair((3, 1, 180, 190), F32, device)
+    x[1, 0, 90, 91] = float("nan")
+    for fn in (fa.ssim, fa.ms_ssim):
+        assert fn(x, y, data_range=1.0, reduction="none").isnan().tolist() == [False, True, False]
+        assert fn(x, y, data_range=1.0).isnan()
+
+
+def test_constant_images_on_cpu():
+    """The taps are added small ones first, which -ffast-math must not undo:
+    then a constant stays that constant and its variance 0."""
+    err = []
+    for a in (0, 1, 16, 37, 64, 100, 128, 180, 235, 254, 255):
+        for b in (0, 37, 128, 200, 255):
+            x, y = (torch.full((1, 1, 33, 33), v, dtype=U8) for v in (a, b))
+            err.append(abs(float(fa.ssim(x, y, data_range=255.0)) - float(ref(fa.ssim, x, y, 255.0))))
+    assert sorted(err)[len(err) * 3 // 4] < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", [U8, F16, BF16, F32])
 def test_identical_images_score_exactly_one(device, dtype):
     for shape in ((1, 3, 181, 239), (2, 1, 192, 256)):

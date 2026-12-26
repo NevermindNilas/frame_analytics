@@ -82,9 +82,9 @@ FA_API int fa_cpu_abi_version(void);
 // to decide whether the AVX2 sibling may be used instead.
 FA_API int fa_cpu_has_avx2(void);
 
-// The task pool is created on first use.  Call this before then (the loader
-// does, with torch.get_num_threads()); afterwards it is a no-op.  Returns the
-// pool size actually in effect, counting the calling thread.
+// Resizes the task pool, or sets the size it is created with on first use; a
+// call that is running keeps the threads it has.  Returns the pool size in
+// effect, counting the calling thread.
 FA_API int fa_cpu_set_num_threads(int n);
 FA_API int fa_cpu_num_threads(void);
 
@@ -251,7 +251,7 @@ FA_API int fa_cuda_blur_same(const float* src, float* dst, int planes, int H,
 // cs_all are [n_scales, N*C] doubles of scratch. win: host floats. weights:
 // n_scales *device* doubles. out_per_image (N) and out_total (1) may each be
 // null.
-FA_API int fa_cuda_ms_ssim_workspace(int H, int W, int K, int C_planes,
+FA_API int fa_cuda_ms_ssim_workspace(int dtype, int H, int W, int K, int C_planes,
                                      int n_scales, int64_t* out_pyr_elems,
                                      int* out_max_bpp);
 FA_API int fa_cuda_ms_ssim(const void* x, const void* y, int dtype,

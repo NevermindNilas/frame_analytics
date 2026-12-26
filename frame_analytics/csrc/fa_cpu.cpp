@@ -25,6 +25,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -171,9 +172,14 @@ class TaskPool {
     // a new worker starts from the current generation: from zero it would take
     // the last finished job for one it has yet to join
     const uint64_t seen = job_.load(std::memory_order_relaxed) >> kJobBits;
-    for (int i = static_cast<int>(workers_.size()); i < n; ++i)
-      workers_.emplace_back([this, i, seen] { worker(i, seen); });
-    use_.store(n, std::memory_order_relaxed);
+    int have = static_cast<int>(workers_.size());
+    try {
+      for (; have < n; ++have)
+        workers_.emplace_back([this, i = have, seen] { worker(i, seen); });
+    } catch (const std::system_error&) {
+      // no more threads to be had (a container's pid limit): work with these
+    }
+    use_.store(std::min(n, have), std::memory_order_relaxed);
   }
 
   void run(int64_t ntasks, const std::function<void(int64_t)>& fn) {
@@ -314,11 +320,16 @@ static std::mutex* g_pool_mu = new std::mutex;   // guards building it
 #if !defined(_WIN32)
 // fork() copies the pool but not its threads: a job in the child would wait for
 // them forever (a DataLoader worker after the parent has scored something).
-// The child drops the copy, whose locks may be held, and builds its own.
+// The child drops the copy, whose locks may be held, and builds its own. Hooked
+// when the library loads, so that no fork can fall between lock and hook.
 static void forget_pool_in_child() {
   g_pool.store(nullptr, std::memory_order_relaxed);
   g_pool_mu = new std::mutex;
 }
+struct ForkHook {
+  ForkHook() { pthread_atfork(nullptr, nullptr, forget_pool_in_child); }
+};
+static const ForkHook g_fork_hook;
 #endif
 
 // Deliberately leaked: joining worker threads during static destruction races
@@ -329,10 +340,6 @@ static TaskPool& pool() {
   std::lock_guard<std::mutex> lk(*g_pool_mu);
   p = g_pool.load(std::memory_order_relaxed);
   if (!p) {
-#if !defined(_WIN32)
-    static const int hooked = pthread_atfork(nullptr, nullptr, forget_pool_in_child);
-    (void)hooked;
-#endif
     int n = g_nthreads.load(std::memory_order_relaxed);
     if (n <= 0) n = static_cast<int>(std::thread::hardware_concurrency());
     p = new TaskPool(std::max(1, n));
@@ -747,6 +754,7 @@ constexpr int SUM_CS = 2;
 struct SsimConst {
   const float* win;
   bool symmetric;
+  bool unbounded;   // samples may be of any size (float32, bfloat16)
   float shift, C1, C2;
 };
 
@@ -777,18 +785,53 @@ static void ssim_products(const T* FA_RESTRICT x, const T* FA_RESTRICT y,
 template <int KW>
 static constexpr int tap_order(int j) { return j & 1 ? KW - 1 - j / 2 : j / 2; }
 
-template <int KW>
-static void ssim_horiz(const float* FA_RESTRICT raw, const int stride,
+// Code between FA_ORDERED_BEGIN and FA_ORDERED_END adds in the order written:
+// -ffast-math lets a compiler regroup, which would undo tap_order here. Each
+// function also takes FA_ORDERED (gcc) and opens with FA_ORDERED_BODY (clang).
+#if defined(__clang__)
+#define FA_ORDERED
+#define FA_ORDERED_BODY _Pragma("clang fp reassociate(off)")
+#define FA_ORDERED_BEGIN
+#define FA_ORDERED_END
+#elif defined(__GNUC__)
+#define FA_ORDERED __attribute__((optimize("no-associative-math")))
+#define FA_ORDERED_BODY
+#define FA_ORDERED_BEGIN
+#define FA_ORDERED_END
+#elif defined(_MSC_VER)
+#define FA_ORDERED
+#define FA_ORDERED_BODY
+#define FA_ORDERED_BEGIN __pragma(float_control(precise, on, push))
+#define FA_ORDERED_END __pragma(float_control(pop))
+#else
+#define FA_ORDERED
+#define FA_ORDERED_BODY
+#define FA_ORDERED_BEGIN
+#define FA_ORDERED_END
+#endif
+
+// SYM: equal taps share a multiplication.
+FA_ORDERED_BEGIN
+template <int KW, bool SYM>
+FA_ORDERED static void ssim_horiz(const float* FA_RESTRICT raw, const int stride,
                        float* FA_RESTRICT dst, const int cols,
                        const float* FA_RESTRICT win) {
+  FA_ORDERED_BODY
   float w[KW];
   for (int j = 0; j < KW; ++j) w[j] = win[j];
   for (int p = 0; p < SSIM_PLANES; ++p) {
     const float* FA_RESTRICT src = raw + static_cast<size_t>(p) * stride;
     float* FA_RESTRICT d = dst + static_cast<size_t>(p) * cols;
     for (int c = 0; c < cols; ++c) {
-      float a = w[0] * src[c];
-      for (int j = 1; j < KW; ++j) a += w[tap_order<KW>(j)] * src[c + tap_order<KW>(j)];
+      float a;
+      if (SYM && KW > 2) {
+        a = w[0] * (src[c] + src[c + KW - 1]);
+        for (int j = 1; j < KW / 2; ++j) a += w[j] * (src[c + j] + src[c + KW - 1 - j]);
+        if (KW & 1) a += w[KW / 2] * src[c + KW / 2];
+      } else {
+        a = w[0] * src[c];
+        for (int j = 1; j < KW; ++j) a += w[tap_order<KW>(j)] * src[c + tap_order<KW>(j)];
+      }
       d[c] = a;
     }
   }
@@ -800,27 +843,49 @@ static void ssim_horiz(const float* FA_RESTRICT raw, const int stride,
 //     sigma_xx + sigma_yy     = 2 sigma_xy + E[(x-y)^2] - (mu_x - mu_y)^2
 //
 // which is cheaper than forming them separately, does not cancel, and scores
-// identical images exactly 1.
-template <int KW, int MODE>
-static void ssim_vert(const float* const* FA_RESTRICT rows, const int cols,
-                      const float* FA_RESTRICT win, const float shift,
-                      const float C1, const float C2, float* FA_RESTRICT vs,
-                      float* FA_RESTRICT vcs) {
+// identical images exactly 1. WIDE: see overflowed().
+template <int KW, int MODE, bool WIDE, bool SYM>
+FA_ORDERED static void ssim_vert(const float* const* FA_RESTRICT rows, const int cols,
+                                 const float* FA_RESTRICT win, const float shift,
+                                 const float C1, const float C2, float* FA_RESTRICT vs,
+                                 float* FA_RESTRICT vcs) {
+  FA_ORDERED_BODY
   float w[KW];
   for (int j = 0; j < KW; ++j) w[j] = win[j];
   const float* FA_RESTRICT r[KW];
   for (int j = 0; j < KW; ++j) r[j] = rows[j];
   for (int c = 0; c < cols; ++c) {
-    float b0 = w[0] * r[0][c];
-    float b1 = w[0] * r[0][cols + c];
-    float b2 = w[0] * r[0][2 * cols + c];
-    float b3 = w[0] * r[0][3 * cols + c];
-    for (int i = 1; i < KW; ++i) {
-      const int j = tap_order<KW>(i);
-      b0 += w[j] * r[j][c];
-      b1 += w[j] * r[j][cols + c];
-      b2 += w[j] * r[j][2 * cols + c];
-      b3 += w[j] * r[j][3 * cols + c];
+    float b0, b1, b2, b3;
+    if (SYM && KW > 2) {
+      b0 = w[0] * (r[0][c] + r[KW - 1][c]);
+      b1 = w[0] * (r[0][cols + c] + r[KW - 1][cols + c]);
+      b2 = w[0] * (r[0][2 * cols + c] + r[KW - 1][2 * cols + c]);
+      b3 = w[0] * (r[0][3 * cols + c] + r[KW - 1][3 * cols + c]);
+      for (int j = 1; j < KW / 2; ++j) {
+        b0 += w[j] * (r[j][c] + r[KW - 1 - j][c]);
+        b1 += w[j] * (r[j][cols + c] + r[KW - 1 - j][cols + c]);
+        b2 += w[j] * (r[j][2 * cols + c] + r[KW - 1 - j][2 * cols + c]);
+        b3 += w[j] * (r[j][3 * cols + c] + r[KW - 1 - j][3 * cols + c]);
+      }
+      if (KW & 1) {
+        constexpr int j = KW / 2;
+        b0 += w[j] * r[j][c];
+        b1 += w[j] * r[j][cols + c];
+        b2 += w[j] * r[j][2 * cols + c];
+        b3 += w[j] * r[j][3 * cols + c];
+      }
+    } else {
+      b0 = w[0] * r[0][c];
+      b1 = w[0] * r[0][cols + c];
+      b2 = w[0] * r[0][2 * cols + c];
+      b3 = w[0] * r[0][3 * cols + c];
+      for (int i = 1; i < KW; ++i) {
+        const int j = tap_order<KW>(i);
+        b0 += w[j] * r[j][c];
+        b1 += w[j] * r[j][cols + c];
+        b2 += w[j] * r[j][2 * cols + c];
+        b3 += w[j] * r[j][3 * cols + c];
+      }
     }
     const float du = b0 - b1;
     const float A2 = 2.0f * (b2 - b0 * b1) + C2;
@@ -828,10 +893,23 @@ static void ssim_vert(const float* const* FA_RESTRICT rows, const int cols,
     if (MODE != SUM_CS) {
       const float A1 = 2.0f * (b0 + shift) * (b1 + shift) + C1;
       const float B1 = A1 + du * du;
-      vs[c] = (A1 * A2) / (B1 * B2);
+      vs[c] = WIDE ? (A1 / B1) * (A2 / B2) : (A1 * A2) / (B1 * B2);
     }
     if (MODE != SUM_SSIM) vcs[c] = A2 / B2;
   }
+}
+FA_ORDERED_END
+
+// Samples 1e9 times the data range overflow B1 * B2, which leaves a 0 or a NaN
+// in a row of SSIM values. (Read as bits: -ffast-math knows no NaN.)
+static bool overflowed(const float* v, int n) {
+  uint32_t top = 0;
+  for (int c = 0; c < n; ++c) {
+    uint32_t u;
+    std::memcpy(&u, v + c, sizeof(u));
+    top = std::max(top, (u << 1) - 1u);
+  }
+  return top >= 0xFF000000u;
 }
 
 static double sum_row(const float* v, int n) {
@@ -874,9 +952,10 @@ inline void ssim_products<uint8_t>(const uint8_t* FA_RESTRICT x,
 }
 
 // The folded passes, small outer taps first: the sum then rounds at full size
-// only once, and a constant stays that constant. `cols` is a multiple of 8. A ring row holds its planes
-// interleaved, eight columns of each in turn, so the vertical pass needs one
-// pointer per row and those fit in registers. `raw` planes are `stride` apart.
+// only once, and a constant stays that constant. `cols` is a multiple of 8. A
+// ring row holds its planes interleaved, eight columns of each in turn, so the
+// vertical pass needs one pointer per row and those fit in registers. `raw`
+// planes are RAW_STRIDE apart.
 template <int KW>
 static inline __m256 ssim_htap(const float* s, const __m256* w) {
   constexpr int HALF = KW / 2;
@@ -913,7 +992,7 @@ static inline __m256 ssim_vtap(const float* const* r, const size_t o, const __m2
   return (KW & 1) ? _mm256_fmadd_ps(w[HALF], _mm256_load_ps(r[HALF] + o + 8 * P), a) : a;
 }
 
-template <int KW, int MODE>
+template <int KW, int MODE, bool WIDE>
 static void ssim_vert_fold(const float* const* rows, const int cols,
                            const float* win, const float shift, const float C1,
                            const float C2, float* vs, float* vcs) {
@@ -939,7 +1018,8 @@ static void ssim_vert_fold(const float* const* rows, const int cols,
       const __m256 mx = _mm256_add_ps(b0, sh), my = _mm256_add_ps(b1, sh);
       const __m256 A1 = _mm256_fmadd_ps(_mm256_add_ps(mx, mx), my, c1);
       const __m256 B1 = _mm256_fmadd_ps(du, du, A1);
-      _mm256_store_ps(out, _mm256_div_ps(_mm256_mul_ps(A1, A2), _mm256_mul_ps(B1, B2)));
+      _mm256_store_ps(out, WIDE ? _mm256_mul_ps(_mm256_div_ps(A1, B1), _mm256_div_ps(A2, B2))
+                                : _mm256_div_ps(_mm256_mul_ps(A1, A2), _mm256_mul_ps(B1, B2)));
     }
     if (MODE == SUM_CS) _mm256_store_ps(out, _mm256_div_ps(A2, B2));
     if (MODE == SUM_BOTH) _mm256_store_ps(vcs + o / 4, _mm256_div_ps(A2, B2));
@@ -964,31 +1044,21 @@ static double sum_row_avx2(const float* v, int n) {
 //
 // -ffast-math licenses the compiler to reassociate that sum into
 // (a+b)+(c+d) when it vectorises this loop -- which it does, and which is up
-// to an ulp away from ATen's. Exactness against the Python path is the point
-// of this function, so reassociation is switched off for it alone, in each
-// compiler's own dialect. (GCC will not inline it into a caller built with
-// different options; it is called once per row, so that costs nothing.)
-#if defined(_MSC_VER) && !defined(__clang__)
-#pragma float_control(precise, on, push)
-#endif
+// to an ulp away from ATen's. (GCC will not inline an FA_ORDERED function into
+// a caller built with different options; it is called once per row, so that
+// costs nothing.)
+FA_ORDERED_BEGIN
 template <typename T>
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("no-associative-math")))
-#endif
-static void pool2_row(const T* FA_RESTRICT r0, const T* FA_RESTRICT r1,
-                      float* FA_RESTRICT dst, const int n) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
+FA_ORDERED static void pool2_row(const T* FA_RESTRICT r0, const T* FA_RESTRICT r1,
+                                 float* FA_RESTRICT dst, const int n) {
+  FA_ORDERED_BODY
   for (int i = 0; i < n; ++i) {
     dst[i] = (((static_cast<float>(r0[2 * i]) + static_cast<float>(r0[2 * i + 1])) +
                static_cast<float>(r1[2 * i])) +
               static_cast<float>(r1[2 * i + 1])) / 4.0f;
   }
 }
-#if defined(_MSC_VER) && !defined(__clang__)
-#pragma float_control(pop)
-#endif
+FA_ORDERED_END
 
 #if defined(FA_AVX2)
 template <>   // integer sums, so exact in any order
@@ -1072,8 +1142,21 @@ static void ssim_tile(const RowSrc& src, const int row0, const int rows,
     float* dst = ring + static_cast<size_t>(i % KW) * ring_row;
 #if defined(FA_AVX2)
     if (k.symmetric) return ssim_horiz_fold<KW>(raw, dst, cols8, k.win);
+#else
+    if (k.symmetric) return ssim_horiz<KW, true>(raw, stride, dst, cols8, k.win);
 #endif
-    ssim_horiz<KW>(raw, stride, dst, cols8, k.win);
+    ssim_horiz<KW, false>(raw, stride, dst, cols8, k.win);
+  };
+  auto vert = [&](const float* const* r, auto wide) {
+    constexpr bool WIDE = decltype(wide)::value;
+#if defined(FA_AVX2)
+    if (k.symmetric)
+      return ssim_vert_fold<KW, MODE, WIDE>(r, cols8, k.win, k.shift, k.C1, k.C2, vs, vcs);
+#else
+    if (k.symmetric)
+      return ssim_vert<KW, MODE, WIDE, true>(r, cols8, k.win, k.shift, k.C1, k.C2, vs, vcs);
+#endif
+    ssim_vert<KW, MODE, WIDE, false>(r, cols8, k.win, k.shift, k.C1, k.C2, vs, vcs);
   };
   for (int i = 0; i < KW - 1; ++i) horiz(i);
   double s = 0.0, cs = 0.0;
@@ -1081,18 +1164,15 @@ static void ssim_tile(const RowSrc& src, const int row0, const int rows,
     horiz(o + KW - 1);
     const float* r[KW];
     for (int j = 0; j < KW; ++j) r[j] = ring + static_cast<size_t>((o + j) % KW) * ring_row;
+    vert(r, std::false_type{});
+    if (MODE != SUM_CS && k.unbounded && overflowed(vs, cols)) vert(r, std::true_type{});
 #if defined(FA_AVX2)
-    if (k.symmetric) {
-      ssim_vert_fold<KW, MODE>(r, cols8, k.win, k.shift, k.C1, k.C2, vs, vcs);
-      if (MODE != SUM_CS) s += sum_row_avx2(vs, cols);
-      if (MODE != SUM_SSIM) cs += sum_row_avx2(vcs, cols);
-    } else
+    if (MODE != SUM_CS) s += sum_row_avx2(vs, cols);
+    if (MODE != SUM_SSIM) cs += sum_row_avx2(vcs, cols);
+#else
+    if (MODE != SUM_CS) s += sum_row(vs, cols);
+    if (MODE != SUM_SSIM) cs += sum_row(vcs, cols);
 #endif
-    {
-      ssim_vert<KW, MODE>(r, cols8, k.win, k.shift, k.C1, k.C2, vs, vcs);
-      if (MODE != SUM_CS) s += sum_row(vs, cols);
-      if (MODE != SUM_SSIM) cs += sum_row(vcs, cols);
-    }
     if (map) std::memcpy(map + static_cast<int64_t>(o) * map_stride, vs, sizeof(float) * cols);
   }
   if (MODE != SUM_CS) *sum_s += s;
@@ -1161,8 +1241,9 @@ static int ssim_impl(const void* x, const void* y, int dtype, int N, int C,
   const int Hout = H - K + 1, Wout = W - K + 1;
   if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
   const int planes = N * C;
-  const SsimConst k{win, is_symmetric(win, K), static_cast<float>(shift),
-                    static_cast<float>(C1), static_cast<float>(C2)};
+  const SsimConst k{win, is_symmetric(win, K), dtype == FA_F32 || dtype == FA_BF16,
+                    static_cast<float>(shift), static_cast<float>(C1),
+                    static_cast<float>(C2)};
 
   const Cut cut = cut_plane(planes, Hout, Wout, 1);
   std::vector<Task> tasks;
@@ -1269,8 +1350,9 @@ static int ms_ssim_means(const void* x, const void* y, int dtype, int planes,
     if (lv[l].H < K || lv[l].W < K) return FA_E_SHAPE;
     if (l >= 2) total += static_cast<int64_t>(planes) * lv[l].H * lv[l].W;
   }
-  const SsimConst k{win, is_symmetric(win, K), static_cast<float>(shift),
-                    static_cast<float>(C1), static_cast<float>(C2)};
+  const SsimConst k{win, is_symmetric(win, K), dtype == FA_F32 || dtype == FA_BF16,
+                    static_cast<float>(shift), static_cast<float>(C1),
+                    static_cast<float>(C2)};
   // not a std::vector: it would write every page once just to clear it
   std::unique_ptr<float[]> pyr(total ? new float[2 * static_cast<size_t>(total)] : nullptr);
 
@@ -1359,15 +1441,25 @@ static int ms_ssim_means(const void* x, const void* y, int dtype, int planes,
 // the similarity map and its first two moments, with nothing full-resolution
 // written out. Three downsampled rows are enough state to produce one output
 // row, so the whole thing runs out of a 3-row ring in L1.
+//
+// The map is q = (2 g1 g2 + T) / (g1^2 + g2^2 + T). With s the squared gradient
+// magnitude (plus eps), the tiles form its distance from 1,
+//
+//     1 - q = (s1 + s2 - 2 sqrt(s1 s2)) / (s1 + s2 + T),
+//
+// which takes one root instead of two and has the same deviation. It is also
+// exactly 0 for equal patches however -ffast-math groups the sums, as
+// sqrt(s * s) is s.
 // -------------------------------------------------------------------------
 
 // q does not change when gradients are divided by sqrt(T) and eps by T, and T
 // becomes 1. Then only gradients 1e9 times the data range can overflow the
-// product of two squares.
+// product of two squares; fa_cpu_gmsd scores such a tile again with a root each,
+// and in the original units.
 struct GmsdConst {
   float unit, eps, T;
-  GmsdConst(double Tc, double e) {
-    const bool scale = Tc >= 1e-12 && Tc <= 1e30;
+  GmsdConst(double Tc, double e, bool scale) {
+    scale = scale && Tc >= 1e-12 && Tc <= 1e30;
     unit = scale ? static_cast<float>(1.0 / std::sqrt(Tc)) : 1.0f;
     eps = static_cast<float>(scale ? e / Tc : e);
     T = scale ? 1.0f : static_cast<float>(Tc);
@@ -1422,20 +1514,11 @@ static void gmsd_load_row_plain(const T* FA_RESTRICT xr, const T* FA_RESTRICT yr
   }
 }
 
-// One row of the similarity map. Regrouping s1 + s2 + T would cost equal patches
-// their exact 1, so it is switched off here as it is for pool2_row.
-#if defined(_MSC_VER) && !defined(__clang__)
-#pragma float_control(precise, on, push)
-#endif
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("no-associative-math", "no-math-errno", "no-trapping-math")))
-#endif
-static void gmsd_q_row(const float* const* FA_RESTRICT x, const float* const* FA_RESTRICT y,
-                       float* FA_RESTRICT q, const int cols, const float unit,
-                       const float eps, const float T) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
+// One row of 1 - q. WIDE: with a root each.
+template <bool WIDE>
+static void gmsd_row(const float* const* FA_RESTRICT x, const float* const* FA_RESTRICT y,
+                     float* FA_RESTRICT e, const int cols, const float unit,
+                     const float eps, const float T) {
   const float* FA_RESTRICT x0 = x[0];
   const float* FA_RESTRICT x1 = x[1];
   const float* FA_RESTRICT x2 = x[2];
@@ -1449,15 +1532,16 @@ static void gmsd_q_row(const float* const* FA_RESTRICT x, const float* const* FA
     const float by = ((y0[c] - y2[c]) + (y0[c + 1] - y2[c + 1]) + (y0[c + 2] - y2[c + 2])) * unit;
     const float s1 = (ax * ax + ay * ay) + eps;
     const float s2 = (bx * bx + by * by) + eps;
-    // sqrtf: GCC cannot inline std::sqrt into a function with its own options
-    q[c] = (2.0f * sqrtf(s1 * s2) + T) / ((s1 + s2) + T);
+    if (WIDE) {
+      const float d = std::sqrt(s1) - std::sqrt(s2);
+      e[c] = d * d / (s1 + s2 + T);
+    } else {
+      e[c] = (s1 + s2 - 2.0f * std::sqrt(s1 * s2)) / (s1 + s2 + T);
+    }
   }
 }
-#if defined(_MSC_VER) && !defined(__clang__)
-#pragma float_control(pop)
-#endif
 
-template <typename T, bool DOWN>
+template <typename T, bool DOWN, bool WIDE>
 static void gmsd_tile(const T* xp, const T* yp, int H, int W,
                       const GmsdConst& k, const Task& t,
                       double* out_sum, double* out_sumsq) {
@@ -1467,7 +1551,7 @@ static void gmsd_tile(const T* xp, const T* yp, int H, int W,
 
   float* bx = ssim_scratch(7 * static_cast<size_t>(span));
   float* by = bx + 3 * static_cast<size_t>(span);
-  float* q = by + 3 * static_cast<size_t>(span);
+  float* e = by + 3 * static_cast<size_t>(span);
 
   auto load_row = [&](int dr) {
     float* FA_RESTRICT dx = bx + static_cast<size_t>(dr % 3) * span;
@@ -1495,9 +1579,9 @@ static void gmsd_tile(const T* xp, const T* yp, int H, int W,
       rx[j] = bx + static_cast<size_t>((t.row0 + o + j) % 3) * span;
       ry[j] = by + static_cast<size_t>((t.row0 + o + j) % 3) * span;
     }
-    gmsd_q_row(rx, ry, q, cols, k.unit / 3.0f, k.eps, k.T);
+    gmsd_row<WIDE>(rx, ry, e, cols, k.unit / 3.0f, k.eps, k.T);
     for (int c = 0; c < cols; ++c) {
-      const double v = q[c];
+      const double v = e[c];
       sum += v;
       sumsq += v * v;
     }
@@ -1507,18 +1591,13 @@ static void gmsd_tile(const T* xp, const T* yp, int H, int W,
 }
 
 #if defined(FA_AVX2)
-// The AVX2 tiles. With s the squared gradient magnitude (plus eps),
-//
-//     q = (2 sqrt(s1 s2) + T) / (s1 + s2 + T)
-//
-// takes one root instead of two, and sqrt(s * s) is s, so equal patches still
-// give exactly 1.
+// The AVX2 tiles.
 struct GmsdSums {
-  __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
-  __m256d q0 = _mm256_setzero_pd(), q1 = _mm256_setzero_pd();
-  void add(__m256 q) {
-    const __m256d l = _mm256_cvtps_pd(_mm256_castps256_ps128(q));
-    const __m256d u = _mm256_cvtps_pd(_mm256_extractf128_ps(q, 1));
+  __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();   // sum(1 - q)
+  __m256d q0 = _mm256_setzero_pd(), q1 = _mm256_setzero_pd();   // of its square
+  void add(__m256 e) {
+    const __m256d l = _mm256_cvtps_pd(_mm256_castps256_ps128(e));
+    const __m256d u = _mm256_cvtps_pd(_mm256_extractf128_ps(e, 1));
     s0 = _mm256_add_pd(s0, l);
     s1 = _mm256_add_pd(s1, u);
     q0 = _mm256_fmadd_pd(l, l, q0);
@@ -1531,10 +1610,9 @@ struct GmsdSums {
   }
 };
 
-static inline __m256 gmsd_q(__m256 s1, __m256 s2, __m256 T) {   // T: the scaled one
-  const __m256 r = _mm256_sqrt_ps(_mm256_mul_ps(s1, s2));
-  return _mm256_div_ps(_mm256_fmadd_ps(_mm256_set1_ps(2.0f), r, T),
-                       _mm256_add_ps(_mm256_add_ps(s1, s2), T));
+static inline __m256 gmsd_e(__m256 s1, __m256 s2, __m256 T) {   // T: the scaled one
+  const __m256 r = _mm256_sqrt_ps(_mm256_mul_ps(s1, s2)), s = _mm256_add_ps(s1, s2);
+  return _mm256_div_ps(_mm256_fnmadd_ps(_mm256_set1_ps(2.0f), r, s), _mm256_add_ps(s, T));
 }
 
 // Rows are padded so that whole vectors may run past the tile: by the two
@@ -1610,10 +1688,10 @@ static void gmsd_tile_u8(const uint8_t* xp, const uint8_t* yp, int H, int W,
         g[im][1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(hi, hi)), k2, ep);
       }
       for (int h = 0; h < 2; ++h) {
-        __m256 q = gmsd_q(g[0][h], g[1][h], T);
+        __m256 e = gmsd_e(g[0][h], g[1][h], T);
         if (c == last)
-          q = _mm256_and_ps(q, _mm256_load_ps(reinterpret_cast<const float*>(m[h])));
-        acc.add(q);
+          e = _mm256_and_ps(e, _mm256_load_ps(reinterpret_cast<const float*>(m[h])));
+        acc.add(e);
       }
     }
   }
@@ -1662,9 +1740,9 @@ static void gmsd_tile_f32(const T* xp, const T* yp, int H, int W,
         const __m256 dy = _mm256_add_ps(_mm256_add_ps(u, v), _mm256_sub_ps(at(ia, 1), at(ic, 1)));
         g[im] = _mm256_fmadd_ps(_mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy)), k2, ep);
       }
-      __m256 q = gmsd_q(g[0], g[1], Tv);
-      if (c == last) q = _mm256_and_ps(q, _mm256_load_ps(reinterpret_cast<const float*>(m)));
-      acc.add(q);
+      __m256 e = gmsd_e(g[0], g[1], Tv);
+      if (c == last) e = _mm256_and_ps(e, _mm256_load_ps(reinterpret_cast<const float*>(m)));
+      acc.add(e);
     }
   }
   *out_sum = GmsdSums::fold(acc.s0, acc.s1);
@@ -1682,7 +1760,14 @@ static void gmsd_any(const T* xp, const T* yp, int H, int W, const GmsdConst& k,
     return gmsd_tile_f32<T, DOWN>(xp, yp, H, W, k, t, s, sq);
   }
 #endif
-  gmsd_tile<T, DOWN>(xp, yp, H, W, k, t, s, sq);
+  gmsd_tile<T, DOWN, false>(xp, yp, H, W, k, t, s, sq);
+}
+
+// std::isfinite is always true under -ffast-math.
+static bool finite_at(const double* p) {
+  uint64_t u;
+  std::memcpy(&u, p, sizeof(u));
+  return (u >> 52 & 0x7FF) != 0x7FF;
 }
 
 // -------------------------------------------------------------------------
@@ -1957,7 +2042,7 @@ FA_API int fa_cpu_gmsd(const void* x, const void* y, int dtype,
   if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
   const int planes = N * C;
 
-  const GmsdConst k(Tc, eps);
+  const GmsdConst k(Tc, eps, true), plain(Tc, eps, false);
   // Whole rows where they fit: that is what the prefetchers follow. Then
   // about ten strips per thread, none under ~4000 samples.
   const int64_t strips = static_cast<int64_t>(planes) * ((Wout + GMSD_COLS - 1) / GMSD_COLS);
@@ -1982,24 +2067,27 @@ FA_API int fa_cpu_gmsd(const void* x, const void* y, int dtype,
         gmsd_any<scalar_t, false>(xp, yp, H, W, k, tasks[i], &sums[i], &sumsq[i]);
       }
     });
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      if (finite_at(&sumsq[i])) continue;
+      if (downsample) {
+        gmsd_tile<scalar_t, true, true>(xp, yp, H, W, plain, tasks[i], &sums[i], &sumsq[i]);
+      } else {
+        gmsd_tile<scalar_t, false, true>(xp, yp, H, W, plain, tasks[i], &sums[i], &sumsq[i]);
+      }
+    }
   })
 
-  for (int i = 0; i < N; ++i) { out_mean[i] = 0.0; out_std[i] = 0.0; }
+  std::vector<double> e(N, 0.0), e2(N, 0.0);
   for (size_t i = 0; i < tasks.size(); ++i) {
-    const int img = tasks[i].plane / C;
-    out_mean[img] += sums[i];
-    out_std[img] += sumsq[i];
+    e[tasks[i].plane / C] += sums[i];
+    e2[tasks[i].plane / C] += sumsq[i];
   }
-  // Work with e = sum(1 - q). Equal images have e = 0 and sum(q^2) = N, so they
-  // score exactly 0 and 1 however the divisions round: -ffast-math turns them
-  // into products with 1/N, and N * (1/N) need not be 1.
   const double npix = static_cast<double>(Hout) * Wout * C;
   for (int i = 0; i < N; ++i) {
-    const double e = npix - out_mean[i];
-    const double m = 1.0 - e / npix;
-    const double var = ((out_std[i] - npix) + 2.0 * e) / npix - (e / npix) * (e / npix);
-    out_mean[i] = m;
-    out_std[i] = std::sqrt(var > 0.0 ? var : 0.0);
+    const double m = e[i] / npix, var = e2[i] / npix - m * m;
+    out_mean[i] = 1.0 - m;
+    // the maximum would turn a NaN into the score of equal images
+    out_std[i] = finite_at(&e2[i]) ? std::sqrt(var > 0.0 ? var : 0.0) : e2[i];
   }
   return FA_OK;
 }

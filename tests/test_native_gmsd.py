@@ -94,6 +94,31 @@ def test_extreme_ranges(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_non_finite_image_scores_nan(device, bad):
+    """It used to score 0, as if the images were equal."""
+    x, y, _ = pair((3, 1, 70, 90), F32, device)
+    x[1, 0, 33, 41] = bad
+    for fn in (fa.gmsd, fa.gms):
+        for down in (True, False):
+            v = fn(x, y, downsample=down, reduction="none")
+            assert v.isnan().tolist() == [False, True, False]
+            assert fn(x, y, downsample=down).isnan()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_samples_far_outside_the_range(device):
+    """The product of two squared gradients overflows float32."""
+    x, y, _ = pair((3, 1, 70, 90), F32, device)
+    x[1, 0, 33, 41] = 1e19
+    y[2, 0, 10, 11] = x[2, 0, 10, 11] = 1e12
+    for down in (True, False):
+        for red in ("mean", "none"):
+            check(fa.gms, x, y, 1.0, 1e-7, downsample=down, reduction=red)
+            check(fa.gmsd, x, y, 1.0, 3e-7, downsample=down, reduction=red)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_float64_gradient_and_small_input(device):
     x, y, L = pair((1, 3, 48, 57), F32, device)
     want = fa.gms(x.cpu().double(), y.cpu().double(), data_range=L)

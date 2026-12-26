@@ -114,6 +114,40 @@ def test_views_and_reporting_options(device, dtype):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_infinite_and_nan_samples(device):
+    """An infinite error is infinite, not NaN, and stays in its own image."""
+    x, y = pair((4, 1, 40, 50), F32, device)
+    x[1, 0, 7, 9], y[2, 0, 7, 9] = float("inf"), float("nan")
+    for fn in (fa.mse, fa.l1, fa.charbonnier, fa.huber):
+        v = fn(x, y, reduction="none")
+        assert v.isinf().tolist() == [False, True, False, False]
+        assert v.isnan().tolist() == [False, False, True, False]
+        assert float(fn(x[:2], y[:2])) == math.inf
+    assert float(fa.psnr(x[1:2], y[1:2], data_range=1.0)) == -math.inf
+    rgb, other = pair((1, 3, 40, 50), F32, device)
+    rgb[0, 1, 5, 5] = float("inf")
+    assert float(fa.mse(rgb, other, luma="bt601")) == math.inf
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_out_dtype(device):
+    x, y = pair((2, 3, 20, 30), F32, device)
+    for fn in (fa.mse, fa.psnr, fa.l1, fa.charbonnier, fa.huber):
+        for a, b in ((x, y), (x[..., 1:], y[..., 1:])):      # and a view
+            for dt in (F32, torch.float64):
+                assert fn(a, b, out_dtype=dt).dtype == dt
+                assert fn(a, b, out_dtype=dt, reduction="none").dtype == dt
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_empty_batch_is_quiet(device, monkeypatch):
+    monkeypatch.setattr(backend, "_warn_once", lambda exc: pytest.fail(repr(exc)))
+    x = torch.zeros(0, 3, 32, 32, device=device)
+    for fn in (fa.mse, fa.psnr, fa.l1, fa.ssim):
+        assert fn(x, x).isnan()
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_gradients_still_flow(device):
     x, y = pair((1, 3, 33, 37), F32, device)
     for fn in (fa.mse, fa.l1, fa.charbonnier, fa.huber):

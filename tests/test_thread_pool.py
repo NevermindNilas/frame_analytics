@@ -66,17 +66,32 @@ def test_resizing_under_load():
 
 
 _FORK = """
-import os, sys, torch, warnings
+import os, signal, sys, threading, torch, warnings
 warnings.simplefilter("ignore")
 import frame_analytics as fa
 torch.set_num_threads(4)
 x = torch.rand(1, 3, 300, 400); y = (x + 0.02).clamp(0, 1)
 f = [lambda: float(fa.ssim(x, y, data_range=1.0)), lambda: float(fa.ms_gmsd(x, y, data_range=1.0))]
 want = [g() for g in f]
-pid = os.fork()
-if pid == 0:
-    os._exit(0 if [g() for g in f] == want else 3)
-sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+def forked(again):
+    pid = os.fork()
+    if pid:
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    signal.alarm(20)
+    ok = [g() for g in f] == want and not (again and forked(False))
+    os._exit(0 if ok else 3)
+bad = forked(True)
+stop = threading.Event()
+def score():
+    while not stop.is_set():
+        f[0]()
+t = threading.Thread(target=score)
+t.start()
+for i in range(20):              # at any point of a job of another thread
+    bad = bad or forked(i % 5 == 0)
+stop.set()
+t.join()
+sys.exit(bad)
 """
 
 
