@@ -144,6 +144,14 @@ def check(metric, device, slack, atol, verbose):
         em = abs(float(mean) - float(new.double().mean()))
         ident = bool(((same.double() - same_ref.double()).abs() <= 1e-7).all()
                      or torch.equal(same.double(), same_ref.double()))
+        if not ident:
+            # the float32 PyTorch path may itself round away from the exact
+            # score of identical images; hitting the float64 one is as good
+            with warnings.catch_warnings(), torch.no_grad(), nat.disabled():
+                warnings.simplefilter("ignore")
+                same64 = (fn(x.double(), x.double(), **k64) if dt != "u8" or "dtype" not in params
+                          else fn(x, x.clone(), **k64))
+            ident = bool(((same.double() - same64.double()).abs() <= 1e-7).all())
         good = (finite and ident and new.shape == r64.shape and new.dtype == r32.dtype
                 and not em > 1e-6 * max(1.0, abs(float(mean))))
         ok &= good
