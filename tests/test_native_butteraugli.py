@@ -137,6 +137,15 @@ def test_nan_reaches_the_score(dev, native):
     assert fa.butteraugli(x, y).isnan() and fa.butteraugli(x, y, pnorm=3).isnan()
 
 
+@pytest.mark.parametrize("dev", DEVICES)
+def test_far_out_of_range(dev, native):
+    x, y = (t / 255.0 for t in pair(1, 64, 80, dev))
+    y[0, 1, 30, 40] = 1000.0
+    close(fa.butteraugli(x, y), truth(x, y))
+    norm = fa.butteraugli(x, y, pnorm=3)      # its 12th powers may leave float32
+    assert norm.isinf() or abs(norm / truth(x, y, pnorm=3) - 1) < 3e-5
+
+
 def test_baseline_isa_agrees(monkeypatch):
     """The library built without AVX2 computes the same score."""
     core = backend.load()

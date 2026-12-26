@@ -103,14 +103,14 @@ void map_row(const float* const* ring, const float* x1, const float* x2, int w, 
     const vf e1 = vabs(t1);
     const vf den2 = vf(1.0f) + e1;
     const vf inv = vf(1.0f) / (den * den2);       // one division for two quotients
-    vf d = vmax(fmadd(q, num, sd - q) * (den2 * inv), vf(0.0f));
+    vf d = vmax(vf(0.0f), fmadd(q, num, sd - q) * (den2 * inv));      // in this order NaN stays
     vf e = (vabs(t2) - e1) * (den * inv);
     if (i + VL > w) {
       const vf m = first_n(w - i);
       d = mask_and(m, d);
       e = mask_and(m, e);
     }
-    const vf up = vmax(e, vf(0.0f)), dn = vmax(vf(0.0f) - e, vf(0.0f));
+    const vf up = vmax(vf(0.0f), e), dn = vmax(vf(0.0f), vf(0.0f) - e);
     const vf d2 = d * d, u2 = up * up, n2 = dn * dn;
     a0 += d;
     a1 = fmadd(d2, d2, a1);
@@ -329,7 +329,7 @@ int run(const void* x, const void* y, int dtype, int N, int H, int W, int64_t sn
       }
     s *= 0.9562382616834844;
     s = 2.326765642916932 * s - 0.020884521182843837 * s * s + 6.248496625763138e-05 * s * s * s;
-    out[n] = s > 0.0 ? 100.0 - 10.0 * std::pow(s, 0.6276336467831387) : 100.0;
+    out[n] = s <= 0.0 ? 100.0 : 100.0 - 10.0 * std::pow(s, 0.6276336467831387);
   }
   return FA_OK;
 }

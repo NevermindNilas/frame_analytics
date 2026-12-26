@@ -40,10 +40,10 @@ struct Level {
   int tile_h;
   int cols, blocks;   // tiles per row, per image
   int first;          // index of its first tile within an image
-  long off;           // of the linear planes, in floats
+  int64_t off;           // of the linear planes, in floats
   double inv_px;      // 1 / (h * w)
-  __host__ __device__ long at(int n, int img, int c, int y, int x) const {
-    return off + (((static_cast<long>(n) * 2 + img) * 3 + c) * h + y) * ws + x;
+  __host__ __device__ int64_t at(int n, int img, int c, int y, int x) const {
+    return off + (((static_cast<int64_t>(n) * 2 + img) * 3 + c) * h + y) * ws + x;
   }
 };
 
@@ -121,7 +121,7 @@ __global__ __launch_bounds__(NT) void scale_kernel(const T* __restrict__ x, cons
   const int x0 = (b % L.cols) * TW, y0 = (b / L.cols) * L.tile_h;
   const int rows_in = min(L.tile_h, H - y0) + 2 * R;
   const bool down = SCALE0 && p.scales > 1;
-  const long sy = SCALE0 ? sh.sh : L.ws, sc = SCALE0 ? sh.sc : static_cast<long>(H) * L.ws;
+  const int64_t sy = SCALE0 ? sh.sh : L.ws, sc = SCALE0 ? sh.sc : static_cast<int64_t>(H) * L.ws;
   const T* const px[2] = {SCALE0 ? x + sh.at(n, 0, 0, 0) : x + L.at(n, 0, 0, 0, 0),
                           SCALE0 ? y + sh.at(n, 0, 0, 0) : x + L.at(n, 1, 0, 0, 0)};
 
@@ -154,7 +154,7 @@ __global__ __launch_bounds__(NT) void scale_kernel(const T* __restrict__ x, cons
       // the blur sees zeros there
       const bool in_x = ix + 1 < W, in_y = iy + 1 < H;
       const int dx = in_x ? 1 : 0;
-      const long dy = in_y ? sy : 0;
+      const int64_t dy = in_y ? sy : 0;
       const bool keep = down && iy >= y0 && iy < y0 + L.tile_h && ix >= x0 && ix < x0 + TW;
       float v[2][4][3];
       if (pairs && in_x) {
@@ -284,11 +284,11 @@ __global__ __launch_bounds__(NT) void scale_kernel(const T* __restrict__ x, cons
   }
 
   // one row per value, so that the lanes that add it up read neighbours
-  float2* o = partial + (n * 18L + ch * 6) * p.blocks + L.first + b;
+  float2* o = partial + (n * int64_t(18) + ch * 6) * p.blocks + L.first + b;
 #pragma unroll
   for (int i = 0; i < 6; ++i) {
     const FF t = warp_sum(FF{a[i], 0.0f});
-    if (lane == 0) o[static_cast<long>(i) * p.blocks] = make_float2(t.hi, t.lo);
+    if (lane == 0) o[static_cast<int64_t>(i) * p.blocks] = make_float2(t.hi, t.lo);
   }
 }
 
@@ -316,15 +316,15 @@ __global__ void pyramid_kernel(Plan p, float* __restrict__ lin) {
       const int x1 = min(2 * (bx + rx) + 1, a.w - 1) - 2 * bx;
       float v;
       if (k == 2) {
-        const float* q = src + static_cast<long>(2 * by) * a.ws + 2 * bx;
-        v = 0.25f * ((q[static_cast<long>(y0) * a.ws + x0] + q[static_cast<long>(y0) * a.ws + x1]) +
-                     (q[static_cast<long>(y1) * a.ws + x0] + q[static_cast<long>(y1) * a.ws + x1]));
+        const float* q = src + static_cast<int64_t>(2 * by) * a.ws + 2 * bx;
+        v = 0.25f * ((q[static_cast<int64_t>(y0) * a.ws + x0] + q[static_cast<int64_t>(y0) * a.ws + x1]) +
+                     (q[static_cast<int64_t>(y1) * a.ws + x0] + q[static_cast<int64_t>(y1) * a.ws + x1]));
       } else {
         v = 0.25f * ((t[y0 * 2 * side + x0] + t[y0 * 2 * side + x1]) +
                      (t[y1 * 2 * side + x0] + t[y1 * 2 * side + x1]));
       }
       keep[i] = v;
-      dst[static_cast<long>(by + ry) * b.ws + bx + rx] = v;
+      dst[static_cast<int64_t>(by + ry) * b.ws + bx + rx] = v;
     }
     __syncthreads();
 #pragma unroll
@@ -336,7 +336,7 @@ __global__ void pyramid_kernel(Plan p, float* __restrict__ lin) {
 
 // Rows per tile: tall enough to make the 2R halo rows cheap, short enough for
 // at least `want` tiles. G * i - 2R of them, so no staged group is wasted.
-static int tile_rows(long cols, int h, int want) {
+static int tile_rows(int64_t cols, int h, int want) {
   int t = 6 * G - 2 * R;
   while (t > 2 * G - 2 * R && cols * div_up(h, t) < want) t -= G;
   return t;
@@ -359,7 +359,7 @@ __global__ void combine_kernel(const float2* __restrict__ partial, Plan p, Weigh
   __shared__ float2 sum[108];
   __shared__ double smem[32];
   const int tid = threadIdx.x, i = tid >> 5, lane = tid & 31;
-  const float2* q = partial + (blockIdx.x * 18L + i) * p.blocks;
+  const float2* q = partial + (blockIdx.x * int64_t(18) + i) * p.blocks;
   // The loads of a batch go out together; the warp barrier keeps the compiler
   // from interleaving them with the sums, which would serialise them. (The loop
   // must stay uniform across the warp for it.)
@@ -397,7 +397,7 @@ __global__ void combine_kernel(const float2* __restrict__ partial, Plan p, Weigh
     const double s = v[0] * 0.9562382616834844;
     const double c = 2.326765642916932 * s - 0.020884521182843837 * s * s +
                      6.248496625763138e-05 * s * s * s;
-    out[blockIdx.x] = c > 0.0 ? 100.0 - 10.0 * pow(c, 0.6276336467831387) : 100.0;
+    out[blockIdx.x] = c <= 0.0 ? 100.0 : 100.0 - 10.0 * pow(c, 0.6276336467831387);      // NaN stays
   }
 }
 
@@ -418,7 +418,7 @@ FA_API int fa_iqa_cuda_ssimulacra2(const void* x, const void* y, int dtype, int 
   using namespace fa::iqa;
   if (N < 1 || N > 10000 || H < 8 || W < 8) return FA_E_SHAPE;
   Plan p{};
-  long nf = 0;
+  int64_t nf = 0;
   for (int k = 0, h = H, w = W; k < NS; ++k) {
     if (k) {
       if (h < 8 || w < 8) break;      // upstream tests the scale above
@@ -432,15 +432,15 @@ FA_API int fa_iqa_cuda_ssimulacra2(const void* x, const void* y, int dtype, int 
     L.inv_px = 1.0 / (static_cast<double>(h) * w);
     L.cols = div_up(w, TW);
     // three tiles per SM at scale 0, two over all the levels of the second launch
-    L.tile_h = tile_rows(N * static_cast<long>(L.cols), h, k ? 168 >> (2 * k - 2) : 240);
+    L.tile_h = tile_rows(N * static_cast<int64_t>(L.cols), h, k ? 168 >> (2 * k - 2) : 240);
     L.blocks = L.cols * div_up(h, L.tile_h);
     L.first = p.blocks;
     p.blocks += L.blocks;
     L.off = nf;
-    if (k) nf += 6L * N * h * L.ws;
+    if (k) nf += int64_t(6) * N * h * L.ws;
     p.scales = k + 1;
   }
-  const long np = 18L * N * p.blocks;
+  const int64_t np = int64_t(18) * N * p.blocks;
   if (!work) {
     if (!work_bytes) return FA_E_ARG;
     *work_bytes = np * 8 + nf * 4;

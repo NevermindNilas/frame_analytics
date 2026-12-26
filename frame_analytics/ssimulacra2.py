@@ -748,7 +748,7 @@ def ssimulacra2(
          + 6.248496625763138e-05 * s * s * s)
     # s <= 0 means the weighted error landed at or below zero, i.e. a perfect
     # match; the power law is undefined there and upstream returns 100 flat.
-    score = torch.where(s > 0.0,
-                        100.0 - 10.0 * s.clamp_min(0.0).pow(0.6276336467831387),
-                        torch.full_like(s, 100.0))
+    # (NaN fails the test, so that a broken frame does not score as a perfect one.)
+    score = torch.where(s <= 0.0, torch.full_like(s, 100.0),
+                        100.0 - 10.0 * s.clamp_min(0.0).pow(0.6276336467831387))
     return score if reduction == "none" else score.mean()

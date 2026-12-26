@@ -83,8 +83,8 @@ struct Size { int h, w, ws; };
 
 // q-th plane, row y, of an (N, P, h, ws) stack
 template <typename P>
-__device__ __forceinline__ long row_at(const P& p, int plane, int y) {
-  return (static_cast<long>(plane) * p.h + y) * p.ws;
+__device__ __forceinline__ int64_t row_at(const P& p, int plane, int y) {
+  return (static_cast<int64_t>(plane) * p.h + y) * p.ws;
 }
 
 __device__ __forceinline__ float sqrt_approx(float x) {      // 2^-23 relative (PTX ISA)
@@ -165,7 +165,7 @@ __device__ __forceinline__ float2 light2(const T* f, const Plan& p, const float*
                                       : Eotf<T, false>::pair(f, p.inv_l, lut);
 }
 template <typename T>
-__device__ __forceinline__ float light(const T* f, long i, const Plan& p, const float* lut) {
+__device__ __forceinline__ float light(const T* f, int64_t i, const Plan& p, const float* lut) {
   return !is_u8<T>::value && p.linear ? Eotf<T, true>::get(f, i, p.inv_l, lut)
                                       : Eotf<T, false>::get(f, i, p.inv_l, lut);
 }
@@ -351,14 +351,14 @@ __global__ __launch_bounds__(low_columns<TW>() * 64) void low_kernel(
             const float gy = edge ? p.lf.gain(min(oy + j, p.h - 1), p.h) : 1.0f;
             const float a = out[0][j] * gx[0] * gy, b = out[1][j] * gx[1] * gy;
             if (j < left)
-              *reinterpret_cast<float2*>(dst + j * static_cast<long>(p.ws)) =
+              *reinterpret_cast<float2*>(dst + j * static_cast<int64_t>(p.ws)) =
                   make_float2(old[0][j] - a, old[1][j] - b);
             if (pl >= 2) {
               const float w = p.wdc[pl - 2];
               *reinterpret_cast<float2*>(s.d[pl - 2][j] + col) = make_float2(w * (a * a), w * (b * b));
             }
           }
-          dst += 4 * static_cast<long>(p.ws);
+          dst += 4 * static_cast<int64_t>(p.ws);
         }
       }
     }
@@ -997,7 +997,7 @@ enum { OUT_MAP = 1, OUT_MAX = 2, OUT_NORM = 4 };
 __device__ __forceinline__ void quad(const float* __restrict__ dc, const float* __restrict__ ac,
                                      const float* __restrict__ act, const Size& g, int iy, int ix,
                                      float (&o)[4]) {
-  const long at = static_cast<long>(iy) * g.ws + ix;
+  const int64_t at = static_cast<int64_t>(iy) * g.ws + ix;
   float v[3][12];
 #pragma unroll
   for (int a = 0; a < 3; ++a) {
@@ -1006,7 +1006,7 @@ __device__ __forceinline__ void quad(const float* __restrict__ dc, const float* 
     for (int c = 0; c < 3; ++c) {
       const int q = ix + 4 * c - 4;
       const bool in = r >= 0 && r < g.h && q >= 0 && q < g.ws;
-      float4 t = *reinterpret_cast<const float4*>(in ? act + static_cast<long>(r) * g.ws + q : act);
+      float4 t = *reinterpret_cast<const float4*>(in ? act + static_cast<int64_t>(r) * g.ws + q : act);
       if (!in) t = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
       v[a][4 * c] = t.x; v[a][4 * c + 1] = t.y; v[a][4 * c + 2] = t.z; v[a][4 * c + 3] = t.w;
     }
@@ -1047,7 +1047,7 @@ __global__ void finish_kernel(const Scale sa, const Scale sb, bool two, float pw
   const int n = blockIdx.z, ix = blockIdx.x * FW + 4 * lane;
   if (two) {
     const Size g = {sb.h, sb.w, sb.ws};
-    const long plane = row_at(g, n, 0);
+    const int64_t plane = row_at(g, n, 0);
     const int q = lane & 15, hx = blockIdx.x * (FW / 2) + 4 * q;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
@@ -1060,7 +1060,7 @@ __global__ void finish_kernel(const Scale sa, const Scale sb, bool two, float pw
     __syncthreads();
   }
   const Size g = {sa.h, sa.w, sa.ws};
-  const long plane = row_at(g, n, 0);
+  const int64_t plane = row_at(g, n, 0);
   float top = 0.0f;
   FF sum[3] = {};
   if (ix < g.w) {
@@ -1075,7 +1075,7 @@ __global__ void finish_kernel(const Scale sa, const Scale sb, bool two, float pw
         for (int c = 0; c < 4; ++c) o[c] = fmaf(0.85f, o[c], 0.5f * (c < 2 ? h.x : h.y));
       }
       if (MODE & OUT_MAP) {
-        float* f = map + (static_cast<long>(n) * g.h + iy) * g.w + ix;
+        float* f = map + (static_cast<int64_t>(n) * g.h + iy) * g.w + ix;
 #pragma unroll
         for (int c = 0; c < 4; ++c)
           if (ix + c < g.w) f[c] = o[c];
@@ -1094,7 +1094,7 @@ __global__ void finish_kernel(const Scale sa, const Scale sb, bool two, float pw
     }
   }
   if (!(MODE & (OUT_MAX | OUT_NORM))) return;
-  partial += (static_cast<long>(n) * blocks + blockIdx.y * gridDim.x + blockIdx.x) * 3;
+  partial += (static_cast<int64_t>(n) * blocks + blockIdx.y * gridDim.x + blockIdx.x) * 3;
   if (MODE & OUT_MAX) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1136,7 +1136,7 @@ __global__ void score_kernel(const float2* __restrict__ partial, int blocks, dou
                              double* __restrict__ out) {
   __shared__ double smem[3 * 32];
   const int tid = threadIdx.x;
-  partial += static_cast<long>(blockIdx.x) * blocks * 3;
+  partial += static_cast<int64_t>(blockIdx.x) * blocks * 3;
   if (pw == 0.0f) {
     float top = 0.0f;
     for (int b = tid; b < blocks; b += blockDim.x) {
@@ -1160,7 +1160,7 @@ __global__ void score_kernel(const float2* __restrict__ partial, int blocks, dou
   double v[3] = {0.0, 0.0, 0.0};
   for (int b = tid; b < blocks; b += blockDim.x)
 #pragma unroll
-    for (int k = 0; k < 3; ++k) v[k] += static_cast<double>(partial[b * 3 + k].x) + partial[b * 3 + k].y;
+    for (int k = 0; k < 3; ++k) v[k] += FF{partial[b * 3 + k].x, partial[b * 3 + k].y}.value();
   block_sum(v, smem);
   if (tid == 0) {
     double t = 0.0;
@@ -1193,13 +1193,13 @@ static Device device_info() {
 
 // Rows per tile: `wide` tiles stand side by side, each costs its rows plus the
 // halo, and the slowest multiprocessor decides.
-static int pick_tile_h(long wide, int h, int sms, int halo) {
+static int pick_tile_h(int64_t wide, int h, int sms, int halo) {
   int best = 0;
-  long cost = 0;
+  int64_t cost = 0;
   for (int k = 1; k <= 64; ++k) {
     const int t = (div_up(h, k) + 3) / 4 * 4;
-    const long blocks = wide * div_up(h, t);
-    const long c = (blocks + sms - 1) / sms * (t + halo);
+    const int64_t blocks = wide * div_up(h, t);
+    const int64_t c = (blocks + sms - 1) / sms * (t + halo);
     if (!best || c < cost) {
       best = t;
       cost = c;
@@ -1213,30 +1213,30 @@ static int pick_tile_h(long wide, int h, int sms, int halo) {
 // the gaps those leave. Tiles at the border are slower than the rest: tall ones
 // have to be worth a tenth more.
 static void pick_tiles(Scale& a, Scale& b, int images, int sms, int halo) {
-  long best = -1;
+  int64_t best = -1;
   int ha = 0, hb = 0;
   for (int i = 1, last = 0; i <= 32; ++i) {
     const int ta = (div_up(a.h, i) + 3) / 4 * 4;
     if (ta == last) continue;
     last = ta;
-    const long xa = ta + halo, na = static_cast<long>(a.cols) * images * div_up(a.h, ta);
-    const long t0 = na / sms * xa, late = na % sms, base = late ? t0 + xa : t0, more = xa / 10;
+    const int64_t xa = ta + halo, na = static_cast<int64_t>(a.cols) * images * div_up(a.h, ta);
+    const int64_t t0 = na / sms * xa, late = na % sms, base = late ? t0 + xa : t0, more = xa / 10;
     if (best >= 0 && base + more >= best) continue;
     for (int j = 1, prev = 0; j <= 32; ++j) {
       const int tb = (div_up(b.h, j) + 3) / 4 * 4;
       if (tb == prev) continue;
       prev = tb;
-      const long xb = tb + halo, nb = static_cast<long>(b.cols) * images * div_up(b.h, tb);
-      long t = base;
+      const int64_t xb = tb + halo, nb = static_cast<int64_t>(b.cols) * images * div_up(b.h, tb);
+      int64_t t = base;
       while (best < 0 || t + more < best) {
-        const long u = (t - t0) / xb, v = late && t >= t0 + xa ? (t - t0 - xa) / xb : 0;
+        const int64_t u = (t - t0) / xb, v = late && t >= t0 + xa ? (t - t0 - xa) / xb : 0;
         if ((sms - late) * u + late * v >= nb) {
           best = t + more;
           ha = ta;
           hb = tb;
           break;
         }
-        const long next = t0 + (u + 1) * xb;
+        const int64_t next = t0 + (u + 1) * xb;
         t = late ? min(next, t0 + xa + (v + 1) * xb) : next;
       }
       if (tb <= 4) break;
@@ -1336,7 +1336,7 @@ template <typename T, int TW>
 static int run_low(const T* x, const T* y, const Shape& sh, bool pairs, Plan p, const float* lut,
                    const Scale& to, float* half, const Shape& hs, int sms, int device, cudaStream_t st) {
   const int cols = div_up(p.w, TW);
-  p.tile_h = pick_tile_h(static_cast<long>(cols) * sh.n, p.h, sms, 2 * R_LF + 12);
+  p.tile_h = pick_tile_h(static_cast<int64_t>(cols) * sh.n, p.h, sms, 2 * R_LF + 12);
   FA_LAUNCH_BIG(sizeof(LowShared<TW>), dim3(cols, div_up(p.h, p.tile_h), sh.n),
                 low_columns<TW>() * 64, st, low_kernel<T, TW>)(
       x, y, sh, pairs, p, lut, const_cast<float*>(to.rest), const_cast<float*>(to.dc), half, hs);
@@ -1352,7 +1352,7 @@ static int run_bands(const Plan& p, Scale a, Scale b, int images, int sms, int d
   if (b.h) {
     pick_tiles(a, b, images, sms, 48);
   } else {
-    a.tile_h = pick_tile_h(static_cast<long>(a.cols) * images, a.h, sms, 48);
+    a.tile_h = pick_tile_h(static_cast<int64_t>(a.cols) * images, a.h, sms, 48);
     a.tiles = div_up(a.h, a.tile_h);
   }
   const int na = a.cols * a.tiles * images, nb = b.cols * b.tiles * images;
@@ -1382,17 +1382,17 @@ FA_API int fa_iqa_cuda_butteraugli(const void* x, const void* y, int dtype, int 
   const bool two = min(H, W) >= 15;
   const Plan full = make_plan(H, W, inv_l, linear != 0, intensity, asym, xmul);
   const Plan half = make_plan((H + 1) / 2, (W + 1) / 2, 1.0, true, intensity, asym, xmul);
-  const long plane = static_cast<long>(H) * full.ws;
-  const long hplane = two ? static_cast<long>(half.h) * half.ws : 0;
+  const int64_t plane = static_cast<int64_t>(H) * full.ws;
+  const int64_t hplane = two ? static_cast<int64_t>(half.h) * half.ws : 0;
   // as many images at a time as make up about a 1080p frame
-  const int chunk = static_cast<int>(min(static_cast<long>(N), max(1L, (1L << 21) / plane)));
+  const int chunk = static_cast<int>(min(static_cast<int64_t>(N), max(int64_t(1), (int64_t(1) << 21) / plane)));
   const int fb = div_up(W, FW) * div_up(H, FH);
-  const long np = want_map ? 0 : 3L * N * fb;
+  const int64_t np = want_map ? 0 : int64_t(3) * N * fb;
   // Per image and scale: the residuals of the low band (5 planes), dc, ac, act.
   // The half-size input is gone before ac and act come, and sits in their place.
   // Margins, for loads that reach out of the planes (below there are dc, ac, act).
-  const long planes = 8 * (plane + hplane);
-  const long front = static_cast<long>(OUT_ROWS) * full.ws + OUT_FLOATS, margins = front + OUT_FLOATS;
+  const int64_t planes = 8 * (plane + hplane);
+  const int64_t front = static_cast<int64_t>(OUT_ROWS) * full.ws + OUT_FLOATS, margins = front + OUT_FLOATS;
   if (!work) {
     if (!work_bytes) return FA_E_ARG;
     *work_bytes = 8 * np + 4 * (margins + planes * chunk);
@@ -1408,7 +1408,7 @@ FA_API int fa_iqa_cuda_butteraugli(const void* x, const void* y, int dtype, int 
   const float* table = static_cast<const float*>(lut);
   float* const f = static_cast<float*>(work) + front;
   float2* partial = reinterpret_cast<float2*>(f + planes * chunk + OUT_FLOATS);
-  const auto scale = [&](const Plan& p, float* at, long size) {
+  const auto scale = [&](const Plan& p, float* at, int64_t size) {
     size *= chunk;
     return Scale{at, at + 5 * size, at + 6 * size, at + 7 * size, p.h, p.w, p.ws, 0, 0, 0};
   };
@@ -1435,10 +1435,10 @@ FA_API int fa_iqa_cuda_butteraugli(const void* x, const void* y, int dtype, int 
                                     : run_bands<28>(full, a, b, m, dev.sms, device, st);
     if (rc != FA_OK) return rc;
     const dim3 grid(div_up(W, FW), div_up(H, FH), m);
-    float2* const sums = partial + 3L * n0 * fb;
+    float2* const sums = partial + int64_t(3) * n0 * fb;
     if (want_map)
       finish_kernel<OUT_MAP><<<grid, 128, 0, st>>>(
-          a, b, two, 0.0f, static_cast<float*>(out) + n0 * static_cast<long>(H) * W, nullptr, fb);
+          a, b, two, 0.0f, static_cast<float*>(out) + n0 * static_cast<int64_t>(H) * W, nullptr, fb);
     else if (pw == 0.0)
       finish_kernel<OUT_MAX><<<grid, 128, 0, st>>>(a, b, two, 0.0f, nullptr, sums, fb);
     else

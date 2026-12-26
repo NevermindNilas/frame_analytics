@@ -104,6 +104,16 @@ def test_batch_crop_and_reductions(dev, native):
     assert c.tolist() == alone
 
 
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("bad", ["nan", "inf"])
+def test_broken_frame_is_not_perfect(dev, bad, native):
+    x, y = (t / 255.0 for t in pair(1, 64, 80, dev))
+    y[0, 1, 30, 40] = float(bad)
+    assert fa.ssimulacra2(x, y).isnan()
+    with _iqa_native.disabled():
+        assert fa.ssimulacra2(x, y).isnan()
+
+
 def test_baseline_isa_agrees(monkeypatch):
     """The library built without AVX2 computes the same score."""
     core = backend.load()

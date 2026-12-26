@@ -93,7 +93,7 @@ struct Eotf {
   __device__ static __forceinline__ float curve(float v, float scale) {
     return LINEAR ? v * scale : srgb_to_linear(v * scale);
   }
-  __device__ static __forceinline__ float get(const T* p, long i, float scale, const float*) {
+  __device__ static __forceinline__ float get(const T* p, int64_t i, float scale, const float*) {
     return curve(ld(p, i), scale);
   }
   __device__ static __forceinline__ float2 pair(const T* p, float scale, const float*) {
@@ -103,7 +103,7 @@ struct Eotf {
 };
 template <>
 struct Eotf<unsigned char, false> {
-  __device__ static __forceinline__ float get(const unsigned char* p, long i, float,
+  __device__ static __forceinline__ float get(const unsigned char* p, int64_t i, float,
                                               const float* lut) {
     return lut[p[i]];
   }
