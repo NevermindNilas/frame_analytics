@@ -56,6 +56,11 @@ def test_batch(calls, device, fn):
     ns.check_batch(calls, fn, (5, 3, 60, 52), device)
 
 
+def test_batch_in_chunks(calls, device):
+    # larger than what the CPU kernel holds at once
+    ns.check_batch(calls, fsim, (3, 3, 256, 250), device)
+
+
 @BOTH
 def test_views(calls, device, fn):
     ns.check_views(calls, fn, device)

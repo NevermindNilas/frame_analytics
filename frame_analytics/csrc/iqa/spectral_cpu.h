@@ -449,6 +449,25 @@ typedef FftOf<vf> Fft;
 typedef FftOf<vd> FftD;
 
 }  // namespace
+// f(first, count) over N image pairs, as many at a time as keep `bytes` of
+// scratch each within a cache's reach (and memory use from growing with N).
+template <class F>
+int in_chunks(int N, size_t bytes, const F& f) {
+  const size_t fit = (size_t(16) << 20) / bytes;
+  const int step = fit < 1 ? 1 : fit < static_cast<size_t>(N) ? static_cast<int>(fit) : N;
+  for (int n = 0; n < N; n += step) {
+    const int rc = f(n, std::min(step, N - n));
+    if (rc != FA_OK) return rc;
+  }
+  return FA_OK;
+}
+
+// Image `n` of a batch with `stride` samples from one to the next.
+inline const void* image_at(const void* p, int dtype, int64_t stride, int n) {
+  const int64_t size = dtype == FA_U8 ? 1 : dtype == FA_F32 ? 4 : 2;
+  return static_cast<const char*>(p) + n * stride * size;
+}
+
 }  // namespace iqa
 }  // namespace fa
 

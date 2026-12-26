@@ -365,8 +365,12 @@ FA_API int fa_iqa_cpu_fsim(const void* x, const void* y, int dtype, int N, int C
   if (N < 1 || H < 1 || W < 1 || f < 1 || f > 256 || (C != 1 && C != 3) || (chroma && C != 3)) return FA_E_SHAPE;
   if (dtype < FA_U8 || dtype > FA_F32) return FA_E_DTYPE;
   if ((W + f - 1) / f > 8000) return FA_E_SHAPE;       // uint16 histogram counts
-  FA_IQA_TRY(return fa::iqa::run(x, y, dtype, N, C, H, W, sn, sc, sh, f, chroma, k, noise, radial,
-                                 spread, out);)
+  using namespace fa::iqa;
+  const size_t px = static_cast<size_t>((H + f - 1) / f) * ((W + f - 1) / f);
+  FA_IQA_TRY(return in_chunks(N, 2 * px * (chroma ? 80 : 70) + 1, [&](int n, int m) {
+    return run(image_at(x, dtype, sn, n), image_at(y, dtype, sn, n), dtype, m, C, H, W, sn, sc, sh, f, chroma,
+               k, noise, radial, spread, out + n);
+  });)
 }
 
 }  // extern "C"

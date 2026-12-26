@@ -480,7 +480,12 @@ FA_API int fa_iqa_cpu_vsi(const void* x, const void* y, int dtype, int N, int C,
   if (!x || !y || !k || !q || !tables || !out) return FA_E_ARG;
   if (N < 1 || H < f || W < f || f < 1 || f > 256 || (C != 1 && C != 3)) return FA_E_SHAPE;
   if (dtype < FA_U8 || dtype > FA_F32) return FA_E_DTYPE;
-  FA_IQA_TRY(return fa::iqa::run(x, y, dtype, N, C, H, W, sn, sc, sh, f, k, q, tables, out);)
+  using namespace fa::iqa;
+  const size_t px = static_cast<size_t>(H / f) * (W / f);
+  FA_IQA_TRY(return in_chunks(N, (size_t(4) << 20) + 24 * px, [&](int n, int m) {
+    return run(image_at(x, dtype, sn, n), image_at(y, dtype, sn, n), dtype, m, C, H, W, sn, sc, sh, f, k, q,
+               tables, out + n);
+  });)
 }
 
 }  // extern "C"
