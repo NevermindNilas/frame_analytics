@@ -1,6 +1,8 @@
 """Multi-scale GMSD (MS-GMSD, Zhang et al. 2017).
 
-Final package module (torch-only). Shared input front end comes from
+Forward-only float32 calls run the fused kernels ``csrc/iqa/ms_gmsd.cu`` /
+``csrc/iqa/ms_gmsd.cpp``; gradients, ``dtype=torch.float64`` and hosts without
+the kernels take the PyTorch path below. Shared input front end comes from
 :mod:`frame_analytics.functional` (:func:`_prep`, :func:`_apply_luma`,
 :func:`_work_dtype`, :func:`_no_autocast`, :func:`_maybe_compile`); no
 local duplicates. ``torch.compile`` uses the shared eager-fallback wrapper;
@@ -200,15 +202,26 @@ def _gmsd_scale(xf: torch.Tensor, yf: torch.Tensor, n: int, T: float,
 # native kernels: csrc/iqa/ms_gmsd.cu, csrc/iqa/ms_gmsd.cpp
 # --------------------------------------------------------------------------- #
 
-def _native(x4, y4, w, wsum, T, eps, downsample):
-    """Per-image MS-GMSD, ``(N,)`` float64."""
-    x4, y4, code, (n, c, h, wd), strides = _iqa_native.pair(x4, y4)
-    out = torch.empty(n, dtype=torch.float64, device=x4.device)
-    weights = (ctypes.c_double * len(w))(*[v / wsum for v in w])
-    args = (x4, y4, code, n, c, h, wd, *strides, T, eps, int(downsample), len(w),
-            ctypes.addressof(weights), out)
+_weights_cache: dict = {}
+
+
+def _host_weights(w: tuple, wsum: float) -> ctypes.Array:
+    """The normalised weights as a cached C array."""
+    a = _weights_cache.get(w)
+    if a is None:
+        if len(_weights_cache) > 4096:
+            _weights_cache.clear()
+        a = _weights_cache[w] = (ctypes.c_double * len(w))(*[v / wsum for v in w])
+    return a
+
+
+def _native(x4, y4, w, wsum, T, eps, downsample, out_shape: tuple) -> torch.Tensor:
+    """Per-image MS-GMSD, float64."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(out_shape, dtype=torch.float64, device=x4.device)
     run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
-    run(x4, "ms_gmsd", "ppi iiii lll ddi i pp", *args)
+    run(x4, "ms_gmsd", "ppi iiii lll ddi i pp", x4, y4, code, *shape, *strides, T, eps,
+        int(downsample), len(w), _host_weights(w, wsum), out)
     return out
 
 
@@ -270,9 +283,10 @@ def ms_gmsd(
             f"(downsample={downsample}); needs at least {3 * div}px on a side")
 
     if _iqa_native.usable(x4, y4, wdt):
+        single = n == 1 and reduction == "mean"
         try:
-            fused = _native(x4, y4, w, wsum, Tv, ev, downsample)
-            return fused if reduction == "none" else fused.mean()
+            fused = _native(x4, y4, w, wsum, Tv, ev, downsample, () if single else (n,))
+            return fused if single or reduction == "none" else fused.mean()
         except _iqa_native.Declined as exc:
             _iqa_native.warn_once("MS-GMSD", exc)
 
