@@ -227,3 +227,43 @@ def test_graph_capture():
     y.copy_(y2)
     graph.replay()
     assert torch.equal(out, fa.iw_ssim(x2, y2, data_range=255.0, reduction="none"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+class TestStreaming:
+    """StreamingMetrics holds IW-SSIM in its graph when, and only when, the
+    CUDA kernel takes the frames."""
+
+    SHAPE = (1, 3, 180, 200)
+
+    @pytest.fixture(autouse=True)
+    def _kernels(self):
+        if not nat.available(torch.zeros(1, device="cuda")):
+            pytest.skip("no kernels")
+
+    @pytest.mark.parametrize("metrics", [("iw_ssim",), ("psnr", "iw_ssim", "vifp", "ssim")])
+    def test_captured(self, metrics):
+        sm = fa.StreamingMetrics(self.SHAPE, metrics=metrics)
+        assert sm.graph_captured
+        for seed in (1, 2, 1):
+            x, y = pair(self.SHAPE, torch.uint8, "cuda", seed=seed, noise=0.02 * seed)
+            got = sm.update(x, y)
+            assert got["iw_ssim"] == float(fa.iw_ssim(x, y, data_range=255.0))
+            if "vifp" in metrics:
+                assert got["vifp"] == float(fa.vifp(x, y, data_range=255.0))
+                assert got["psnr"] == pytest.approx(float(fa.psnr(x, y, data_range=255.0)), abs=1e-4)
+
+    def test_eager_without_kernels(self):
+        x, y = pair(self.SHAPE, torch.uint8, "cuda")
+        with nat.disabled():
+            sm = fa.StreamingMetrics(self.SHAPE, metrics=("iw_ssim", "psnr"))
+            got = sm.update(x, y)
+            assert not sm.graph_captured
+            assert got["iw_ssim"] == pytest.approx(float(fa.iw_ssim(x, y, data_range=255.0)), abs=1e-6)
+
+    def test_eager_for_float64(self):
+        x, y = pair(self.SHAPE, device="cuda")
+        sm = fa.StreamingMetrics(self.SHAPE, metrics=("iw_ssim",), dtype=torch.float64, data_range=1.0)
+        assert not sm.graph_captured
+        assert sm.update(x.double(), y.double())["iw_ssim"] == pytest.approx(
+            float(fa.iw_ssim(x.double(), y.double(), data_range=1.0)), abs=1e-9)
