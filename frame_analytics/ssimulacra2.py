@@ -62,6 +62,7 @@ computes, so it is reproduced here rather than corrected.
 
 from __future__ import annotations
 
+import ctypes
 import math
 from functools import lru_cache
 from typing import Optional, Tuple
@@ -69,6 +70,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from .functional import _maybe_compile, _prep, _separable_conv, _work_dtype
 
 __all__ = ["ssimulacra2", "recursive_gaussian_taps", "SSIMULACRA2_WEIGHTS"]
@@ -550,6 +552,41 @@ def _scale_maps(x1, x2, mu1, mu2, sp, sd, rows):
     return torch.stack([ssim1, ssim4, art1, art4, lost1, lost4], dim=-1)
 
 
+# --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/ssimulacra2.cu, csrc/iqa/ssimulacra2.cpp
+# --------------------------------------------------------------------------- #
+
+_lut_cache: dict = {}
+
+
+@torch.inference_mode(False)  # cached: must stay usable under autograd
+def _linear_lut(data_range: float, device) -> torch.Tensor:
+    """uint8 -> linear light, 256 float32 rounded from float64."""
+    key = (data_range, device)
+    t = _lut_cache.get(key)
+    if t is None:
+        if len(_lut_cache) > 64:
+            _lut_cache.clear()
+        v = torch.arange(256, dtype=torch.float64) / data_range
+        t = _lut_cache[key] = _srgb_to_linear(v).float().to(device)
+    return t
+
+
+_C_TAPS = (ctypes.c_double * 11)(*recursive_gaussian_taps(1.5))
+_C_WEIGHTS = (ctypes.c_double * 108)(*SSIMULACRA2_WEIGHTS)
+
+
+def _native(x4, y4, L):
+    """Per-image scores, ``(N,)`` float64."""
+    x4, y4, code, (n, _, h, w), strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(n, dtype=torch.float64, device=x4.device)
+    lut = _linear_lut(L, x4.device) if x4.dtype is torch.uint8 else None
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "ssimulacra2", "ppi iii lll d pppp", x4, y4, code, n, h, w, *strides, 1.0 / L,
+        lut, ctypes.addressof(_C_TAPS), ctypes.addressof(_C_WEIGHTS), out)
+    return out
+
+
 def ssimulacra2(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -611,6 +648,15 @@ def ssimulacra2(
     if min(x4.shape[-2], x4.shape[-1]) < 8:
         raise ValueError(
             f"SSIMULACRA 2 needs at least 8x8, got {tuple(x4.shape[-2:])}")
+
+    if _iqa_native.usable(x4, y4, wdt):
+        try:
+            score = _native(x4, y4, L)
+            if reduction == "none":
+                return score
+            return score[0] if score.shape[0] == 1 else score.mean()
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("SSIMULACRA 2", exc)
 
     # No .active branch: the eager form of this one is the same expression,
     # and _LazyCompiled already runs it eagerly when compile is off.
