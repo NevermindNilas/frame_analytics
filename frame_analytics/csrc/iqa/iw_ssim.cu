@@ -528,7 +528,7 @@ __device__ __forceinline__ void rotation(float t, double2& z) {
 // times its neighbour: what a sweep leaves is at most the largest `x` times the
 // largest `y` of its rotations. In float64 relative to the two eigenvalues; the
 // float32 pass only prepares.
-constexpr float LEFT = 3e-7f;
+constexpr float LEFT = 3e-6f;
 __device__ __forceinline__ float2 left(float t, float e, float, float, float2) {
   return make_float2(fabsf(t * e), LEFT / 1e-7f);
 }
@@ -580,11 +580,11 @@ __device__ __forceinline__ void jacobi(T* A, T* V, T2* cs, float2* rest, float l
         A[a * N + v] = zj.y * t00 + zj.x * t01;
         A[b * N + u] = zj.x * t10 - zj.y * t11;
         A[b * N + v] = zj.y * t10 + zj.x * t11;
-      } else if (tx < 75) {
+      } else if (tx >= 32 && tx < 82) {              // in warps of their own: float64 issues by the warp
         int a, b;
-        draw(round, (tx - 25) % 5, a, b);
-        const T2 z = cs[(tx - 25) % 5];
-        T* m = V + (tx - 25) / 5 * N;
+        draw(round, (tx - 32) % 5, a, b);
+        const T2 z = cs[(tx - 32) % 5];
+        T* m = V + (tx - 32) / 5 * N;
         const T e = m[a], f = m[b];
         m[a] = z.x * e - z.y * f;
         m[b] = z.y * e + z.x * f;
