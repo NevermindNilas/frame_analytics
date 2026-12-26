@@ -6,16 +6,22 @@ from ``proposals/haarpsi.py``: NTSC RGB->YIQ, 2x2 box-mean subsample,
 weight-only), ``S(a,b,C)`` with ``C=30``, ``(S_I+S_Q)/2`` chroma term, and
 the logistic ``l_a`` / inverse-logit-squared pooling with ``alpha=4.2``
 and float64 accumulation.
+
+Scoring without a gradient in float32 runs the native kernels of
+``csrc/iqa/haarpsi.{cu,cpp}``. The PyTorch code is their reference and serves
+gradients, float64, ``alpha > 24`` and machines without a compiler.
 """
 
 from __future__ import annotations
 
+import ctypes
 import types
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _fn
 from ._metric_utils import depthwise_conv, plane_conv
 
@@ -261,6 +267,48 @@ def _epilogue_rgb(h1x, h1y, h2x, h2y, h3x, h3y,
     return ((torch.log(m / (1.0 - m)) / alpha) ** 2).clamp(0.0, 1.0)
 
 
+# --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/haarpsi.cu, csrc/iqa/haarpsi.cpp
+# --------------------------------------------------------------------------- #
+
+# In float32 the logistic is a constant 1 from alpha = 17 on.
+_NATIVE_MAX_ALPHA = 24.0
+
+
+class _Args(ctypes.Structure):
+    """``FaHaarpsiArgs`` of csrc/iqa/gradient_args.h."""
+    _fields_ = ([(f, ctypes.c_int64) for f in ("sn", "sc", "sh")]
+                + [(f, ctypes.c_double) for f in ("scale", "C", "alpha")]
+                + [(f, ctypes.c_int32) for f in ("dtype", "n", "c", "h", "w", "subsample")])
+
+
+_plans: dict = {}        # (device type, shape, options) -> (_Args, address, scratch bytes)
+
+
+def _native(x4, y4, scale: float, C: float, alpha: float, subsample: bool):
+    """Per-image HaarPSI, ``(N,)`` float64."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    cuda = x4.is_cuda
+    key = (cuda, code, shape, strides, scale, C, alpha, subsample)
+    plan = _plans.get(key)
+    if plan is None:
+        args = _Args(*strides, scale, C, alpha, code, *shape, subsample)
+        size = ctypes.c_int64(0)
+        if cuda:
+            _iqa_native.call(x4, "haarpsi", "pppppp", None, None, ctypes.addressof(args), None,
+                             None, ctypes.addressof(size))
+        if len(_plans) >= 1024:
+            _plans.clear()
+        plan = _plans[key] = (args, ctypes.addressof(args), size.value)
+    out = x4.new_empty(shape[0], dtype=torch.float64)
+    if cuda:
+        _iqa_native.call(x4, "haarpsi", "pppppp", x4, y4, plan[1], out,
+                         x4.new_empty(plan[2], dtype=torch.uint8), None)
+    else:
+        _iqa_native.call(x4, "haarpsi", "pppp", x4, y4, plan[1], out)
+    return out
+
+
 def haarpsi(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -303,6 +351,15 @@ def haarpsi(
             f"image {(h0, w0)} is smaller than the HaarPSI floor {floor}x{floor} "
             f"(subsample={subsample})")
     rgb = c == 3
+
+    if float(alpha) <= _NATIVE_MAX_ALPHA and _iqa_native.usable(x4, y4, wdt):
+        try:
+            per_image = _native(x4, y4, 255.0 / L, float(C), float(alpha), bool(subsample))
+            if reduction == "none":
+                return per_image
+            return per_image.squeeze(0) if per_image.shape[0] == 1 else per_image.mean()
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("HaarPSI", exc)
 
     with _fn._no_autocast(x4):
         house = torch.cat([x4, y4], dim=0).to(wdt) * (255.0 / L)
