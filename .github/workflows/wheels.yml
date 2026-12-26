@@ -40,11 +40,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: Jimver/cuda-toolkit@v0.2.19
-        with:
-          cuda: "12.6.0"
-          method: network
-          sub-packages: '["nvcc", "cudart", "visual_studio_integration"]'
+      # NVIDIA's own archives of exactly what the build needs. The installer
+      # that was here spent four and a half minutes on the same files, most of it
+      # on visual_studio_integration, which only serves MSBuild projects: nvcc
+      # is called directly.
+      - name: Install CUDA toolkit
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          # names and sums from redist/redistrib_12.6.0.json
+          cat > cuda.sha256 <<EOF
+          03282a36fb98c2f227877a62efd04c36b1ab01fb1b676d9edbd0b10179e0a40a  cuda_nvcc-windows-x86_64-12.6.20-archive.zip
+          c66badb16921c4acb7abc38f211d530c2f290bd52c2cbdb5fb12095dc6eab0a9  cuda_cudart-windows-x86_64-12.6.37-archive.zip
+          4fe0460b101887a62fd8ceb1e518926439148c23ec95ef41b694c583031392e9  cuda_cccl-windows-x86_64-12.6.37-archive.zip
+          EOF
+          mkdir cuda
+          while read -r _ zip; do
+            curl -fsS --retry 3 -O "https://developer.download.nvidia.com/compute/cuda/redist/${zip%%-*}/windows-x86_64/$zip"
+          done < cuda.sha256
+          sha256sum -c cuda.sha256
+          for zip in cuda_*.zip; do
+            7z x -bd "$zip" > /dev/null
+            cp -r "${zip%.zip}"/* cuda/
+          done
+          echo "CUDA_HOME=$RUNNER_TEMP\\cuda" >> "$GITHUB_ENV"
       - name: Build wheel
         shell: pwsh
         env:
