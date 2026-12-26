@@ -19,6 +19,9 @@
 #include "vifiw_cuda.h"
 #include "vifiw_taps.h"
 
+#include <cfloat>
+#include <cmath>
+
 namespace fa {
 namespace iqa {
 namespace {
@@ -31,8 +34,6 @@ constexpr int NP = 4;              // doubles per block: num, den, sum(x - y), x
 // slot in the ring.
 constexpr int group_rows(int kw) { return kw; }
 constexpr int min_blocks(int kw) { return kw == 17 ? 3 : kw == 9 ? 5 : kw == 5 ? 6 : 8; }
-
-struct Consts { float inv_sn, e_abs, e_rel; };      // inv_sn: to units where the noise is VIF_NOISE
 
 // Put a row into slot `i` of the register ring and take the vertical taps
 // that end on it. A register index must be static, so there is one copy of
@@ -61,9 +62,43 @@ __device__ __forceinline__ void ring_step(int i, float (&ring)[KW][5], const flo
 #undef FA_SLOT
 }
 
+// One position whose variances are too large for the products in scale_kernel:
+// a power of two f brings D to [1/4, 1/2), and the logarithms of large terms
+// are summed factor by factor.
+__device__ __forceinline__ void far_fit(const float (&m)[5], const VifUnit& k, LogSum& num, LogSum& den) {
+  const float e = fmaf(k.e_rel, m[2], k.e_abs);
+  const float sxx = fmaf(-m[0], m[0], m[2]) * k.scale;
+  const float syy = fmaf(-m[1], m[1], m[3]) * k.scale;
+  const float sxy = fmaf(-m[0], m[1], m[4]) * k.scale;
+  const float D = sxx + e;
+  const float f = __int_as_float(0x7e000000 - (__float_as_int(D) & 0x7f800000));
+  const float d = D * f, g = sxy * f;
+  const float dM = d * fmaf(k.noise, d, fmaxf(fmaf(syy, d, -g * sxy), e * d));
+  const float ggs = g * (g * sxx);
+  const bool mx = !(sxx < e);
+  const float a = mx ? sxx * k.inv_noise : 0.0f;
+  const float b = mx && !(syy < e) && !(sxy < 0.0f) ? ggs / dM : 0.0f;
+  den.renorm();
+  num.renorm();
+  if (a > VIF_BIG) {
+    den.mul(fminf(sxx, FLT_MAX));
+    den.mul(k.inv_noise);
+  } else {
+    den.add(a);
+  }
+  if (b > VIF_BIG) {
+    num.mul(ggs);
+    num.mul(1.0f / dM);
+  } else {
+    num.add(b);
+  }
+  // the squares themselves left float32: the score is NaN
+  if (sxx > FLT_MAX || ggs > FLT_MAX) num.q = NAN;
+}
+
 template <typename T, int KW, bool FIRST, bool DOWN>
 __global__ __launch_bounds__(SCOL, min_blocks(KW)) void scale_kernel(
-    const T* __restrict__ xp, const T* __restrict__ yp, Shape s, int tile_h, Consts k,
+    const T* __restrict__ xp, const T* __restrict__ yp, Shape s, int tile_h, VifConsts k,
     double* __restrict__ partial, float* __restrict__ nx, float* __restrict__ ny, int Hn, int Wn) {
   constexpr int HALO = KW - 1, SW = SCOL + HALO, GR = group_rows(KW);
   constexpr int KD = DOWN ? KW / 2 + 1 : 3, PN = KD / 2 + 1;
@@ -76,13 +111,13 @@ __global__ __launch_bounds__(SCOL, min_blocks(KW)) void scale_kernel(
   const int rows = min(tile_h + HALO, s.h - y0);
   const bool col_ok = x0 + tx + HALO < s.w;
   const bool col_in = x0 + tx < s.w;
-  const long base = s.at(n, c, y0, min(x0 + tx, s.w - 1));
-  const long halo_base = s.at(n, c, y0, min(x0 + SCOL + tx, s.w - 1));
+  const int64_t base = s.at(n, c, y0, min(x0 + tx, s.w - 1));
+  const int64_t halo_base = s.at(n, c, y0, min(x0 + SCOL + tx, s.w - 1));
 
   // prefilter: the even thread of a pair filters x, the odd one y
   const float* dsrc = reinterpret_cast<const float*>(stage) + 2 * (tx & ~1) + (tx & 1);
   const int dcol = (x0 + tx) >> 1;
-  float* dout = ((tx & 1) ? ny : nx) + (static_cast<long>(plane) * Hn + (y0 >> 1)) * Wn + dcol;
+  float* dout = ((tx & 1) ? ny : nx) + (static_cast<int64_t>(plane) * Hn + (y0 >> 1)) * Wn + dcol;
   float pend[PN];
 #pragma unroll
   for (int i = 0; i < PN; ++i) pend[i] = 0.0f;
@@ -100,7 +135,7 @@ __global__ __launch_bounds__(SCOL, min_blocks(KW)) void scale_kernel(
       float a[GR], b[GR];
 #pragma unroll
       for (int i = 0; i < GR; ++i) {
-        const long o = base + min(r0 + i, rows - 1) * s.sh;
+        const int64_t o = base + min(r0 + i, rows - 1) * s.sh;
         a[i] = ld(xp, o);
         b[i] = ld(yp, o);
       }
@@ -118,7 +153,7 @@ __global__ __launch_bounds__(SCOL, min_blocks(KW)) void scale_kernel(
       float a[GR], b[GR];
 #pragma unroll
       for (int i = 0; i < GR; ++i) {
-        const long o = halo_base + min(r0 + i, rows - 1) * s.sh;
+        const int64_t o = halo_base + min(r0 + i, rows - 1) * s.sh;
         a[i] = ld(xp, o);
         b[i] = ld(yp, o);
       }
@@ -170,7 +205,7 @@ __global__ __launch_bounds__(SCOL, min_blocks(KW)) void scale_kernel(
           for (int j = PN - 1; j > 0; --j) pend[j] = fmaf(vif_tap<KD>(2 * j), g, pend[j - 1]);
           pend[0] = vif_tap<KD>(0) * g;
           const int o = (r >> 1) - (PN - 1);
-          if (o >= 0 && 2 * o < tile_h && dcol < Wn) dout[static_cast<long>(o) * Wn] = pend[PN - 1];
+          if (o >= 0 && 2 * o < tile_h && dcol < Wn) dout[static_cast<int64_t>(o) * Wn] = pend[PN - 1];
         }
       }
 
@@ -179,22 +214,24 @@ __global__ __launch_bounds__(SCOL, min_blocks(KW)) void scale_kernel(
       if (r < HALO) continue;
 
       if (col_ok) {
-        const float e = fmaf(k.e_rel, m[2], k.e_abs) * k.inv_sn;
-        const float sxx = fmaf(-m[0], m[0], m[2]) * k.inv_sn;
-        const float syy = fmaf(-m[1], m[1], m[3]) * k.inv_sn;
-        const float sxy = fmaf(-m[0], m[1], m[4]) * k.inv_sn;
-        // g = sxy / D, sv = max(syy - g sxy, e), a = g^2 sxx / (sv + noise),
-        // over one common denominator
-        const float D = sxx + e, s2 = sxy * sxy;
-        const float M = fmaf(VIF_NOISE, D, fmaxf(fmaf(syy, D, -s2), e * D));
-        const float a = __fdividef(s2 * sxx, D * M);
-        const bool mx = !(sxx < e);
-        den.add(mx ? sxx * (1.0f / VIF_NOISE) : 0.0f);
-        num.add(mx && !(syy < e) && !(sxy < 0.0f) ? a : 0.0f);
+        const float e = fmaf(k.low.e_rel, m[2], k.low.e_abs);
+        const float sxx = fmaf(-m[0], m[0], m[2]) * k.low.scale;
+        const float syy = fmaf(-m[1], m[1], m[3]) * k.low.scale;
+        if (fmaxf(sxx, syy) > k.limit) {
+          far_fit(m, k.high, num, den);
+        } else {
+          const float sxy = fmaf(-m[0], m[1], m[4]) * k.low.scale;
+          // g = sxy / D, sv = max(syy - g sxy, e), a = g^2 sxx / (sv + noise),
+          // over one common denominator
+          const float D = sxx + e, s2 = sxy * sxy;
+          const float M = fmaf(k.low.noise, D, fmaxf(fmaf(syy, D, -s2), e * D));
+          const float a = __fdividef(s2 * sxx, D * M);
+          const bool mx = !(sxx < e);                   // NaN counts, as in the definition
+          den.add(mx ? sxx * k.low.inv_noise : 0.0f);
+          num.add(mx && !(syy < e) && !(sxy < 0.0f) ? a : 0.0f);
+        }
       }
-      // four terms below 2^30 fit; larger ones come only from samples far
-      // outside the data range
-      if ((r & 3) == 3 || fmaxf(num.q, den.q) > 0x1p62f) {
+      if ((r & 3) == 3) {
         num.renorm();
         den.renorm();
       }
@@ -206,7 +243,7 @@ __global__ __launch_bounds__(SCOL, min_blocks(KW)) void scale_kernel(
   double v[NP];
   block_sum_ff(acc, smem, v);
   if (tx == 0) {
-    double* o = partial + NP * ((static_cast<long>(plane) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x);
+    double* o = partial + NP * ((static_cast<int64_t>(plane) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x);
 #pragma unroll
     for (int q = 0; q < NP; ++q) o[q] = v[q];
   }
@@ -216,7 +253,7 @@ struct Plan {
   int m, c;
   int h[MAX_SCALES], w[MAX_SCALES], kw[MAX_SCALES];
   int tile_h[MAX_SCALES], blocks[MAX_SCALES];
-  long partial[MAX_SCALES], level[MAX_SCALES];
+  int64_t partial[MAX_SCALES], level[MAX_SCALES];
   double tiny, dc_tol;             // on den / num (log2 units); on |sum(x - y)|
 };
 
@@ -225,7 +262,7 @@ __global__ void combine_kernel(const double* __restrict__ partial, Plan p, doubl
   double v[NP] = {};
   for (int i = 0; i < p.m; ++i) {
     const int cols = p.c * p.blocks[i];
-    const double* q = partial + p.partial[i] + static_cast<long>(NP) * blockIdx.x * cols;
+    const double* q = partial + p.partial[i] + static_cast<int64_t>(NP) * blockIdx.x * cols;
     for (int j = threadIdx.x; j < cols; j += blockDim.x)
 #pragma unroll
       for (int e = 0; e < NP; ++e) v[e] += q[NP * j + e];
@@ -244,7 +281,7 @@ __global__ void combine_kernel(const double* __restrict__ partial, Plan p, doubl
 
 template <typename T, bool FIRST>
 void launch(int kw, bool down, dim3 grid, cudaStream_t st, const T* x, const T* y, const Shape& s,
-            int tile_h, const Consts& k, double* partial, float* nx, float* ny, int Hn, int Wn) {
+            int tile_h, const VifConsts& k, double* partial, float* nx, float* ny, int Hn, int Wn) {
 #define FA_VIF_CASE(KW, DOWN)                                                                 \
   if (kw == KW && down == DOWN)                                                               \
     scale_kernel<T, KW, FIRST, DOWN><<<grid, SCOL, 0, st>>>(x, y, s, tile_h, k, partial, nx, ny, Hn, Wn);
@@ -274,8 +311,8 @@ FA_API int fa_iqa_cuda_vifp(const void* x, const void* y, int dtype, int N, int 
   Plan p{};
   p.m = num_scales;
   p.c = C;
-  const long planes = static_cast<long>(N) * C;
-  long nd = 0, nf = 0;
+  const int64_t planes = static_cast<int64_t>(N) * C;
+  int64_t nd = 0, nf = 0;
   double terms = 0.0;
   int h = H, w = W;
   for (int i = 0; i < p.m; ++i) {
@@ -297,10 +334,10 @@ FA_API int fa_iqa_cuda_vifp(const void* x, const void* y, int dtype, int N, int 
     *work_bytes = nd * 8 + nf * 4;
     return FA_OK;
   }
-  if (!x || !y || !out) return FA_E_ARG;
+  VifConsts k;
+  if (!x || !y || !out || !vif_consts(sn, e_abs, e_rel, k)) return FA_E_ARG;
   p.tiny = 1e-12 * terms;
   p.dc_tol = 1e-6 * L * C * H * W;
-  const Consts k{static_cast<float>(VIF_NOISE / sn), static_cast<float>(e_abs), static_cast<float>(e_rel)};
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   double* partial = static_cast<double*>(work);
@@ -319,7 +356,7 @@ FA_API int fa_iqa_cuda_vifp(const void* x, const void* y, int dtype, int N, int 
                                static_cast<const scalar_t*>(y), s, p.tile_h[0], k, partial, nx, ny, Hn, Wn);
       })
     } else {
-      const long pl = static_cast<long>(p.h[i]) * p.w[i];
+      const int64_t pl = static_cast<int64_t>(p.h[i]) * p.w[i];
       const Shape s{N, C, p.h[i], p.w[i], C * pl, pl, p.w[i]};
       const float* lx = lev + p.level[i];
       launch<float, false>(p.kw[i], down, grid, st, lx, lx + planes * pl, s, p.tile_h[i], k,

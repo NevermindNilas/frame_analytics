@@ -13,14 +13,14 @@
 #include "vifiw_cpu.h"
 #include "vifiw_taps.h"
 
+#include <cfloat>
+
 namespace fa {
 namespace iqa {
 namespace {
 
 constexpr int MAX_SCALES = 4;
 constexpr int M = 2;                 // vectors per filter step
-
-struct Consts { float inv_sn, e_abs, e_rel; };      // inv_sn: to units where the noise is VIF_NOISE
 
 template <int KW> struct Strip { static constexpr int W = KW >= 17 ? 64 : 128; };
 
@@ -48,49 +48,92 @@ const vertical_fn* vertical_table(std::index_sequence<I...>) {
   return t;
 }
 
+// VL positions of which some have variances too large for the products in
+// fit_row: a power of two f brings D to [1/4, 1/2), and the logarithms of large
+// terms are summed factor by factor.
+void far_fit(const float* m, int stride, vf outside, const VifUnit& k, LogSum& num, LogSum& den) {
+  const vf scale(k.scale), zero(0.0f), one(1.0f), big(VIF_BIG), most(FLT_MAX);
+  const vf mx = vf::load(m), my = vf::load(m + stride);
+  const vf exx = vf::load(m + 2 * stride), eyy = vf::load(m + 3 * stride), exy = vf::load(m + 4 * stride);
+  const vf e = fmadd(vf(k.e_rel), exx, vf(k.e_abs));
+  const vf sxx = fnmadd(mx, mx, exx) * scale;
+  const vf syy = fnmadd(my, my, eyy) * scale;
+  const vf sxy = fnmadd(mx, my, exy) * scale;
+  const vf D = sxx + e;
+  const vf f = as_float(vi(0x7e000000) - (as_int(D) & vi(0x7f800000)));
+  const vf d = D * f, g = sxy * f;
+  const vf dM = d * fmadd(vf(k.noise), d, vmax(fnmadd(g, sxy, syy * d), e * d));
+  const vf ggs = g * (g * sxx);
+  const vf no_x = mask_or(sxx < e, outside);
+  const vf a = mask_out(no_x, sxx * vf(k.inv_noise));
+  const vf b = mask_out(mask_or(no_x, mask_or(syy < e, sxy < zero)), ggs / dM);
+  const vf big_a = a > big, big_b = b > big;
+  den.renorm();
+  den.mul(select(big_a, vmin(sxx, most), one));
+  den.mul(select(big_a, vf(k.inv_noise), one));
+  den.add(mask_out(big_a, a));
+  num.renorm();
+  num.mul(select(big_b, ggs, one));
+  num.mul(select(big_b, one / dM, one));
+  num.add(mask_out(big_b, b));
+  // the squares themselves left float32: the score is NaN
+  num.q = select(mask_or(mask_and(big_a, sxx > most), mask_and(big_b, ggs > most)), vf(NAN), num.q);
+}
+
 // The GSM fit for one row of moments. n positions; `m` holds five rows of
 // `stride` floats, readable to a multiple of 4 VL.
-FA_INLINE void fit_row(const float* FA_RESTRICT m, int stride, int n, const Consts& k,
-                       LogSum& num, LogSum& den) {
-  const vf inv(k.inv_sn), e_abs(k.e_abs), e_rel(k.e_rel), zero(0.0f);
+FA_INLINE void fit_row(const float* FA_RESTRICT m, int stride, int n, const VifConsts& k,
+                       LogSum& num_, LogSum& den_) {
+  LogSum num = num_, den = den_;
+  const vf scale(k.low.scale), e_abs(k.low.e_abs), e_rel(k.low.e_rel), zero(0.0f);
+  const vf noise(k.low.noise), inv_noise(k.low.inv_noise), limit(k.limit);
   for (int c0 = 0; c0 < n; c0 += 4 * VL) {
-    vf a[4], b[4], top = zero;
+    vf a[4], b[4], top = limit;
     for (int i = 0; i < 4; ++i) {
       const int c = c0 + i * VL;
       const vf mx = vf::load(m + c), my = vf::load(m + stride + c);
       const vf exx = vf::load(m + 2 * stride + c), eyy = vf::load(m + 3 * stride + c);
       const vf exy = vf::load(m + 4 * stride + c);
-      const vf e = fmadd(e_rel, exx, e_abs) * inv;
-      const vf sxx = fnmadd(mx, mx, exx) * inv;
-      const vf syy = fnmadd(my, my, eyy) * inv;
-      const vf sxy = fnmadd(mx, my, exy) * inv;
-      const vf use = mask_and(first_n(std::max(0, std::min(VL, n - c))), sxx >= e);
-      const vf fit = mask_and(mask_and(use, syy >= e), sxy >= zero);
+      const vf e = fmadd(e_rel, exx, e_abs);
+      const vf sxx = fnmadd(mx, mx, exx) * scale;
+      const vf syy = fnmadd(my, my, eyy) * scale;
+      const vf sxy = fnmadd(mx, my, exy) * scale;
+      // NaN counts, as in the definition
+      const vf outside = from_n(n - c), no_x = mask_or(sxx < e, outside);
+      const vf no_xy = mask_or(no_x, mask_or(syy < e, sxy < zero));
       // g = sxy / D, sv = max(syy - g sxy, e), a = g^2 sxx / (sv + noise)
       const vf D = sxx + e, s2 = sxy * sxy;
-      const vf M = fmadd(vf(VIF_NOISE), D, vmax(fnmadd(sxy, sxy, syy * D), e * D));
-      a[i] = mask_and(use, sxx * vf(1.0f / VIF_NOISE));
-      b[i] = mask_and(fit, s2 * sxx / (D * M));
-      top = vmax(top, vmax(a[i], b[i]));
+      const vf M = fmadd(noise, D, vmax(fnmadd(sxy, sxy, syy * D), e * D));
+      a[i] = mask_out(no_x, sxx * inv_noise);
+      b[i] = mask_out(no_xy, s2 * sxx / (D * M));
+      top = vmax(mask_out(outside, vmax(syy, sxx)), top);      // skips NaN
     }
-    // four terms below 2^30 cannot overflow the product; larger ones (samples
-    // far outside the data range) go in one by one
-    const bool one_by_one = movemask(top > vf(1073741824.0f)) != 0;
-    for (int i = 0; i < 4; ++i) {
-      den.add(a[i]);
-      num.add(b[i]);
-      if (one_by_one) { den.renorm(); num.renorm(); }
+    if (movemask(top > limit) == 0) {
+      for (int i = 0; i < 4; ++i) {
+        den.add(a[i]);
+        num.add(b[i]);
+      }
+    } else {
+      LogSum p = num, q = den;                        // num and den stay in registers
+      for (int i = 0; i < 4; ++i) {
+        const int c = c0 + i * VL;
+        far_fit(m + c, stride, from_n(n - c), k.high, p, q);
+      }
+      num = p;
+      den = q;
     }
     den.renorm();
     num.renorm();
   }
+  num_ = num;
+  den_ = den;
 }
 
 // Columns [c0, c1), rows [y0, y1) of one plane, both even at the start. Hn, Wn:
 // the next level's size, 0 for none.
 template <typename T, int KW>
 void strip(const T* px, const T* py, int64_t stride, int H, int W, int c0, int c1, int y0,
-           int y1, const Consts& k, float* nx, float* ny, int Hn, int Wn, double* sums) {
+           int y1, const VifConsts& k, float* nx, float* ny, int Hn, int Wn, double* sums) {
   constexpr int SW = Strip<KW>::W, HALO = KW - 1, KD = KW > 3 ? KW / 2 + 1 : 3;
   constexpr int LINE = SW + HALO + M * VL;          // vector reads run past the end
   constexpr int DW = SW / 2, HL = DW + 2 * VL + M * VL;   // HL: a line's even (odd) samples
@@ -209,7 +252,8 @@ int div_up(int a, int b) { return (a + b - 1) / b; }
 struct View { int N, C, H, W; int64_t sn, sc, sh; };
 
 // Both only ever run to the end for an image pair that needs them: the first
-// stops at the first difference, the second is for images without variance.
+// stops at the first difference, the second is for images without variance or
+// with NaN.
 template <typename T>
 bool identical(const T* x, const T* y, const View& v, int n) {
   for (int c = 0; c < v.C; ++c)
@@ -233,7 +277,7 @@ double mean_difference(const T* x, const T* y, const View& v, int n) {
 
 template <typename T>
 void scale_task(int kw, const T* x, const T* y, int64_t stride, int H, int W, int c0, int c1, int y0,
-                int y1, const Consts& k, float* nx, float* ny, int Hn, int Wn, double* sums) {
+                int y1, const VifConsts& k, float* nx, float* ny, int Hn, int Wn, double* sums) {
   if (kw == 17) strip<T, 17>(x, y, stride, H, W, c0, c1, y0, y1, k, nx, ny, Hn, Wn, sums);
   else if (kw == 9) strip<T, 9>(x, y, stride, H, W, c0, c1, y0, y1, k, nx, ny, Hn, Wn, sums);
   else if (kw == 5) strip<T, 5>(x, y, stride, H, W, c0, c1, y0, y1, k, nx, ny, Hn, Wn, sums);
@@ -241,7 +285,7 @@ void scale_task(int kw, const T* x, const T* y, int64_t stride, int H, int W, in
 }
 
 template <typename T>
-int run(const T* x, const T* y, const View& v, const Consts& k, double L, int m, double* out) {
+int run(const T* x, const T* y, const View& v, const VifConsts& k, double L, int m, double* out) {
   Buf<int> live(v.N);
   int nl = 0;
   for (int n = 0; n < v.N; ++n) {
@@ -302,6 +346,7 @@ int run(const T* x, const T* y, const View& v, const Consts& k, double L, int m,
   for (int i = 0; i < nl; ++i) {
     const double a = num[i] * inv_ln2, b = den[i] * inv_ln2;
     if (b > tiny) out[live[i]] = a / b;
+    else if (std::isnan(b) && mean_difference(x, x, v, live[i]) == 0.0) out[live[i]] = NAN;     // x is finite, x^2 is not
     else out[live[i]] = a <= tiny && std::fabs(mean_difference(x, y, v, live[i])) <= 1e-6 * L ? 1.0 : 0.0;
   }
   return FA_OK;
@@ -322,7 +367,8 @@ FA_API int fa_iqa_cpu_vifp(const void* x, const void* y, int dtype, int N, int C
   if (!x || !y || !out) return FA_E_ARG;
   if (N < 1 || C < 1 || num_scales < 1 || num_scales > MAX_SCALES) return FA_E_SHAPE;
   const View v{N, C, H, W, sn_, sc, sh};
-  const Consts k{static_cast<float>(VIF_NOISE / sn), static_cast<float>(e_abs), static_cast<float>(e_rel)};
+  VifConsts k;
+  if (!vif_consts(sn, e_abs, e_rel, k)) return FA_E_ARG;
   FA_IQA_TRY(FA_IQA_DISPATCH(dtype, {
     return run(static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), v, k, L, num_scales, out);
   }) return FA_OK;)

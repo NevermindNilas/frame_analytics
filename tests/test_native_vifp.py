@@ -130,12 +130,50 @@ def test_batch_crop_luma_and_reduction(device):
     assert torch.allclose(luma, old, rtol=0, atol=1e-5)
 
 
-def test_far_out_of_range(device):
-    """Terms too large to fold four at a time."""
+@pytest.mark.parametrize("scale", [1e4, 3e5, 3e6, 3e7, 1e9, 1e15])
+def test_far_out_of_range(device, scale, calls):
+    """Products of three variances leave float32 from about 1e6 times the data
+    range, single terms are too large to fold four at a time before that."""
+    x, y = pair((2, 1, 64, 67), device=device)
+    x[0], y[0] = x[0] * scale, y[0] * scale
+    x[1, :, 20:30, 11:42] *= scale                       # both ways in one row
+    got = fa.vifp(x, y, data_range=1.0, reduction="none")
+    assert calls and torch.allclose(got, reference(x, y, 1.0), rtol=0, atol=1e-5)
+
+
+def test_no_number_where_squares_overflow(device):
     x, y = pair((1, 1, 64, 64), device=device)
-    x, y = x * 3e5, y * 3e5
-    assert torch.allclose(fa.vifp(x, y, data_range=1.0, reduction="none"), reference(x, y, 1.0),
-                          rtol=0, atol=1e-5)
+    assert torch.isnan(fa.vifp(x * 1e21, y * 1e21, data_range=1.0))
+
+
+@pytest.mark.parametrize("L", [1e-9, 1e-5, 65535.0, 1e9])
+def test_any_data_range(device, L):
+    x, y = pair((1, 1, 64, 64), device=device)
+    got = fa.vifp(x * L, y * L, data_range=L, reduction="none")
+    assert torch.allclose(got, reference(x * L, y * L, L), rtol=0, atol=6e-6)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_nan_and_inf_as_pytorch(device, bad, calls):
+    """No plausible score for an image with a broken pixel."""
+    x, y = pair((4, 1, 64, 75), device=device)
+    x[1, 0, 30, 71] = bad
+    y[2, 0, 30, 71] = bad
+    x[3, 0, 0, 0] = y[3, 0, 0, 0] = bad
+    got = fa.vifp(x, y, data_range=1.0, reduction="none")
+    assert calls
+    with nat.disabled():
+        old = fa.vifp(x, y, data_range=1.0, reduction="none")
+    assert torch.allclose(got, old, rtol=0, atol=1e-5, equal_nan=True)
+    assert torch.isfinite(got[0]) and torch.isnan(got[2])
+
+
+def test_scratch_is_never_read(device):
+    """The buffers of one call reach the next as they are."""
+    x, y = pair((1, 1, 64, 67), device=device)
+    first = fa.vifp(x, y, data_range=1.0)
+    fa.vifp(x * float("nan"), y, data_range=1.0)
+    assert torch.equal(fa.vifp(x, y, data_range=1.0), first)
 
 
 def test_other_paths_stay_pytorch(device, calls):

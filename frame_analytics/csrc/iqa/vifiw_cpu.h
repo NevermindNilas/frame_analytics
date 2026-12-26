@@ -16,6 +16,20 @@ namespace iqa {
 #define FA_PREFETCH(P) __builtin_prefetch(P)
 #endif
 
+// m ? 0 : a
+FA_INLINE vf mask_out(vf m, vf a) {
+#if defined(FA_AVX2)
+  return _mm256_andnot_ps(m.v, a.v);
+#else
+  return select(m, vf(0.0f), a);
+#endif
+}
+// lanes n.. all-ones, the ones before zero
+FA_INLINE vf from_n(int n) {
+  static const float lanes[VL] = {0, 1, 2, 3, 4, 5, 6, 7};
+  return vf::load(lanes) >= vf(static_cast<float>(n));
+}
+
 // log(1 + q), q >= 0, to a relative ulp or two for small q as well
 FA_INLINE vf vlog1p(vf q) {
   const vf u = q + vf(1.0f);
@@ -27,9 +41,16 @@ FA_INLINE vf vlog1p(vf q) {
 // binary exponent moves to `e`. One logarithm at the end.
 struct LogSum {
   vf q = vf(0.0f), e = vf(0.0f);
+  // a below 2^30, up to four of them before the next renorm
   FA_INLINE void add(vf a) { q = fmadd(q, a, q + a); }
-  // leaves q < 1; the product of what is added before the next call has to
-  // stay below 2^127
+  // log(v) more, v > 0 and finite: a large 1 + a = a, in factors when their
+  // product may leave float32. Call renorm first.
+  FA_INLINE void mul(vf v) {
+    const vi b = as_int(v);
+    e += to_float(sar<23>(b) - vi(127));
+    add(as_float((b & vi(0x007fffff)) | vi(0x3f800000)) - vf(1.0f));
+  }
+  // leaves q < 1, or NaN
   FA_INLINE void renorm() {
     const vf big = q >= vf(1.0f);
     const vi b = as_int(q + vf(1.0f));

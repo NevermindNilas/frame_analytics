@@ -23,8 +23,16 @@ __device__ __forceinline__ void ff_add(FF& a, float bhi, float blo) {
 struct LogSum {
   float q;
   int e;
+  // a below 2^30, up to four of them before the next renorm
   __device__ __forceinline__ void add(float a) { q = fmaf(q, a, q + a); }
-  // leaves q < 1; what is added before the next call must stay below 2^127
+  // log(v) more, v > 0 and finite: a large 1 + a = a, in factors when their
+  // product may leave float32. Call renorm first.
+  __device__ __forceinline__ void mul(float v) {
+    const int b = __float_as_int(v);
+    e += (b >> 23) - 127;
+    add(__int_as_float((b & 0x007fffff) | 0x3f800000) - 1.0f);
+  }
+  // leaves q < 1, or NaN
   __device__ __forceinline__ void renorm() {
     const int b = __float_as_int(q + 1.0f);
     const bool big = q >= 1.0f;
@@ -72,7 +80,7 @@ __device__ __forceinline__ void block_sum_ff(FF (&v)[K], float2* smem, double (&
 // less the halo, kept even (a tile then owns whole rows of the next pyramid
 // level). Tall tiles waste less on the halo; small images need short ones to
 // reach every SM.
-static inline int strip_rows(int h, int cols, long planes, int group, int halo, int want) {
+static inline int strip_rows(int h, int cols, int64_t planes, int group, int halo, int want) {
   const int step = (group & 1) ? 2 : 1;
   int g = step;
   while (g * group <= halo) g += step;
