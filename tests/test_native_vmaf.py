@@ -146,6 +146,25 @@ def test_identical_frames(dev):
     assert f["motion"][0] == 0 and f["motion"][1] > 0
 
 
+@pytest.mark.parametrize("dev", DEVICES)
+def test_float_ranges(dev, monkeypatch):
+    """Float samples are scaled by the kernels, to the bits torch would give."""
+    r, d = (t.to(torch.float32) for t in clip("texture", 2, 45, 70, seed=8))
+    cases = [((r / 255).to(dev), (d / 255).to(dev), {}),
+             (r.to(dev), d.to(dev), dict(data_range=255)),
+             ((r * 4).to(dev), (d * 4).to(dev), dict(bit_depth=10)),
+             ((r / 9).to(dev), (d / 9).to(dev), dict(data_range=30.0)),
+             ((r / 255).double().to(dev), (d / 255).to(dev), {})]
+    got = [fa.vmaf_features(a, b, **kw) for a, b, kw in cases]
+    same(got[1], got[2])
+    keep = vm._scale_of
+    # the same, converted before the call
+    monkeypatch.setattr(vm, "_to_luma", lambda t, *, _f=vm._to_luma, **kw:
+                        (lambda x: vm._units(x, keep(x)))(_f(t, **kw)))
+    for g, (a, b, kw) in zip(got, cases):
+        same(g, fa.vmaf_features(a, b, **kw))
+
+
 def test_falls_back_without_the_library(monkeypatch):
     r, d = (t.to(torch.uint8) for t in clip("texture", 2, 40, 56))
     want = fa.vmaf(r, d)

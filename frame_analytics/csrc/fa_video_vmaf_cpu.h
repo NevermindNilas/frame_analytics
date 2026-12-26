@@ -10,9 +10,9 @@
 //
 // Work is cut into bands of rows of one scale of one frame.  A band runs start to finish -- its
 // samples, both filter passes, the statistic and the row sums -- in buffers that stay in the
-// first two cache levels; only the images of the next scale are written out.  A frame's next
-// scale is queued when the last band of the one before is done, and a new frame is opened when
-// nothing else is ready, so no thread waits at a stage boundary and few frames are in flight.
+// first two cache levels; only the images of the next scale are written out.  A band of the next
+// scale is queued as soon as the rows it reads are there, and a new frame is opened when nothing
+// else is ready, so no thread waits at a stage boundary and few frames are in flight.
 //
 // The caller (frame_analytics/vmaf.py) turns the raw accumulators into features: VIF num/den,
 // ADM's powf and noise floor, motion's mean.
@@ -345,7 +345,7 @@ struct Prm {
 // one plane: raw code values (libvmaf's picture_copy, (float)code / div - 128) or floats
 struct Src {
   const unsigned char* base;
-  int dtype;   // 0 u8, 1 u16, 2 i16, 3 i32, 4 f32 (already in units)
+  int dtype;   // 0 u8, 1 u16, 2 i16, 3 i32, 4 f32 (already in units), 5 f32 to multiply by div
   int64_t rs;  // row stride in elements
   float div;
   int h, w;
@@ -370,6 +370,14 @@ struct Src {
       case 1: conv((const uint16_t*)base + off, n, dst); break;
       case 2: conv((const int16_t*)base + off, n, dst); break;
       case 3: conv((const int32_t*)base + off, n, dst); break;
+      case 5: {
+        const float* p = (const float*)base + off;
+        for (int j = 0; j < n; j++) {
+          const float x = p[j] * div;
+          dst[j] = x + -128.0f;
+        }
+        break;
+      }
       default: std::memcpy(dst, (const float*)base + off, sizeof(float) * (size_t)n); break;
     }
   }
@@ -626,7 +634,8 @@ void blur_rows(const Src& s, int r0, int r1, const float* f, float* rows, float*
   constexpr int R = 2;
   const int w = s.w;
   const size_t ss = (size_t)w + 24;
-  for (int i = 0; i < r1 - r0 + 2 * R; i++) s.row(mir_vif(r0 - R + i, s.h), 0, w, rows + (size_t)i * ss);
+  for (int i = 0; i < r1 - r0 + 2 * R; i++)
+    s.row(mir_vif(r0 - R + i, s.h), 0, w, rows + (size_t)i * ss);
   for (int i = r0; i < r1; i++) {
     const float* p[5];
     for (int k = 0; k < 5; k++) p[k] = rows + (size_t)(i - r0 + k) * ss;
@@ -956,17 +965,52 @@ struct Images {
 enum Kind { kVif, kAdm, kMotion };
 struct Job {
   Kind kind;
-  int frame, scale, r0, r1;
+  int frame, scale, band;
 };
 
-// Ready jobs, newest first: the later scales of an open frame go before new
-// frames, so few frames hold images at a time.
+// Ready jobs, newest first: bands of a later scale go before the rest of the one they were made
+// from (their input is still in cache) and open frames before new ones, so few frames hold images
+// at a time.
 struct Queue {
   std::mutex mu;
   std::vector<Job> ready;
-  std::atomic<int> open{0};      // jobs queued or running
+  std::atomic<int> open{0};       // jobs not finished, of all frames
   std::atomic<bool> stop{false};  // a job threw
   int next_frame = 0;
+};
+
+// How the scales are cut into bands, and which bands of scale s - 1 a band of scale s waits for
+struct Bands {
+  int rows[3][4], size[3][4], count[3][4];
+  Bands(const Dims& D, bool fine) {
+    for (int s = 0; s < 4; s++) {
+      set(kVif, s, D.vh[s], fine ? 16 : 32);
+      set(kAdm, s, D.ah[s + 1], fine ? 24 : 48);
+      set(kMotion, s, s ? 0 : D.vh[0], 32);
+    }
+  }
+  void set(Kind k, int s, int n, int b) {
+    rows[k][s] = n;
+    size[k][s] = b;
+    count[k][s] = (n + b - 1) / b;
+  }
+  void inputs(Kind k, int s, int band, int& first, int& last) const {
+    const int r0 = band * size[k][s], r1 = std::min(rows[k][s], r0 + size[k][s]);
+    // a row of VIF's scale s comes from row 2i of the scale before; its filter reaches 8 >> s
+    // further.  A band row of ADM's level s reads rows 2i - 1 .. 2i + 2 of the band before, and
+    // adm_cm_s needs one band row more on either side
+    int lo = k == kVif ? 2 * (r0 - (8 >> s)) : 2 * r0 - 3;
+    int hi = k == kVif ? 2 * (r1 - 1 + (8 >> s)) : 2 * r1 + 2;
+    lo = std::max(lo, 0);
+    hi = std::min(hi, rows[k][s - 1] - 1);
+    first = lo / size[k][s - 1];
+    last = hi / size[k][s - 1];
+  }
+};
+// a frame's bands that still wait, and for how many others
+struct Waiting {
+  int left = 0;  // unfinished bands with images
+  std::vector<int> on[2][4];
 };
 
 }  // namespace vmf
@@ -1049,9 +1093,10 @@ FA_API int fav_cpu_rcp_table(int max_bits, uint32_t* table, int* bits) {
 
 // VMAF accumulators of n frames (h x w).  ref / dist: luma planes, dtype
 // 0 = uint8, 1 = uint16, 2 = int16, 3 = int32 (code values; units =
-// (float)code / in_div - 128), 4 = float32 already in units; frame / row
-// strides in elements.  flags: 1 VIF, 2 ADM, 4 motion, 8 exact (float sums
-// as libvmaf; else double), 16 divide instead of rcp_s.  params: see
+// (float)code / in_div - 128), 4 = float32 already in units, 5 = float32
+// samples; units = sample * in_div - 128.  Frame / row strides in elements.
+// flags: 1 VIF, 2 ADM, 4 motion, 8 exact (float sums as libvmaf; else
+// double), 16 divide instead of rcp_s.  params: see
 // vmaf.py (_native_params).  Outputs (double): vif (n, 4, 2) num/den sums,
 // adm (n, 4, 6) num h/v/d + den h/v/d cube sums, sad (n) row-wise |blur
 // difference| sums (frame 0 against prev_blur, or 0 without it); blur_last
@@ -1068,7 +1113,7 @@ FA_API int fav_cpu_vmaf(const void* ref, const void* dist, int dtype, int n, int
     if ((do_vif || do_adm) && !dist) return FA_E_ARG;
     if ((do_vif && !vif_out) || (do_adm && !adm_out) || (do_mot && !sad_out)) return FA_E_ARG;
     if (n <= 0 || h < 16 || w < 16) return FA_E_SHAPE;
-    if (dtype < 0 || dtype > 4) return FA_E_DTYPE;
+    if (dtype < 0 || dtype > 5) return FA_E_DTYPE;
     Prm P;
     {
       int o = 0;
@@ -1095,8 +1140,6 @@ FA_API int fav_cpu_vmaf(const void* ref, const void* dist, int dtype, int n, int
     P.egl_is_float = (double)(float)adm_egl == adm_egl;
     P.exact = (flags & 8) != 0;
     P.rcp = FAV_X86 && !(flags & 16);
-
-
     for (int s = 0; s < 4; s++) {
       const int fw = (16 >> s) + 1;
       for (int k = 0; k < fw / 2; k++)
@@ -1106,7 +1149,8 @@ FA_API int fav_cpu_vmaf(const void* ref, const void* dist, int dtype, int n, int
     const Dims D(h, w);
     const int64_t esz = dtype == 0 ? 1 : dtype < 3 ? 2 : 4;
     auto frame = [&](const void* p, int f) {
-      return Src{(const unsigned char*)p + (int64_t)f * fstride * esz, dtype, rstride, in_div, h, w};
+      return Src{(const unsigned char*)p + (int64_t)f * fstride * esz, dtype, rstride, in_div, h,
+                 w};
     };
     auto image = [](const float* p, int ih, int iw) {
       return Src{(const unsigned char*)p, 4, iw, 1.0f, ih, iw};
@@ -1128,41 +1172,52 @@ FA_API int fav_cpu_vmaf(const void* ref, const void* dist, int dtype, int n, int
     const int T = std::max(1, pl.threads());
     Queue Q;
     std::vector<std::unique_ptr<Images>> img(n), spare;
-    std::unique_ptr<std::atomic<int>[]> left(new std::atomic<int>[(size_t)n * 3]);  // per chain
-    std::unique_ptr<std::atomic<int>[]> chains(new std::atomic<int>[(size_t)n]);
+    std::vector<Waiting> wait(n);
     const bool keep_blur = do_mot && blur_last;
+    auto has_motion = [&](int f) { return f > 0 || prev_blur || (keep_blur && f == n - 1); };
+    // short bands balance better, long ones filter fewer rows twice
+    const Bands B(D, T > 1 && n * 8 < T);
+    int chain = 0, all_jobs = 0;
+    for (int s = 0; s < 4; s++)
+      chain += (do_vif ? B.count[kVif][s] : 0) + (do_adm ? B.count[kAdm][s] : 0);
+    for (int f = 0; f < n; f++)
+      all_jobs += chain + (do_mot && has_motion(f) ? B.count[kMotion][0] : 0);
+    Q.open.store(all_jobs);
 
-    // with the lock held: the bands of one scale of one chain
-    auto push = [&](Kind k, int f, int s) {
-      const int rows = k == kVif ? D.vh[s] : k == kAdm ? D.ah[s + 1] : h;
-      // short bands balance better, long ones filter fewer rows twice
-      int b = k == kVif ? (n * 8 < T ? 16 : 32) : k == kAdm ? 24 : 32;
-      if (T == 1) b = k == kVif ? 32 : 48;
-      const int m = (rows + b - 1) / b;
-      left[(size_t)f * 3 + k].store(m, std::memory_order_relaxed);
-      Q.open.fetch_add(m, std::memory_order_relaxed);
-      for (int i = m - 1; i >= 0; i--)
-        Q.ready.push_back(Job{k, f, s, i * b, std::min(rows, (i + 1) * b)});
+    // with the lock held
+    auto push_all = [&](Kind k, int f) {
+      for (int i = B.count[k][0] - 1; i >= 0; i--) Q.ready.push_back(Job{k, f, 0, i});
     };
     auto open_frame = [&](int f) {
-      if (do_vif || do_adm) {
+      if (chain) {
         if (spare.empty()) {
           img[f].reset(new Images(D, do_vif, do_adm));
         } else {
           img[f] = std::move(spare.back());
           spare.pop_back();
         }
+        wait[f].left = chain;
+        for (int k = 0; k < 2; k++)
+          for (int s = 1; s < 4 && (k == kVif ? do_vif : do_adm); s++) {
+            wait[f].on[k][s].resize(B.count[k][s]);
+            for (int b = 0; b < B.count[k][s]; b++) {
+              int first, last;
+              B.inputs((Kind)k, s, b, first, last);
+              wait[f].on[k][s][b] = last - first + 1;
+            }
+          }
       }
-      chains[f].store((do_vif ? 1 : 0) + (do_adm ? 1 : 0), std::memory_order_relaxed);
-      if (do_mot && (f > 0 || prev_blur || (keep_blur && f == n - 1))) push(kMotion, f, 0);
-      if (do_adm) push(kAdm, f, 0);
-      if (do_vif) push(kVif, f, 0);
+      if (do_mot && has_motion(f)) push_all(kMotion, f);
+      if (do_adm) push_all(kAdm, f);
+      if (do_vif) push_all(kVif, f);
     };
     auto work = [&](const Job& J) {
       const int f = J.frame, s = J.scale;
+      const int r0 = J.band * B.size[J.kind][s];
+      const int r1 = std::min(B.rows[J.kind][s], r0 + B.size[J.kind][s]);
       if (J.kind == kMotion) {
         const Src cur = frame(ref, f), prev = frame(ref, f > 0 ? f - 1 : 0);
-        motion_band(cur, f > 0 ? &prev : nullptr, f > 0 ? nullptr : prev_blur, J.r0, J.r1, P,
+        motion_band(cur, f > 0 ? &prev : nullptr, f > 0 ? nullptr : prev_blur, r0, r1, P,
                     keep_blur && f == n - 1 ? blur_last : nullptr, mot_rows(f));
         return;
       }
@@ -1174,25 +1229,29 @@ FA_API int fav_cpu_vmaf(const void* ref, const void* dist, int dtype, int n, int
         double* rd = rn + D.vh[s];
         const float *a = P.vf[s], *b = P.vf[s < 3 ? s + 1 : 3];
         switch (s) {
-          case 0: vif_band<17, 9>(x, y, J.r0, J.r1, a, b, P, I.vif[1], rn, rd); break;
-          case 1: vif_band<9, 5>(x, y, J.r0, J.r1, a, b, P, I.vif[2], rn, rd); break;
-          case 2: vif_band<5, 3>(x, y, J.r0, J.r1, a, b, P, I.vif[3], rn, rd); break;
-          default: vif_band<3, 0>(x, y, J.r0, J.r1, a, b, P, nullptr, rn, rd); break;
+          case 0: vif_band<17, 9>(x, y, r0, r1, a, b, P, I.vif[1], rn, rd); break;
+          case 1: vif_band<9, 5>(x, y, r0, r1, a, b, P, I.vif[2], rn, rd); break;
+          case 2: vif_band<5, 3>(x, y, r0, r1, a, b, P, I.vif[3], rn, rd); break;
+          default: vif_band<3, 0>(x, y, r0, r1, a, b, P, nullptr, rn, rd); break;
         }
       } else {
         const Src x = s ? image(I.low[s - 1][0], D.ah[s], D.aw[s]) : frame(ref, f);
         const Src y = s ? image(I.low[s - 1][1], D.ah[s], D.aw[s]) : frame(dist, f);
-        adm_band(x, y, s, J.r0, J.r1, P, s < 3 ? I.low[s] : nullptr, adm_rows(f, s));
+        adm_band(x, y, s, r0, r1, P, s < 3 ? I.low[s] : nullptr, adm_rows(f, s));
       }
     };
     auto finish = [&](const Job& J) {
-      if (left[(size_t)J.frame * 3 + J.kind].fetch_sub(1, std::memory_order_acq_rel) == 1 &&
-          J.kind != kMotion) {
+      if (J.kind != kMotion) {
         std::lock_guard<std::mutex> g(Q.mu);
-        if (J.scale < 3)
-          push(J.kind, J.frame, J.scale + 1);
-        else if (chains[J.frame].fetch_sub(1, std::memory_order_relaxed) == 1)
-          spare.push_back(std::move(img[J.frame]));
+        Waiting& W = wait[J.frame];
+        const int s = J.scale + 1;
+        for (int b = s < 4 ? B.count[J.kind][s] - 1 : -1; b >= 0; b--) {
+          int first, last;
+          B.inputs(J.kind, s, b, first, last);
+          if (J.band >= first && J.band <= last && --W.on[J.kind][s][b] == 0)
+            Q.ready.push_back(Job{J.kind, J.frame, s, b});
+        }
+        if (--W.left == 0) spare.push_back(std::move(img[J.frame]));
       }
       Q.open.fetch_sub(1, std::memory_order_release);
     };
@@ -1226,7 +1285,8 @@ FA_API int fav_cpu_vmaf(const void* ref, const void* dist, int dtype, int n, int
         throw;
       }
     };
-    pl.run(T, loop);
+    // a small frame has work for a few threads only, and every one woken has to be waited for
+    pl.run(std::min(T, (all_jobs + 3) / 4), loop);
 
     // the per-frame sums, top to bottom
     for (int f = 0; f < n; f++) {

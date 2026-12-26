@@ -308,14 +308,16 @@ struct In {
   const void* p;
   int64_t fs;  // frame stride in elements
   int rs;      // row stride in bytes
-  float mul;   // 1 / div
+  float mul;   // 1 / div, or a float sample's factor
+  float add;   // to float samples: -128, or -0 if they are in units
   int sgn;     // 0x8000 when a 16-bit code is signed
 };
 
-constexpr int kU8 = 0, kI16 = 1, kF32 = 2;
+constexpr int kU8 = 0, kI16 = 1, kF32 = 2, kUnits = 3;  // kUnits: float, as the kernels store it
 template <int DT> struct Elem { typedef uint8_t T; };
 template <> struct Elem<kI16> { typedef uint16_t T; };
 template <> struct Elem<kF32> { typedef float T; };
+template <> struct Elem<kUnits> { typedef float T; };
 
 // address of column x of frame f, row 0
 template <int DT>
@@ -328,7 +330,8 @@ __device__ __forceinline__ typename Elem<DT>::T fetch(const In& in, const char* 
 }
 template <int DT>
 __device__ __forceinline__ float units(const In& in, typename Elem<DT>::T v) {
-  if (DT == kF32) return (float)v;
+  if (DT == kUnits) return (float)v;
+  if (DT == kF32) return fa(fm((float)v, in.mul), in.add);
   if (DT == kU8) return fa((float)(int)v, -128.0f);
   return fa(fm((float)(((int)v ^ in.sgn) - in.sgn), in.mul), -128.0f);
 }
@@ -1087,7 +1090,7 @@ Plan plan_of(int n, int h, int w, int flags) {
 }
 
 inline In plane_of(const void* p, int64_t fs, int64_t rs_bytes) {
-  return In{p, fs, (int)rs_bytes, 1.0f, 0};
+  return In{p, fs, (int)rs_bytes, 1.0f, -0.0f, 0};
 }
 
 void add_group(FinArgs& A, const Step& S, double* out, int M, int nrows, int off, int skip) {
@@ -1123,11 +1126,12 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
   if ((do_vif || do_adm) && !dist) return FA_E_ARG;
   if ((do_vif && !vif_out) || (do_adm && !adm_out) || (do_mot && !sad_out)) return FA_E_ARG;
   if (n <= 0 || h < 16 || w < 16 || n > 65535) return FA_E_SHAPE;
-  if (dtype < 0 || dtype > 4 || dtype == 3) return FA_E_DTYPE;
+  if (dtype < 0 || dtype > 5 || dtype == 3) return FA_E_DTYPE;
   int e2 = 0;
-  if (frexpf(in_div, &e2) != 0.5f || (dtype == 0 && in_div != 1.0f)) return FA_E_ARG;
+  if (dtype != 5 && (frexpf(in_div, &e2) != 0.5f || (dtype == 0 && in_div != 1.0f)))
+    return FA_E_ARG;
   if (rcp_bits > 0 && (!rcp_tab || (rcp_bits > 23 && rcp_bits != kIntelRcp))) return FA_E_ARG;
-  const int64_t esz = dtype == 0 ? 1 : dtype == 4 ? 4 : 2;
+  const int64_t esz = dtype == 0 ? 1 : dtype >= 4 ? 4 : 2;
   if (rstride < 0 || rstride * esz > INT32_MAX || (int64_t)w * 4 > INT32_MAX) return FA_E_SHAPE;
   cudaStream_t st = (cudaStream_t)stream;
   VArgs a;
@@ -1167,8 +1171,9 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
   char* ws = (char*)workspace;
   double* rows = (double*)(ws + P.rows);
   const int sgn = dtype == 2 ? 0x8000 : 0;
-  const In xr0{ref, fstride, (int)(rstride * esz), 1.0f / in_div, sgn};
-  const In yr0{dist, fstride, (int)(rstride * esz), 1.0f / in_div, sgn};
+  const float mul = dtype == 5 ? in_div : 1.0f / in_div, add = dtype == 5 ? -128.0f : -0.0f;
+  const In xr0{ref, fstride, (int)(rstride * esz), mul, add, sgn};
+  const In yr0{dist, fstride, (int)(rstride * esz), mul, add, sgn};
   FinArgs fin;
   fin.ng = 0;
   fin.n = n;
@@ -1186,16 +1191,16 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
       double* rw = rows + S.rows;
       if (s == 0 && dtype == 0)
         vif_kernel<17, 9, kU8><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
-      else if (s == 0 && dtype != 4)
+      else if (s == 0 && dtype < 4)
         vif_kernel<17, 9, kI16><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
       else if (s == 0)
         vif_kernel<17, 9, kF32><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
       else if (s == 1)
-        vif_kernel<9, 5, kF32><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
+        vif_kernel<9, 5, kUnits><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
       else if (s == 2)
-        vif_kernel<5, 3, kF32><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
+        vif_kernel<5, 3, kUnits><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
       else
-        vif_kernel<3, 0, kF32><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
+        vif_kernel<3, 0, kUnits><<<grid, 192, 0, st>>>(xr, yr, S.h, S.w, a, sp, down, rw, n, exact);
       if (sp.terms)
         sum_kernel<<<dim3(S.bands, 2 * n), 160, 0, st>>>(sp.terms, S.w, kN, 0, 0, kN - 1, S.h, rw,
                                                          exact);
@@ -1220,12 +1225,15 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
       if (l == 0 && dtype == 0)
         adm_kernel<kU8><<<grid, 256, 0, st>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
                                               low, rw, n, exact);
-      else if (l == 0 && dtype != 4)
+      else if (l == 0 && dtype < 4)
         adm_kernel<kI16><<<grid, 256, 0, st>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
                                                low, rw, n, exact);
-      else
+      else if (l == 0)
         adm_kernel<kF32><<<grid, 256, 0, st>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
                                                low, rw, n, exact);
+      else
+        adm_kernel<kUnits><<<grid, 256, 0, st>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp,
+                                                 tab, low, rw, n, exact);
       if (sp.terms)
         sum_kernel<<<dim3(S.bands, 6 * n), 160, 0, st>>>(sp.terms, wb - 2 * left, kInner, 1 + top,
                                                          1, kInner, rh, rw, exact);
@@ -1243,7 +1251,7 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
     double* rw = rows + S.rows;
     if (dtype == 0)
       motion_kernel<kU8><<<grid, 64, 0, st>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
-    else if (dtype != 4)
+    else if (dtype < 4)
       motion_kernel<kI16><<<grid, 64, 0, st>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
     else
       motion_kernel<kF32><<<grid, 64, 0, st>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
