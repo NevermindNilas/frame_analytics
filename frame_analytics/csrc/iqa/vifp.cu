@@ -19,7 +19,6 @@
 #include "vifiw_cuda.h"
 #include "vifiw_taps.h"
 
-
 namespace fa {
 namespace iqa {
 namespace {
@@ -28,17 +27,17 @@ constexpr int SCOL = 128;
 constexpr int MAX_SCALES = 4;
 constexpr int NP = 4;              // doubles per block: num, den, sum(x - y), x != y
 
-// Rows staged per barrier: whole windows, about 16 rows, so that the load
-// latency is paid once per that many.
-constexpr int group_rows(int kw) { return kw == 17 ? 17 : kw == 9 ? 9 : kw == 5 ? 5 : 3; }
+// Rows staged per barrier. One window: a row's place in the group is then its
+// slot in the ring.
+constexpr int group_rows(int kw) { return kw; }
 constexpr int min_blocks(int kw) { return kw == 17 ? 3 : kw == 9 ? 5 : kw == 5 ? 6 : 8; }
 
 struct Consts { float inv_sn, e_abs, e_rel; };      // inv_sn: to units where the noise is VIF_NOISE
 
 // Put a row into slot `i` of the register ring and take the vertical taps
 // that end on it. A register index must be static, so there is one copy of
-// this per slot -- and only of this: unrolling the whole row loop made 130 KiB
-// of code, which ran out of the instruction cache at half speed.
+// this per slot -- and only of this: unrolling the whole row loop is no faster
+// and more than twice the code.
 template <int KW, int I>
 __device__ __forceinline__ void ring_slot(float (&ring)[KW][5], const float (&h)[5], float (&m)[5]) {
 #pragma unroll

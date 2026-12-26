@@ -89,6 +89,28 @@ FA_INLINE void split2(const float* p, vf& even, vf& odd) {
 #endif
 }
 
+// the inverse: out[2 i] = even[i], out[2 i + 1] = odd[i]
+FA_INLINE void zip2(vf even, vf odd, float* out) {
+#if defined(FA_AVX2)
+  const __m256 a = _mm256_unpacklo_ps(even.v, odd.v), b = _mm256_unpackhi_ps(even.v, odd.v);
+  _mm256_storeu_ps(out, _mm256_permute2f128_ps(a, b, 0x20));
+  _mm256_storeu_ps(out + 8, _mm256_permute2f128_ps(a, b, 0x31));
+#else
+  for (int l = 0; l < VL; ++l) { out[2 * l] = even.v[l]; out[2 * l + 1] = odd.v[l]; }
+#endif
+}
+
+// lane l of the result: a's lane at[l]
+FA_INLINE vf pick(vf a, const int32_t* at) {
+#if defined(FA_AVX2)
+  return _mm256_permutevar8x32_ps(a.v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(at)));
+#else
+  vf r;
+  for (int l = 0; l < VL; ++l) r.v[l] = a.v[at[l]];
+  return r;
+#endif
+}
+
 }  // namespace iqa
 }  // namespace fa
 

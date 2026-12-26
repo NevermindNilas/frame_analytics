@@ -1,6 +1,9 @@
 """IW-SSIM (Wang & Li 2011) -- final package module, full GSM Eq.28 default.
 
-Torch-only. Shared input front end comes from
+Forward scoring in float32 with the default 3x3 + parent GSM weights runs in a
+fused kernel (``csrc/iqa/iw_ssim.{cu,cpp}``); everything else -- gradients,
+float64, other window or block sizes, the scalar weight modes -- is the PyTorch
+formulation below. Shared input front end comes from
 :mod:`frame_analytics.functional` (:func:`_prep`, :func:`_apply_luma`,
 :func:`_work_dtype`, :func:`_no_autocast`, :func:`_maybe_compile`,
 :func:`gaussian_window_1d`); no local duplicates. ``torch.compile`` uses
@@ -19,12 +22,14 @@ Color: every channel scored independently and product-pooled, then averaged
 
 from __future__ import annotations
 
+import ctypes
 import types
 from typing import Optional, Sequence
 
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _functional
 from ._metric_utils import starved_reduction
 from .functional import (
@@ -613,6 +618,20 @@ def _region(fn, t: torch.Tensor, grad: bool):
     return c
 
 
+_NATIVE_MAX_SCALES = 8
+
+
+def _native(x4, y4, sigma, C1, C2, snsq, w):
+    """Per-image GSM scores from the fused kernel."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(shape[0], dtype=torch.float64, device=x4.device)
+    weights = (ctypes.c_double * len(w))(*w)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "iw_ssim", "ppi iiii lll dddd i pp", x4, y4, code, *shape, *strides,
+        float(sigma), C1, C2, snsq, len(w), ctypes.addressof(weights), out)
+    return out
+
+
 def iw_ssim(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -675,6 +694,17 @@ def iw_ssim(
             f"image {tuple(x4.shape[-2:])} too small for {num_scales} scales with a "
             f"{win_size}x{win_size} window; needs at least {need} px on a side"
         )
+
+    if (weight_mode == "gsm" and win_size == 11 and blk_size == 3 and parent
+            and 2 <= num_scales <= _NATIVE_MAX_SCALES and _iqa_native.usable(x4, y4, wdt)):
+        try:
+            per_image = _native(x4, y4, sigma, C1, C2, snsq, w)
+            if reduction == "none":
+                return per_image
+            # one image: a view, not another reduction kernel
+            return per_image.mean() if per_image.shape[0] > 1 else per_image[0]
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("IW-SSIM", exc)
 
     win = gaussian_window_1d(win_size, sigma, device=x4.device, dtype=wdt)
     pack = _maybe_compile(_pack_planes, "iwssim:pack")
