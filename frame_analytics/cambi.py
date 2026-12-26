@@ -3,8 +3,9 @@
 A transcription of libvmaf's ``src/feature/cambi.c`` (libvmaf 3.2.0) that
 reproduces its numbers: every stage up to the per-pixel c-values is integer
 arithmetic plus one float32 multiply, done here the same way, so the c-value
-maps are bit-identical; only the final double-precision top-k sum can differ
-from libvmaf in the order of its additions (relative ~1e-16).
+maps are bit-identical. The kernels pool them without rounding (c-values are
+multiples of 2^-24), so the CPU and CUDA scores are the same bits; libvmaf's
+own top-k sum rounds, which puts its scores within a relative ~1e-9 of these.
 
 Pipeline, per frame (``x`` is the luma plane):
 
@@ -30,14 +31,17 @@ Pipeline, per frame (``x`` is the luma plane):
    weighted 16/8/4/2/1 over the scales, divided by the window area, clipped
    at ``cambi_max_val``.
 
-The c-value stage -- a windowed histogram per pixel -- is the whole cost.
-CPU uses a C++ kernel with libvmaf's sliding column histograms, run on
-L2-sized column tiles and row bands across threads; CUDA uses one thread per
-output column with a private histogram column in shared memory. Both live in
-``csrc/fa_video_{cpu.cpp,cuda.cu}`` (a separate library from the main kernels,
-built on first use). Without them, a portable PyTorch path computes the same
-numbers by box-filtering one indicator plane per grey level in use -- correct,
-but far slower.
+Two kernels do all of it, ``csrc/fa_video_cambi_{cpu,cuda}.h`` (in a library
+of their own, built on first use). Conversion, mask, mode filter and the next
+scale's decimation are one pass per scale. The c-values slide libvmaf's column
+histograms down the image, but update them per *run* (CPU) or per *level*
+(CUDA) of masked pixels instead of per pixel: masked areas are smooth, so a row
+has few of either. Pixels outside the mask cost nothing after the first pass.
+The top-k mean is a selection, not a sort. The cost therefore depends on the
+content: unmasked noise or texture is cheap, a frame that is one big gradient
+is the worst case. Without the kernels, a portable PyTorch path computes the
+same numbers by box-filtering one indicator plane per grey level in use --
+correct, but far slower.
 
 Input conventions: ``(H, W)``, ``(C, H, W)`` or ``(N, C, H, W)`` with ``C ==
 1`` (the luma plane); ``N`` is frames. Integer samples (uint8 is 8-bit; any
@@ -525,9 +529,19 @@ def _score_frames(x: torch.Tensor, name: str, *, bit_depth, width, height,
         samples = _integer_samples(frames, bd)
         img = _preprocess(samples, bd, width, height, ebd)
         s = _scores_per_scale(img, ws, mask_index, P, speedup, backend)
-    wts = torch.tensor(CAMBI_SCALE_WEIGHTS, dtype=torch.float64, device=s.device)
     odd = 2 * (ws >> 1) + 1
-    return (s * wts).sum(1) / float(odd * odd)
+    return _weigh_scales(s, float(odd * odd))
+
+
+def _weigh_scales(s: torch.Tensor, norm: float) -> torch.Tensor:
+    """Weighted sum over the scales, normalised."""
+    if s.is_cuda:
+        from . import _video_native
+        out = _video_native.cambi_pool(s, norm)
+        if out is not None:
+            return out
+    wts = torch.tensor(CAMBI_SCALE_WEIGHTS, dtype=torch.float64, device=s.device)
+    return (s * wts).sum(1) / norm
 
 
 def _speedup_active(opt: int, w: int, h: int) -> bool:

@@ -26,7 +26,7 @@ import torch
 
 from . import _cabi
 
-FAV_ABI_VERSION = 3
+FAV_ABI_VERSION = 4
 
 _cpu = None
 _cuda = None
@@ -115,8 +115,8 @@ def _bind_cpu(lib):
     sig = {
         "fav_cpu_abi_version": ([], _I),
         "fav_cpu_set_num_threads": ([_I], _I),
-        "fav_cpu_cambi": ([_P, _I, _I, _I, _I, _I, _I, _I, _P, _P, _I, _I, _I, _I, _I, _P, _I,
-                           _P, _I, _I, _D, _P], _I),
+        "fav_cpu_cambi": ([_P, _I, _I, _I, _I, _L, _L, _I, _I, _I, _I, _P, _P, _I, _I, _I, _I,
+                           _I, _P, _I, _P, _I, _I, _D, _P], _I),
         "fav_cpu_xpsnr_luma": (_XPSNR_LUMA, _I),
         "fav_cpu_xpsnr_sse": (_XPSNR_SSE, _I),
         "fav_cpu_xpsnr_finish": (_XPSNR_FINISH, _I),
@@ -138,12 +138,10 @@ def _bind_cuda(lib):
     sig = {
         "fav_cuda_abi_version": ([], _I),
         "fav_cuda_error_string": ([_I], ctypes.c_char_p),
-        "fav_cuda_cambi_cvalues": ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _P, _I, _I, _I, _I, _P],
-                                   _I),
-        "fav_cuda_cambi_preprocess": ([_P, _I, _I, _I, _I, _I, _I, _I, _P, _P, _I, _P, _P], _I),
-        "fav_cuda_cambi_mask": ([_P, _I, _I, _I, _I, _P, _P, _P], _I),
-        "fav_cuda_cambi_scale": ([_P, _I, _I, _I, _I, _P, _I, _I, _I, _P, _P, _I, _I, _I, _I,
-                                  _P], _I),
+        "fav_cuda_cambi_workspace": ([_I, _I, _I, _I, _D, _I, _P], _I),
+        "fav_cuda_cambi": ([_P, _I, _I, _I, _I, _L, _L, _I, _I, _I, _I, _P, _P, _I, _I, _I, _I,
+                            _I, _P, _I, _P, _I, _I, _D, _P, _P, _I, _I, _P, _P], _I),
+        "fav_cuda_cambi_pool": ([_P, _I, _D, _P, _P], _I),
         "fav_cuda_xpsnr_luma": (_XPSNR_LUMA + [_P], _I),
         "fav_cuda_xpsnr_sse": (_XPSNR_SSE + [_P], _I),
         "fav_cuda_xpsnr_finish": (_XPSNR_FINISH, _I),
@@ -251,7 +249,7 @@ def _int_array(vals):
     return (ctypes.c_int * len(vals))(*vals)
 
 
-_SRC_CODE = {torch.uint8: 0, torch.int16: 1, torch.int32: 2}
+_SRC_CODE = {torch.uint8: 0, torch.int16: 1, torch.int32: 2, torch.float32: 3}
 if hasattr(torch, "uint16"):
     _SRC_CODE[torch.uint16] = 1
 _IDX_CACHE: dict = {}
@@ -277,30 +275,26 @@ def _sync_threads(lib):
         _threads_set = nt
 
 
-def _call_cpu(lib, src, dtype_code, bd, width, height, anti_dither, ws, mask_index, P,
-              speedup):
+def _cambi_cpu(lib, src, code, bd, width, height, anti_dither, ws, mask_index, P, speedup):
     _sync_threads(lib)
     n, h, w = src.shape
     iy = _nn_index_array(h, height) if (w, h) != (width, height) else None
     ix = _nn_index_array(w, width) if (w, h) != (width, height) else None
+    mx = (1 << bd) - 1
     out = torch.empty((n, 5), dtype=torch.float64)
     code = lib.fav_cpu_cambi(
-        src.data_ptr(), dtype_code, n, h, w, int(bd), int(height), int(width), iy, ix,
+        src.data_ptr(), code, n, h, w, src.stride(0), src.stride(1), int(bd),
+        min(mx, 32767) if src.dtype == torch.int16 else mx, int(height), int(width), iy, ix,
         int(bool(anti_dither)), int(ws), int(mask_index), int(bool(speedup)),
         P.num_diffs, _int_array(P.tvi), P.vlt, _int_array(P.weights),
         P.band_base, P.band_size, float(P.topk), out.data_ptr())
     if code == 5:   # FA_E_ARG: a sample exceeds the bit depth
-        raise ValueError(f"input contains values outside [0, {(1 << bd) - 1}], the range "
-                         f"of a {bd}-bit format")
+        if src.is_floating_point():
+            raise ValueError(f"float input must lie in [0, 1] (bit_depth={bd})")
+        raise ValueError(f"input contains values outside [0, {mx}], the range of a {bd}-bit "
+                         "format")
     _check(code, "fav_cpu_cambi")
     return out
-
-
-def _cambi_cpu(lib, img, ws, mask_index, P, speedup):
-    """Already-preprocessed 10-bit int16 frames."""
-    img = img.contiguous()
-    n, h, w = img.shape
-    return _call_cpu(lib, img, 1, 10, w, h, False, ws, mask_index, P, speedup)
 
 
 def cambi_raw(frames: torch.Tensor, bd: int, width: int, height: int, anti_dither: bool,
@@ -333,6 +327,20 @@ def cambi_raw(frames: torch.Tensor, bd: int, width: int, height: int, anti_dithe
                          strict)
 
 
+def cambi_pool(scores: torch.Tensor, norm: float) -> Optional[torch.Tensor]:
+    """Frame scores ``(N,)`` of CUDA per-scale means ``(N, 5)``; ``None``
+    without the kernel library."""
+    lib = load_cuda()
+    if lib is None:
+        return None
+    s = scores.contiguous()
+    out = torch.empty(s.shape[0], dtype=torch.float64, device=s.device)
+    with torch.cuda.device(s.device):
+        code = lib.fav_cuda_cambi_pool(s.data_ptr(), s.shape[0], float(norm), out.data_ptr(),
+                                       torch.cuda.current_stream(s.device).cuda_stream)
+    return out if code == 0 else None
+
+
 def cambi_cpu_raw(frames: torch.Tensor, bd: int, width: int, height: int, anti_dither: bool,
                   ws: int, mask_index: int, P, speedup: bool,
                   strict: bool = False) -> Optional[torch.Tensor]:
@@ -348,8 +356,8 @@ def cambi_cpu_raw(frames: torch.Tensor, bd: int, width: int, height: int, anti_d
         frames = _integer_samples(frames, bd)
         code = 2
     try:
-        return _call_cpu(lib, frames.contiguous(), code, bd, width, height, anti_dither, ws,
-                         mask_index, P, speedup)
+        return _cambi_cpu(lib, frames, code, bd, width, height, anti_dither, ws, mask_index, P,
+                          speedup)
     except _cabi.KernelError as exc:
         if strict:
             raise
@@ -379,7 +387,8 @@ def cambi_scores(img: torch.Tensor, ws: int, mask_index: int, P, speedup: bool,
             if strict:
                 raise RuntimeError(f"fa_video_cpu unavailable: {_errors.get('fa_video_cpu')}")
             return None
-        return _cambi_cpu(lib, img, ws, mask_index, P, speedup)
+        n, h, w = img.shape
+        return _cambi_cpu(lib, img, 1, 10, w, h, False, ws, mask_index, P, speedup)
     except _cabi.KernelError as exc:
         if strict:
             raise
