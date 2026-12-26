@@ -9,7 +9,8 @@
 namespace fa {
 namespace iqa {
 
-enum { CV_LINEAR = 0, CV_SRGB = 1, CV_PQ = 2, CV_HLG = 3, CV_GAMMA = 4 };
+// CV_DKL: no code values but what the display model makes of them (CPU only)
+enum { CV_LINEAR = 0, CV_SRGB = 1, CV_PQ = 2, CV_HLG = 3, CV_GAMMA = 4, CV_DKL = 5 };
 
 constexpr int CV_MAX_BANDS = 16;
 constexpr int CV_NODES = 32;        // CSF table: log-luminance nodes
@@ -20,7 +21,7 @@ constexpr double CV_EPS = 1e-5;     // safe_pow()
 struct CvParams {
   double dkl[9];                    // linear RGB -> DKL, row major
   double inv_l;                     // code value -> [0, 1]
-  double eotf;                      // CV_*
+  double eotf, past_eotf;           // CV_*; past_eotf: eotf, or CV_DKL for a ring in DKL
   double gamma;                     // CV_GAMMA: the exponent; CV_HLG: system gamma - 1
   double exposure, peak, gain, base;   // gain = peak - black; base = black + reflected
   double lin_lo, reflected;         // CV_LINEAR: clamp(v * exposure, lin_lo, peak) + reflected

@@ -497,16 +497,18 @@ def _score_bands(test: torch.Tensor, ref: torch.Tensor, ppd: float) -> torch.Ten
 # --------------------------------------------------------------------------- #
 
 _EOTF_CODE = {"linear": 0, "sRGB": 1, "PQ": 2, "HLG": 3}       # else a gamma: 4
+_IN_DKL = 5                 # no code values: what the display model made of them
 _SIG = "ppi iiii lll i ppp ip pp iii p"
 
 
 @lru_cache(maxsize=64)
-def _native_params(d: CVVDPDisplay, inv_l: float):
+def _native_params(d: CVVDPDisplay, inv_l: float, dkl: bool = False, past_dkl: bool = False):
     """``CvParams`` of ``csrc/iqa/cvvdp_params.h``."""
     p = _json("cvvdp_parameters")
     eotf = _EOTF_CODE.get(d.eotf, 4)
     v = [c for row in d.rgb_to_dkl for c in row]
-    v += [inv_l, eotf, float(d.eotf) if eotf == 4 else d.hlg_gamma - 1.0,
+    v += [inv_l, _IN_DKL if dkl else eotf, _IN_DKL if dkl or past_dkl else eotf,
+          float(d.eotf) if eotf == 4 else d.hlg_gamma - 1.0,
           d.exposure, d.peak, d.peak - d.black, d.black + d.reflected,
           max(0.005, d.black), d.reflected]
     v += _luminance_axis()
@@ -555,12 +557,20 @@ def _native_taps(fps: float):
                                                  for c in range(4)])
 
 
+def _kept_as_dkl(t: torch.Tensor) -> bool:
+    """Does a stream keep frames like ``t`` as DKL? On the CPU the display model
+    of a dozen past frames would cost more than all the rest of a new one; DKL
+    takes no more memory than float32 RGB."""
+    return t.is_cpu and t.dtype is torch.float32 and t.shape[1] == 3
+
+
 def _native(x4, y4, L: float, d: CVVDPDisplay, fps: Optional[float] = None,
-            past=None) -> torch.Tensor:
+            past=None, dkl: bool = False) -> torch.Tensor:
     """``x4`` the reference. Images: each one's JOD ``(N,)``. A clip (``fps``):
     each frame's pooled difference ``(N,)``, for :func:`_jod` or
     :func:`_clip_jod`. ``past``, the frames before ``x4[0]``:
-    ``(ref ring, test ring, oldest slot, frames present)``."""
+    ``(ref ring, test ring, oldest slot, frames present)``. ``dkl``: the pair
+    comes out of a :func:`_kept_as_dkl` ring."""
     x4, y4, code, (n, c, h, w), strides = _iqa_native.pair(x4, y4)
     dev, inv_l = x4.device, 1.0 / L
     freqs = _levels(h, w, d.ppd)
@@ -569,9 +579,10 @@ def _native(x4, y4, L: float, d: CVVDPDisplay, fps: Optional[float] = None,
     csf = _native_csf(freqs, 3 if fps is None else 4, dev)
     taps = None if fps is None else _native_taps(fps)
     rx, ry, at, have = past or (None, None, 0, 0)
+    params = _native_params(d, inv_l, dkl, rx is not None and _kept_as_dkl(rx))
     out = torch.empty(n, dtype=torch.float64, device=dev)
     args = (x4, y4, code, n, c, h, w, *strides, len(freqs) - 1,
-            ctypes.addressof(_native_params(d, inv_l)), csf, lut,
+            ctypes.addressof(params), csf, lut,
             0 if taps is None else len(taps) // 4,
             None if taps is None else ctypes.addressof(taps),
             rx, ry, 1 if rx is None else rx.shape[0], at, have, out)
@@ -580,15 +591,17 @@ def _native(x4, y4, L: float, d: CVVDPDisplay, fps: Optional[float] = None,
     return out
 
 
-def _native_keep(x4, y4, rx, ry, at: int) -> None:
+def _native_keep(x4, y4, L: float, d: CVVDPDisplay, rx, ry, at: int) -> None:
     """Write the last frames of ``x4``, ``y4`` to the rings; ``at``, how many
     frames of the clip came before ``x4[0]``."""
     cap, n = rx.shape[0], x4.shape[0]
     if not x4.is_cuda:
         x4, y4, _, (n, c, h, w), (_, sc, sh) = _iqa_native.pair(x4, y4)
+        params = _native_params(d._replace(name="", ppd=0.0), 1.0 / L) if _kept_as_dkl(x4) else None
         for i in range(max(0, n - cap), n):
-            _iqa_native.call(x4, "cvvdp_keep", "pppp ii iii ll", x4[i], y4[i], rx, ry,
-                             (at + i) % cap, x4.element_size(), c, h, w, sc, sh)
+            _iqa_native.call(x4, "cvvdp_keep", "pppp ii iii ll p", x4[i], y4[i], rx, ry,
+                             (at + i) % cap, x4.element_size(), c, h, w, sc, sh,
+                             None if params is None else ctypes.addressof(params))
         return
     i = max(0, n - cap)
     while i < n:
@@ -674,8 +687,8 @@ class CVVDPState:
 
     ``push`` takes the next frames as DKL tensors, ``push_codes`` as code
     values; ``score()`` is the JOD of everything pushed so far.  Holds the last
-    ~250 ms of both clips on the device: as they came where the native kernels
-    run (uint8 1080p60: 0.2 GB), else as DKL, 24 bytes a pixel a frame.
+    ~250 ms of both clips on the device: as many bytes as they came in where the
+    native kernels run (uint8 1080p60: 0.2 GB), else as DKL, 24 a pixel a frame.
     """
 
     def __init__(self, fps: float, ppd: float):
@@ -703,7 +716,8 @@ class CVVDPState:
         else:
             *rings, L0, d0 = self._codes
             self._check(rings[0], x4)
-            if rings[0].dtype != x4.dtype or L0 != L or d0 != d:
+            if (rings[0].dtype != x4.dtype or rings[0].shape[1] != x4.shape[1]
+                    or L0 != L or d0 != d):
                 return False
         have = min(self.frames, cap)
         try:
@@ -716,18 +730,18 @@ class CVVDPState:
                 rings = [torch.empty((cap,) + tuple(x4.shape[1:]), device=x4.device,
                                      dtype=x4.dtype) for _ in range(2)]
             self._codes = (*rings, L, d)
-        _native_keep(x4, y4, *rings, self.frames)
+        _native_keep(x4, y4, L, d, *rings, self.frames)
         self.frames += x4.shape[0]
         self._q.append(q)
         return True
 
     @staticmethod
     def _check(ring: torch.Tensor, new: torch.Tensor) -> None:
-        if ring.shape[1:] != new.shape[1:] or ring.device != new.device:
+        if ring.shape[-2:] != new.shape[-2:] or ring.device != new.device:
             raise ValueError("frame size, device or dtype changed mid-clip; call reset()")
 
     def _to_dkl_ring(self) -> None:
-        """Carry on in PyTorch from code values the native kernel left."""
+        """Carry on in PyTorch from the frames the native kernel left."""
         x, y, L, d = self._codes
         cap, n = x.shape[0], x.shape[0] + 1
         with torch.inference_mode(False):
@@ -735,7 +749,9 @@ class CVVDPState:
                          for _ in range(2))
         for j in range(max(0, self.frames - cap), self.frames):
             k = j % cap
-            for r, new in zip(ring, _prepare(x[k:k + 1], y[k:k + 1], d, L, torch.float32)):
+            pair = x[k:k + 1], y[k:k + 1]
+            pair = pair[::-1] if _kept_as_dkl(x) else _prepare(*pair, d, L, torch.float32)
+            for r, new in zip(ring, pair):
                 (r[j % n:j % n + 1] if j else r).copy_(new)
         self._ring, self._codes = ring, None
 
@@ -751,7 +767,7 @@ class CVVDPState:
                                                device=test.device, dtype=test.dtype)
                                    for _ in range(2))
         self._check(self._ring[0], test)
-        if self._ring[0].dtype != test.dtype:
+        if self._ring[0].dtype != test.dtype or self._ring[0].shape[1] != test.shape[1]:
             raise ValueError("frame size, device or dtype changed mid-clip; call reset()")
         # whole batches, then single frames: two shapes to compile, however the
         # caller cuts the clip
@@ -776,7 +792,7 @@ class CVVDPState:
         if self.frames == 1:                        # upstream scores it as an image
             if self._codes is not None:
                 x, y, L, d = self._codes
-                return _native(x[:1], y[:1], L, d)
+                return _native(x[:1], y[:1], L, d, dkl=_kept_as_dkl(x))
             return _image_jod(self._ring[0][:1], self._ring[1][:1], self.ppd)
         return _jod(torch.cat(self._q))
 

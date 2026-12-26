@@ -73,8 +73,8 @@ FA_INLINE vf log2v(vf x) {
   log2_parts(x, e, l);
   return e + l;
 }
-// x^y for normal x > 0. The integer part of y log2(x) is taken off before the
-// rounding of the sum can cost anything.
+// x^y for normal x > 0 and a normal result. The integer part of y log2(x) is
+// taken off before the rounding of the sum can cost anything.
 FA_INLINE vf powv(vf x, vf y) {
   vf e, l;
   log2_parts(x, e, l);
@@ -107,7 +107,8 @@ inline int mirror(int i, int n) { return i < 0 ? -1 - i : i >= n ? 2 * n - 1 - i
 
 struct Model {
   float dkl[9], inv_l, gamma, exposure, peak, gain, base, lin_lo, reflected;
-  int eotf;
+  float dark;                          // CV_GAMMA: codes whose power is 0, or not normal
+  int eotf, past_eotf;
   float axis_a, axis_b;                // log2(luminance) -> node
   float q[4], epsq[4], cross[16], p, epsp, d_max, k;
   float bh[R + 1], bv[R + 1];          // blur taps by distance; bh includes k
@@ -117,7 +118,9 @@ struct Model {
     CV_FOR(i, 9) dkl[i] = static_cast<float>(P.dkl[i]);
     inv_l = static_cast<float>(P.inv_l);
     eotf = static_cast<int>(P.eotf);
+    past_eotf = static_cast<int>(P.past_eotf);
     gamma = static_cast<float>(P.gamma);
+    dark = std::max(1e-30f, static_cast<float>(std::exp2(-126.0 / P.gamma)));
     exposure = static_cast<float>(P.exposure);
     peak = static_cast<float>(P.peak);
     gain = static_cast<float>(P.gain);
@@ -161,14 +164,14 @@ FA_INLINE vf emit(const Model& m, vf v) {
     // t = v^(1/m) is close to 1: carry t - 1, or float32 loses a digit
     const vf t1 = expm1v(vlog(at_least(v, 1e-30f)) * vf(1.0f / 78.84375f));
     const vf r = at_least(t1 + vf(0.1640625f), 0.0f) / fnmadd(vf(18.6875f), t1, vf(0.1640625f));
-    const vf y = powv(at_least(r, 1e-30f), vf(1.0f / 0.1593017578125f));
-    const vf lum = vf(10000.0f) * mask_and(r > vf(1e-30f), y);
+    const vf y = powv(at_least(r, 1e-6f), vf(1.0f / 0.1593017578125f));
+    const vf lum = vf(10000.0f) * mask_and(r > vf(1e-6f), y);     // below it: < 1e-33
     return clampv(lum * vf(m.exposure), 0.005f, m.peak) + vf(m.base) + nan;
   } else if (m.eotf == CV_HLG) {
     const vf e = vexp((v - vf(0.55991073f)) * vf(1.0f / 0.17883277f));
     return select(v <= vf(0.5f), v * v * vf(1.0f / 3.0f), (e + vf(0.28466892f)) * vf(1.0f / 12.0f)) + nan;
   } else {
-    rel = mask_and(v > vf(1e-30f), powv(at_least(v, 1e-30f), vf(m.gamma)));
+    rel = mask_and(v > vf(m.dark), powv(at_least(v, m.dark), vf(m.gamma)));
   }
   if (m.exposure != 1.0f) rel = clampv(rel * vf(m.exposure), 0.0f, 1.0f);
   return fmadd(rel, vf(m.gain), vf(m.base)) + nan;
@@ -194,10 +197,15 @@ FA_INLINE void light_row<uint8_t>(const Model& m, const uint8_t* p, int n, float
   CV_FOR(i, n) out[i] = m.lut[p[i]];
 }
 
-// n pixels of an RGB row -> DKL. As everywhere here, short loops: a power is
-// one long chain of latencies, and only a small body lets many overlap.
+// n pixels of an RGB row -> DKL; eotf: the model's, or CV_DKL for a row that is
+// DKL already. As everywhere here, short loops: a power is one long chain of
+// latencies, and only a small body lets many overlap.
 template <typename T>
-void front_row(const Model& m, const T* const (&rgb)[3], int n, float* const (&out)[3]) {
+void front_row(const Model& m, int eotf, const T* const (&rgb)[3], int n, float* const (&out)[3]) {
+  if (eotf == CV_DKL) {
+    CV_FOR(c, 3) load_row(rgb[c], n, 1.0f, out[c]);
+    return;
+  }
   light_row(m, rgb[0], n, out[0]);
   const float* in[3] = {out[0], out[0], out[0]};
   for (int c = 1; c < 3; ++c)
@@ -382,7 +390,7 @@ void tile(const Job& J, int x0, int x1, int y0, int y1, double* sums) {
                                  code_row<T>(J.in, im, J.in.first, 1, y) + fa,
                                  code_row<T>(J.in, im, J.in.first, 2, y) + fa};
         float* const out[3] = {fine_at(y, 0, im, 0), fine_at(y, 0, im, 1), fine_at(y, 0, im, 2)};
-        front_row(M, rgb, n, out);
+        front_row(M, M.eotf, rgb, n, out);
       }
     } else {
       CV_FOR(m, entries) CV_FOR(im, 2) {
@@ -392,7 +400,7 @@ void tile(const Job& J, int x0, int x1, int y0, int y1, double* sums) {
                                  code_row<T>(J.in, im, s, 2, y) + fa};
         float* const o = front + (static_cast<size_t>(im) * entries * 3 + m * 3) * fp;
         float* const out[3] = {o, o + fp, o + 2 * fp};
-        front_row(M, rgb, n, out);
+        front_row(M, s < 0 ? M.past_eotf : M.eotf, rgb, n, out);
       }
       CV_FOR(f, F) CV_FOR(im, 2) CV_FOR(c, CH) {
         // the entries this frame's filter covers
@@ -824,22 +832,43 @@ FA_API int fa_iqa_cpu_cvvdp(const void* x, const void* y, int dtype, int N, int 
   })
 }
 
-// Copies one frame of each image to slot `slot` of the rings a stream keeps.
-// Torch's own copy runs on OpenMP threads, which would have to share the cores
-// with the pool's while those are still spinning after the kernel.
+// Copies one frame of each image to slot `slot` of the rings a stream keeps:
+// as it is, or (params, float32 RGB only) as DKL. Torch's own copy runs on
+// OpenMP threads, which would have to share the cores with the pool's while
+// those are still spinning after the kernel.
 FA_API int fa_iqa_cpu_cvvdp_keep(const void* x, const void* y, void* past_x, void* past_y,
-                                 int slot, int size, int C, int H, int W, int64_t sc, int64_t sh) {
+                                 int slot, int size, int C, int H, int W, int64_t sc, int64_t sh,
+                                 const double* params) {
   using namespace fa::iqa;
   if (!x || !y || !past_x || !past_y) return FA_E_ARG;
   if (slot < 0 || size < 1 || C < 1 || H < 1 || W < 1) return FA_E_SHAPE;
+  if (params && (size != sizeof(float) || C != 3)) return FA_E_DTYPE;
   constexpr int ROWS = 64;                       // a task's
   const int parts = (H + ROWS - 1) / ROWS;
-  const size_t row = static_cast<size_t>(W) * size, frame = row * H * C;
+  const size_t row = static_cast<size_t>(W) * size, plane = row * H, frame = plane * C;
+  if (params) {
+    CvParams P;
+    std::memcpy(&P, params, sizeof P);
+    const Model M(P, nullptr, nullptr);
+    const size_t pitch = static_cast<size_t>(W + PAD);
+    return parallel_for(static_cast<int64_t>(2) * parts, [&](int64_t n) {
+      const int part = static_cast<int>(n % parts);
+      const float* const from = static_cast<const float*>(n >= parts ? y : x);
+      char* const to = static_cast<char*>(n >= parts ? past_y : past_x) + slot * frame;
+      float* const t = thread_scratch<Rings, float>(3 * pitch);
+      float* const out[3] = {t, t + pitch, t + 2 * pitch};
+      for (int r = part * ROWS; r < std::min(H, (part + 1) * ROWS); ++r) {
+        const float* const rgb[3] = {from + r * sh, from + r * sh + sc, from + r * sh + 2 * sc};
+        front_row(M, M.eotf, rgb, W, out);
+        CV_FOR(c, 3) std::memcpy(to + c * plane + r * row, out[c], row);
+      }
+    });
+  }
   return parallel_for(static_cast<int64_t>(2) * C * parts, [&](int64_t n) {
     const int part = static_cast<int>(n % parts), c = static_cast<int>(n / parts) % C;
     const bool second = n >= static_cast<int64_t>(C) * parts;
     const char* const from = static_cast<const char*>(second ? y : x) + c * sc * size;
-    char* const to = static_cast<char*>(second ? past_y : past_x) + slot * frame + c * H * row;
+    char* const to = static_cast<char*>(second ? past_y : past_x) + slot * frame + c * plane;
     for (int r = part * ROWS; r < std::min(H, (part + 1) * ROWS); ++r)
       std::memcpy(to + r * row, from + r * sh * size, row);
   });

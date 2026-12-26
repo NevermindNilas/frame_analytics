@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,8 @@ from frame_analytics import _iqa_native as nat
 from frame_analytics import functional
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-TOL = 4e-6              # JOD; on a few pixels the PyTorch path in float32 is as far off
+TOL = 2e-6              # JOD
+FEW = 5e-6              # for single frames of a few pixels, where rounding does not average out
 
 
 @pytest.fixture(autouse=True)
@@ -76,6 +78,20 @@ def test_images_match_float64(dev, calls, shape):
         close(fa.cvvdp(x[i], y[i]), got[i], 1e-8)
 
 
+def test_few_pixels_are_scored_as_precisely_as_in_pytorch(dev):
+    """The coarsest levels decide there; compare the paths' float32 errors."""
+    g = torch.Generator().manual_seed(0)
+    x = torch.rand((256, 3, 24, 24), generator=g)
+    y = (x + 0.1 * torch.randn(x.shape, generator=g)).clamp(0, 1).to(dev)
+    x = x.to(dev)
+    want = exact(x, y, reduction="none")
+    with nat.disabled():
+        torch32 = fa.cvvdp(x, y, reduction="none")
+    rms = [float((s - want).pow(2).mean().sqrt())
+           for s in (fa.cvvdp(x, y, reduction="none"), torch32)]
+    assert rms[0] <= 1.3 * rms[1], rms
+
+
 @pytest.mark.parametrize("display", ["standard_phone", "standard_hdr_pq", "standard_hdr_hlg",
                                      "standard_hdr_linear"])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16, torch.float32])
@@ -96,6 +112,18 @@ def test_ordinary_gamma_and_exposure(dev):
               fa.cvvdp_display("standard_fhd")._replace(exposure=0.5),
               fa.cvvdp_display("standard_hdr_hlg")._replace(exposure=2.0)):
         close(fa.cvvdp(x, y, display=d), exact(x, y, display=d))
+
+
+def test_a_gamma_display_shows_almost_black_codes(dev):
+    """1e-20 to the power 2.2 is no float32 number."""
+    x, y = pair(1, 3, 40, 52, torch.float32, dev)
+    for space in ("Adobe RGB (1998)", "Apple RGB"):
+        d = {"max_luminance": 200, "contrast": 1000, "pixels_per_degree": 60, "colorspace": space}
+        for v in (1e-20, 1e-14, 1e-38, 1e-44):
+            z = x.clone()
+            z[..., ::3, ::2] = v
+            close(fa.cvvdp(z, y, display=d), exact(z, y, display=d))
+            close(fa.cvvdp(y, z, display=d), exact(y, z, display=d))
 
 
 def test_identity_crop_and_strides(dev):
@@ -134,6 +162,8 @@ def test_the_pytorch_path_keeps_its_cases(dev, calls):
     (23, 60, (3, 45, 40), torch.uint8, "standard_4k"),
     (5, 120, (1, 50, 65), torch.float32, "standard_hdr_hlg"),
     (7, 240, (3, 40, 51), torch.float16, "standard_hdr_pq"),
+    (20, 60, (3, 37, 70), torch.float32, "standard_hdr_hlg"),
+    (6, 24, (3, 52, 41), torch.float32, "standard_4k"),
 ])
 def test_clips_match_float64_however_they_are_cut(dev, calls, n, fps, shape, dtype, display):
     x, y = pair(n, *shape, dtype, dev)
@@ -141,7 +171,7 @@ def test_clips_match_float64_however_they_are_cut(dev, calls, n, fps, shape, dty
     whole = fa.cvvdp(x, y, **kw)
     assert calls[0] > 0
     close(whole, exact(x, y, **kw))
-    close(fa.cvvdp(x, y, reduction="none", **kw), exact(x, y, reduction="none", **kw), 5e-6)
+    close(fa.cvvdp(x, y, reduction="none", **kw), exact(x, y, reduction="none", **kw), FEW)
     m = fa.CVVDP(**kw)
     for sizes in ((1,), (3,), (2, 1, 6), (n,)):
         m.reset()
@@ -162,24 +192,54 @@ def test_a_large_clip_runs_in_slabs(dev):
 
 
 def test_stream_changes_path_midway(dev):
-    """PyTorch carries on from the code values the kernel left behind."""
+    """PyTorch carries on from the frames the kernel left behind."""
     x, y = pair(24, 3, 33, 47, dev=dev)
     whole = fa.cvvdp(x, y, fps=60)
-    for cut in (1, 5, 19):
-        m = fa.CVVDP(fps=60)
-        m.update(x[:cut], y[:cut])
-        with nat.disabled():
-            m.update(x[cut:cut + 2], y[cut:cut + 2])
-        m.update(x[cut + 2:].float() / 255, y[cut + 2:].float() / 255)
+    floats = x.float() / 255, y.float() / 255
+    for a, b in (((x, y), floats), (floats, (x, y))):
+        for cut in (1, 5, 19):
+            m = fa.CVVDP(fps=60)
+            m.update(a[0][:cut], a[1][:cut])
+            with nat.disabled():
+                m.update(a[0][cut:cut + 2], a[1][cut:cut + 2])
+            m.update(b[0][cut + 2:], b[1][cut + 2:])
+            close(m.compute(), whole, 1e-5)
+
+
+def test_stream_goes_from_gray_to_colour(dev):
+    x, y = pair(8, 1, 33, 47, dev=dev)
+    rgb = [t.expand(-1, 3, -1, -1) for t in (x, y)]
+    whole = fa.cvvdp(x, y, fps=30)
+    for a, b in (((x, y), rgb), (rgb, (x, y))):
+        m = fa.CVVDP(fps=30)
+        m.update(a[0][:3], a[1][:3])
+        m.update(b[0][3:], b[1][3:])
         close(m.compute(), whole, 1e-5)
 
 
 def test_stream_errors_and_one_frame(dev):
-    x, y = pair(3, 3, 40, 48, dev=dev)
-    m = fa.CVVDP(fps=30, crop_border=2)
-    m.update(x[0], y[0])
-    close(m.compute(), fa.cvvdp(x[0], y[0], crop_border=2), 0.0)
-    with pytest.raises(ValueError, match="mid-clip"):
-        m.update(x[..., :30], y[..., :30])
-    m.update(x[1:], y[1:])
-    close(m.compute(), fa.cvvdp(x, y, fps=30, crop_border=2), 1e-6)
+    for dtype in (torch.uint8, torch.float32):
+        x, y = pair(3, 3, 40, 48, dtype, dev)
+        m = fa.CVVDP(fps=30, crop_border=2)
+        m.update(x[0], y[0])
+        close(m.compute(), fa.cvvdp(x[0], y[0], crop_border=2), 0.0)
+        with pytest.raises(ValueError, match="mid-clip"):
+            m.update(x[..., :30], y[..., :30])
+        m.update(x[1:], y[1:])
+        close(m.compute(), fa.cvvdp(x, y, fps=30, crop_border=2), 1e-6)
+
+
+def test_calls_from_several_threads(dev):
+    cases = [pair(n, 3, h, w, dev=dev, seed=n) for n, h, w in ((1, 150, 201), (6, 40, 33), (3, 64, 97))]
+    want = [(fa.cvvdp(*c), fa.cvvdp(*c, fps=60)) for c in cases]
+
+    def run(k):
+        for i in range(k, k + 9):
+            c = cases[i % 3]
+            if not (torch.equal(fa.cvvdp(*c), want[i % 3][0])
+                    and torch.equal(fa.cvvdp(*c, fps=60), want[i % 3][1])):
+                return False
+        return True
+
+    with ThreadPoolExecutor(4) as ex:
+        assert all(ex.map(run, range(4)))

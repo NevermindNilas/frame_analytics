@@ -36,7 +36,12 @@ constexpr int MAX_TAPS = 65;       // 256 fps
 constexpr int MAX_M = MAX_TAPS + NF - 1;   // frames one launch may read
 constexpr int MAX_L = CV_MAX_BANDS + 1;
 
-#define CV_FOR(I, N) _Pragma("unroll") for (int I = 0; I < (N); ++I)
+#if defined(_MSC_VER)
+#define CV_UNROLL __pragma(unroll)
+#else
+#define CV_UNROLL _Pragma("unroll")
+#endif
+#define CV_FOR(I, N) CV_UNROLL for (int I = 0; I < (N); ++I)
 
 // --------------------------------------------------------------------------
 // small maths
@@ -67,11 +72,6 @@ __device__ __forceinline__ float at_least(float x, float lo) { return x < lo ? l
 __device__ __forceinline__ float at_most(float x, float hi) { return x > hi ? hi : x; }
 __device__ __forceinline__ float clampf(float x, float lo, float hi) { return at_most(at_least(x, lo), hi); }
 
-__device__ __forceinline__ int reflect(int i, int n) {      // -1 -> 1, n -> n - 2
-  i = i < 0 ? -i : i;
-  i = i >= n ? 2 * (n - 1) - i : i;
-  return min(max(i, 0), n - 1);                             // sides <= R are not blurred
-}
 __device__ __forceinline__ int mirror(int i, int n) {       // -1 -> 0, n -> n - 1
   i = i < 0 ? -1 - i : i;
   i = i >= n ? 2 * n - 1 - i : i;
@@ -85,7 +85,7 @@ __device__ __forceinline__ int mirror(int i, int n) {       // -1 -> 0, n -> n -
 struct Front {
   const void* img[2];              // test, reference
   const void* past[2];
-  long sn, sc, sh, pn, pc, ph;     // element strides of either
+  int64_t sn, sc, sh, pn, pc, ph;  // element strides of either
   const float* lut;                // uint8: code -> luminance (HLG: scene light)
   float dkl[9];
   float inv_l, gamma, exposure, peak, gain, base, lin_lo, reflected;
@@ -154,8 +154,8 @@ struct Code<unsigned char> {
 template <typename T, int N>
 __device__ __forceinline__ void load_codes(const Front& fr, int s, int y, unsigned x, unsigned x1,
                                            typename Code<T>::raw (&v)[N][2][3]) {
-  const long off = s >= 0 ? s * fr.sn + y * fr.sh : (-1 - s) * fr.pn + y * fr.ph;
-  const long sc = s >= 0 ? fr.sc : fr.pc;
+  const int64_t off = s >= 0 ? s * fr.sn + y * fr.sh : (-1 - s) * fr.pn + y * fr.ph;
+  const int64_t sc = s >= 0 ? fr.sc : fr.pc;
   CV_FOR(im, 2) CV_FOR(c, 3) {
     const T* p = static_cast<const T*>(s >= 0 ? fr.img[im] : fr.past[im]) + off + c * sc;
     v[0][im][c] = Code<T>::load(p, x);
@@ -224,9 +224,9 @@ __device__ __forceinline__ void stage_lut(const Front& fr, float* lut) {
 // which lets two columns be read as one float4. at, p: in pairs.
 struct Lvl {
   int h, w, p;
-  long at;
-  __device__ __forceinline__ long row(int ch, int f, int y) const {
-    return at + (static_cast<long>(f) * h + y) * ch * p;
+  int64_t at;
+  __device__ __forceinline__ int64_t row(int ch, int f, int y) const {
+    return at + (static_cast<int64_t>(f) * h + y) * ch * p;
   }
 };
 
@@ -284,9 +284,8 @@ __global__ __launch_bounds__(RW) void reduce_kernel(Front fr, Taps taps, ReduceP
     }
   };
   auto retain = [&](int y, const float (&v)[F][CH][2]) {
-    if (!keep || y >= H) return;
-    CV_FOR(f, F) {
-      float2* q = slab.at + (static_cast<long>(f0 + f) * slab.cap + y % slab.cap) * CH * src.p + xi;
+    if (keep && y < H) CV_FOR(f, F) {
+      float2* q = slab.at + (static_cast<int64_t>(f0 + f) * slab.cap + y % slab.cap) * CH * src.p + xi;
       CV_FOR(c, CH) q[c * src.p] = make_float2(v[f][c][0], v[f][c][1]);
     }
   };
@@ -335,7 +334,14 @@ __global__ __launch_bounds__(RW) void reduce_kernel(Front fr, Taps taps, ReduceP
   }
 }
 
-// The small levels: one block per frame and channel.
+// The small levels have too few pixels for rounding errors to average out: rows
+// first, then the column, as one running sum over the 25 taps gathers more.
+__device__ __forceinline__ float2 tap5(const float2 (&v)[5]) {
+  return make_float2(0.05f * (v[0].x + v[4].x) + 0.25f * (v[1].x + v[3].x) + 0.4f * v[2].x,
+                     0.05f * (v[0].y + v[4].y) + 0.25f * (v[1].y + v[3].y) + 0.4f * v[2].y);
+}
+
+// One block per frame and channel.
 struct TailP { int from, last; Lvl lvl[MAX_L]; };
 
 template <int CH>
@@ -348,19 +354,16 @@ __global__ void tail_kernel(TailP p, float2* lev) {
     float2* d = lev + b.row(CH, f, 0) + c * b.p;
     for (int i = threadIdx.x; i < Hn * Wn; i += blockDim.x) {
       const int y = i / Wn, x = i - y * Wn;
-      constexpr float w[5] = {0.05f, 0.25f, 0.4f, 0.25f, 0.05f};
-      float2 acc = {0.0f, 0.0f};
       int xs[5];
       CV_FOR(j, 5) xs[j] = mirror(2 * x + j - 2, W);
+      float2 r[5];
       CV_FOR(j, 5) {
         const float2* q = s + mirror(2 * y + j - 2, H) * CH * a.p;
-        CV_FOR(k, 5) {
-          const float2 v = q[xs[k]];
-          acc.x = fmaf(w[j] * w[k], v.x, acc.x);
-          acc.y = fmaf(w[j] * w[k], v.y, acc.y);
-        }
+        float2 v[5];
+        CV_FOR(k, 5) v[k] = q[xs[k]];
+        r[j] = tap5(v);
       }
-      d[y * CH * b.p + x] = acc;
+      d[y * CH * b.p + x] = tap5(r);
     }
     __syncthreads();
   }
@@ -441,7 +444,7 @@ void score_kernel(Front fr, ScoreP p, Slab slab, const float2* __restrict__ lev,
   const int y0 = ty * p.sh[l], y1 = min(H, y0 + p.sh[l]);
   const bool ringed = CH == 4 && l == 0;
   const int cap = ringed ? slab.cap : H, gp = p.lvl[l].p, ep = p.lvl[l + 1].p;
-  const float2* g = (ringed ? slab.at + static_cast<long>(f) * cap * CH * gp : lev + p.lvl[l].row(CH, f, 0)) +
+  const float2* g = (ringed ? slab.at + static_cast<int64_t>(f) * cap * CH * gp : lev + p.lvl[l].row(CH, f, 0)) +
                     max(x, 0);
   const float2* e = lev + p.lvl[l + 1].row(CH, f, 0);
   const int j = x >> 1;                          // the coarser level's column
@@ -514,7 +517,7 @@ void score_kernel(Front fr, ScoreP p, Slab slab, const float2* __restrict__ lev,
       } else {
         float4 u[2][CH];                         // x is even
         CV_FOR(r, 2) {
-          const float2* t = g + static_cast<long>((r ? ylast : y) % cap) * CH * gp;
+          const float2* t = g + static_cast<int64_t>((r ? ylast : y) % cap) * CH * gp;
           CV_FOR(c, CH) u[r][c] = *reinterpret_cast<const float4*>(t + c * gp);
         }
         CV_FOR(r, 2) CV_FOR(c, CH) {
@@ -725,10 +728,10 @@ __global__ __launch_bounds__(FT) void final_kernel(FinalP p, const float2* __res
   // the other bands: threads tid, tid + S, ... share (band, channel) tid % S
   const int S = p.bands * CH, s = tid % S, share = (FT - 1 - s) / S + 1;
   const int l = s / CH, c = s - l * CH, per = (p.first[l + 1] - p.first[l]) / p.frames;
-  const float2* q = partial + (static_cast<long>(p.first[l]) + static_cast<long>(f) * per) * CH + c;
+  const float2* q = partial + (static_cast<int64_t>(p.first[l]) + static_cast<int64_t>(f) * per) * CH + c;
   FF a = {0.0f, 0.0f};
   for (int i = tid / S; i < per; i += share) {
-    const float2 u = q[static_cast<long>(i) * CH];
+    const float2 u = q[static_cast<int64_t>(i) * CH];
     a.add(u.x);
     a.lo += u.y;
   }
@@ -763,11 +766,11 @@ __global__ __launch_bounds__(FT) void final_kernel(FinalP p, const float2* __res
 // --------------------------------------------------------------------------
 
 constexpr int MIN_STRIP = 24;
-constexpr long TAIL_PX = 12000;        // levels this small go to tail_kernel
+constexpr int64_t TAIL_PX = 12000;     // levels this small go to tail_kernel
 
 // Clips keep level 0, 32 bytes a pixel a frame, for one slab of rows at a time:
 // this many pixels in all frames, cut into the strips that fill 82 SMs.
-constexpr long SLAB_PX = 1L << 21;
+constexpr int64_t SLAB_PX = int64_t{1} << 21;
 constexpr int SLAB_BLOCKS = 160;
 
 // How a full group of frames is laid out in the scratch memory; a shorter last
@@ -776,7 +779,7 @@ struct Plan {
   int tail;                            // first level tail_kernel reads
   int slabs, tys, sh0, cap;            // strips per slab, rows per strip, ring rows
   Lvl lvl[MAX_L];
-  long pairs, blocks, bytes;           // bytes: all the scratch
+  int64_t pairs, blocks, bytes;        // bytes: all the scratch
 };
 
 inline bool make_plan(int H, int W, int bands, int group, int ch, Plan& p) {
@@ -784,7 +787,7 @@ inline bool make_plan(int H, int W, int bands, int group, int ch, Plan& p) {
   p.pairs = p.blocks = 0;
   p.slabs = p.tys = p.sh0 = p.cap = 0;
   if (ch == 4) {
-    p.slabs = static_cast<int>(div_up(static_cast<long>(group) * H * W, SLAB_PX));
+    p.slabs = static_cast<int>((static_cast<int64_t>(group) * H * W + SLAB_PX - 1) / SLAB_PX);
     p.slabs = min(p.slabs, div_up(H, 2 * MIN_STRIP));
     const int most = max(H / (p.slabs * MIN_STRIP), 1);
     p.tys = min(max(SLAB_BLOCKS / (group * div_up(W, OW)), 1), most);
@@ -796,14 +799,14 @@ inline bool make_plan(int H, int W, int bands, int group, int ch, Plan& p) {
   for (int l = 0; l <= bands; ++l) {
     if (h < 2 || w < 2) return false;
     p.lvl[l] = {h, w, (w + 1) & ~1, l ? p.pairs : 0};
-    if (l) p.pairs += static_cast<long>(group) * ch * h * p.lvl[l].p;
-    if (l < bands) p.blocks += static_cast<long>(group) * div_up(w, OW) * div_up(h, MIN_STRIP);
-    if (l && l < p.tail && static_cast<long>(h) * w <= TAIL_PX) p.tail = l;
+    if (l) p.pairs += static_cast<int64_t>(group) * ch * h * p.lvl[l].p;
+    if (l < bands) p.blocks += static_cast<int64_t>(group) * div_up(w, OW) * div_up(h, MIN_STRIP);
+    if (l && l < p.tail && static_cast<int64_t>(h) * w <= TAIL_PX) p.tail = l;
     h = (h + 1) / 2;
     w = (w + 1) / 2;
   }
-  p.blocks = (p.blocks * ch + 1) & ~1L;            // the levels start on 16 bytes
-  p.bytes = 8 * (p.blocks + p.pairs + static_cast<long>(group) * ch * p.cap * p.lvl[0].p);
+  p.blocks = (p.blocks * ch + 1) & ~int64_t{1};      // the levels start on 16 bytes
+  p.bytes = 8 * (p.blocks + p.pairs + static_cast<int64_t>(group) * ch * p.cap * p.lvl[0].p);
   return true;
 }
 
@@ -814,7 +817,7 @@ inline int pick_strip(int H, int lo, int halo, int slots, const Count& blocks) {
   int best = lo;
   double cost = 1e300;
   for (int s = lo; ; s += 2) {
-    const long waves = (blocks(s) + slots - 1) / slots;
+    const int64_t waves = (blocks(s) + slots - 1) / slots;
     const double c = static_cast<double>(waves) * (s + halo);
     if (c < cost) { cost = c; best = s; }
     if (s >= H || waves <= 1) break;
@@ -845,9 +848,9 @@ FA_API int fa_iqa_cuda_cvvdp(const void* x, const void* y, int dtype, int N, int
     return FA_E_SHAPE;
   if (dtype < FA_U8 || dtype > FA_F32) return FA_E_DTYPE;
   const int ch = ntaps ? 4 : 3;
-  const long area = static_cast<long>(H) * W;
+  const int64_t area = static_cast<int64_t>(H) * W;
   if (ntaps > MAX_TAPS) return FA_E_WINDOW;
-  int group = ntaps ? NF : static_cast<int>((1L << 22) / area);
+  int group = ntaps ? NF : static_cast<int>((int64_t{1} << 22) / area);
   group = group < 1 ? 1 : group > 64 ? 64 : group;
   if (group > N) group = N;
   Plan pl;
@@ -872,6 +875,7 @@ FA_API int fa_iqa_cuda_cvvdp(const void* x, const void* y, int dtype, int N, int
 
   CvParams P;
   for (int i = 0; i < CV_PARAMS; ++i) reinterpret_cast<double*>(&P)[i] = params[i];
+  if (P.eotf == CV_DKL || P.past_eotf != P.eotf) return FA_E_ARG;
   const double ln2 = 0.693147180559945309;
 
   Front fr{};
@@ -927,8 +931,7 @@ FA_API int fa_iqa_cuda_cvvdp(const void* x, const void* y, int dtype, int N, int
 
   for (int n0 = 0; n0 < N; n0 += group) {
     const int frames = N - n0 < group ? N - n0 : group;
-    Taps tp;
-    memset(&tp, 0, sizeof tp);
+    Taps tp{};
     int first = n0;
     if (ntaps) {
       const int lo = n0 - (ntaps - 1) > -past_n ? n0 - (ntaps - 1) : -past_n;
@@ -954,9 +957,9 @@ FA_API int fa_iqa_cuda_cvvdp(const void* x, const void* y, int dtype, int N, int
     int total = 0;
     const int from = ch == 4;                      // clips: level 0 goes slab by slab
     const auto blocks = [&](int s) {
-      long b = 0;
+      int64_t b = 0;
       for (int l = from; l < bands; ++l)
-        b += static_cast<long>(frames) * div_up(pl.lvl[l].w, OW) * div_up(pl.lvl[l].h, s);
+        b += static_cast<int64_t>(frames) * div_up(pl.lvl[l].w, OW) * div_up(pl.lvl[l].h, s);
       return b;
     };
     const int sh = pick_strip(pl.lvl[min(from, bands - 1)].h, MIN_STRIP, 2 * R,
@@ -983,7 +986,7 @@ FA_API int fa_iqa_cuda_cvvdp(const void* x, const void* y, int dtype, int N, int
         r.k0 = k0;
         r.k1 = k1;
         r.sh = pick_strip(k1 - k0, 8, 2, sms * resident, [&](int s) {
-          return static_cast<long>(nz) * nx * div_up(k1 - k0, s); });
+          return static_cast<int64_t>(nz) * nx * div_up(k1 - k0, s); });
         return dim3(nx, div_up(k1 - k0, r.sh), nz);
       };
       ReduceP rp;
