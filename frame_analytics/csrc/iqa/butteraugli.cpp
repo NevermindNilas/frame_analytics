@@ -364,7 +364,8 @@ void tile(const Job& J, bool halved, const Rect& q, const T* const* src, const f
             const vf g = fmadd(vf(19.245013259874995f), vlog_mul(pre + vf(9.9710635769299145f)),
                                vf(-23.16046239805755f));
             const vf sens = vmax(g / pre, vf(1e-4f));
-            vmax((vf::load(q[2] + i) + bias) * sens, bias).store(o + i);
+            // (NaN is what vmax returns when its second argument is one)
+            vmax(bias, (vf::load(q[2] + i) + bias) * sens).store(o + i);
           }
         }
         float *ox = xyb.at(2 * img, y), *oy = xyb.at(2 * img + 1, y), *ob = xyb.at(4, y);

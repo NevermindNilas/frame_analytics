@@ -30,6 +30,13 @@ namespace {
 
 constexpr int R_LF = 16, R_HF = 7, R_UHF = 3, R_MASK = 6;
 
+// n / d, 2 ulp for |d| within 2^+-126 (PTX ISA); equal arguments, equal results
+__device__ __forceinline__ float div_approx(float n, float d) {
+  float r;
+  asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(n), "f"(d));
+  return r;
+}
+
 // Half of a truncated Gaussian, centre first, and the mass that is lost with
 // 0, 1, .. taps outside the image: these blurs renormalise at the border.
 template <int R>
@@ -37,9 +44,8 @@ struct Blur {
   float w[R + 1];
   float miss[R + 2];
   __device__ __forceinline__ float gain(int i, int n) const {
-    if (i >= R && i + R < n) return 1.0f;
     const int a = min(max(R - i, 0), R + 1), b = min(max(i + R - (n - 1), 0), R + 1);
-    return 1.0f / (1.0f - miss[a] - miss[b]);
+    return div_approx(1.0f, 1.0f - miss[a] - miss[b]);
   }
 };
 
@@ -47,7 +53,6 @@ struct Malta { float w0, w1, n1; };
 
 struct Plan {
   int h, w, ws;                   // this scale; ws: row stride of the planes
-  int h0, w0;                     // the image
   int tile_h;
   float inv_l;
   bool linear;
@@ -77,7 +82,24 @@ __device__ __forceinline__ float sqrt_approx(float x) {      // 2^-23 relative (
   return r;
 }
 
-__device__ __forceinline__ float4 zero4() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+// x, but computed anew for all the compiler knows: what follows from it is not
+// moved out of a loop, where it would take registers away from every stage.
+__device__ __forceinline__ int here(int x) {
+  asm volatile("" : "+r"(x));
+  return x;
+}
+
+__device__ __forceinline__ void put2(float* f, float a, float b) {
+  *reinterpret_cast<float2*>(f) = make_float2(a, b);
+}
+template <int NP>
+__device__ __forceinline__ void load2(const float* f, float* v) {
+#pragma unroll
+  for (int k = 0; k < NP; ++k) {
+    const float2 a = reinterpret_cast<const float2*>(f)[k];
+    v[2 * k] = a.x; v[2 * k + 1] = a.y;
+  }
+}
 
 // --------------------------------------------------------------------------
 // low band
@@ -87,40 +109,33 @@ template <int TW>
 struct LowShared {
   float m[6][8][TW + 2 * R_LF + 4];     // mixed linear light, both images, 8 rows
   float x[5][4][TW + 2 * R_LF];         // the five planes
-  float l[5][4][TW], c[5][4][TW];       // blurred along the row; the centre
+  float l[5][4][TW];                    // blurred along the row
+  float c[5][20][TW];                   // the planes again, until their blur is ready
   float d[3][4][TW];                    // low-band difference terms
   float lut[256];
 };
 
 // Four rows of a symmetric column blur in transposed form: every input is added
 // into the outputs it reaches, so what is kept are 2R + 2 partial sums, not
-// inputs. `acc` is a ring of S groups of four of them and V the group that is
-// completed (and started over) now. The outputs lag the inputs by R rows.
-template <int V, int S, int R>
+// inputs. The first group of four is completed now; as every sum is rewritten
+// anyway, the others move up a group for free, and all steps are the same code.
+// The outputs lag the inputs by R rows.
+template <int S, int R>
 __device__ __forceinline__ void down_step(float (&acc)[4 * S], const float (&in)[4],
                                           const Blur<R>& b, float (&out)[4]) {
   // output k of group q lies at 4q - R + k from the first input
 #pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    float t = acc[V * 4 + k];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int d = R + j - k;
-      if (d <= R) t = fmaf(b.w[d], in[j], t);
-    }
-    out[k] = t;
-  }
-#pragma unroll
-  for (int q = 1; q <= S; ++q) {
+  for (int q = 0; q <= S; ++q) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      float t = q == S ? 0.0f : acc[(V + q) % S * 4 + k];
+      float t = q == S ? 0.0f : acc[q * 4 + k];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int e = R + j - k - 4 * q, d = e < 0 ? -e : e;
         if (d <= R) t = fmaf(b.w[d], in[j], t);
       }
-      acc[(V + q) % S * 4 + k] = t;
+      if (q) acc[(q - 1) * 4 + k] = t;
+      else out[k] = t;
     }
   }
 }
@@ -142,120 +157,189 @@ __device__ __forceinline__ float light(const T* f, long i, const Plan& p, const 
                                       : Eotf<T, false>::get(f, i, p.inv_l, lut);
 }
 
-// Pixels ix, ix + 1 of row iy of this scale, three channels.
-template <typename T, bool HALF>
-__device__ __forceinline__ void light_pair(const T* f, long sc, long sh, int iy, int ix, bool pairs,
-                                           const Plan& p, const float* lut, float2 (&v)[3]) {
-  int m0 = ix, m1 = ix + 1;
-  if (iy < 0 || iy >= p.h) iy = mirror(iy, p.h);
-  if (ix < 0 || ix + 1 >= p.w) {
-    m0 = mirror(ix, p.w);
-    m1 = mirror(ix + 1, p.w);
-  }
-  if (!HALF) {
-    f += iy * sh + m0;
-    if (pairs && m1 == m0 + 1) {
-#pragma unroll
-      for (int k = 0; k < 3; ++k) v[k] = light2(f + k * sc, p, lut);
-    } else {
-#pragma unroll
-      for (int k = 0; k < 3; ++k)
-        v[k] = make_float2(light(f + k * sc, 0, p, lut), light(f + k * sc, m1 - m0, p, lut));
-    }
-  } else {
-    // the 2x2 mean, the last row and column of the image repeated
-    f += 2 * iy * sh;
-    const long dy = 2 * iy + 1 < p.h0 ? sh : 0;
-    const bool whole = pairs && 2 * m0 + 1 < p.w0 && 2 * m1 + 1 < p.w0;
-    const int m[2] = {m0, m1};
-#pragma unroll
-    for (int k = 0; k < 3; ++k) {
-      float o[2];
-#pragma unroll
-      for (int q = 0; q < 2; ++q) {
-        const T* g = f + k * sc + 2 * m[q];
-        if (whole) {
-          const float2 a = light2(g, p, lut), b = light2(g + dy, p, lut);
-          o[q] = 0.25f * ((a.x + a.y) + (b.x + b.y));
-        } else {
-          const int dx = 2 * m[q] + 1 < p.w0 ? 1 : 0;
-          o[q] = 0.25f * ((light(g, 0, p, lut) + light(g, dx, p, lut)) +
-                          (light(g + dy, 0, p, lut) + light(g + dy, dx, p, lut)));
-        }
-      }
-      v[k] = make_float2(o[0], o[1]);
-    }
-  }
+// The samples behind two neighbouring pixels, as they are in memory.
+template <typename T> struct PairOf { typedef unsigned int type; };
+template <> struct PairOf<unsigned char> { typedef unsigned short type; };
+template <> struct PairOf<float> { typedef float2 type; };
+
+// Every iteration takes four rows further, in two halves:
+//   first   linear light and cone mixes; the long blur along the rows
+//   second  XYB; the long blur down the columns
+// The latter keeps partial sums in registers. Half of the warps carry them, for
+// two columns each, and do both blurs; the others have their registers to
+// themselves for the pixelwise work. Each has a loop of its own, barrier for
+// barrier the same. Input is asked for half an iteration before it is used.
+//
+// half: where the 2x2 means of the linear input go, planes [n][x, y][channel],
+// or null.
+template <int TW>
+constexpr int low_columns() {      // warps of either half; see the tasks below
+  int w = (5 * TW / 2 + 31) / 32;
+  while (2 * (TW + 2 * R_LF + 4) > 64 * w - 5 * TW / 2 || 2 * (TW + 2 * R_LF) > 32 * w) ++w;
+  return w;
 }
 
-template <typename T, int TW, bool HALF>
-__global__ __launch_bounds__((5 * TW + 127) / 128 * 128) void low_kernel(
+template <typename T, int TW>
+__global__ __launch_bounds__(low_columns<TW>() * 64) void low_kernel(
     const T* __restrict__ x, const T* __restrict__ y, Shape sh, bool pairs, const Plan p,
-    const float* __restrict__ lut_g, float* __restrict__ rest, float* __restrict__ dc) {
+    const float* __restrict__ lut_g, float* __restrict__ rest, float* __restrict__ dc,
+    float* __restrict__ half, Shape hs) {
   extern __shared__ float4 smem[];
   LowShared<TW>& s = *reinterpret_cast<LowShared<TW>*>(smem);
-  constexpr int NT = (5 * TW + 127) / 128 * 128, CX = TW + 2 * R_LF, CM = CX + 4, NQ = CX / 4;
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int n = blockIdx.z, x0 = blockIdx.x * TW, y0 = blockIdx.y * p.tile_h;
+  constexpr int NC = low_columns<TW>() * 32, CX = TW + 2 * R_LF, CM = CX + 4;
+  // tasks of 2 x 2 pixels; what does not fit the workers goes to columns to spare
+  constexpr int NL = CM / 2 * 4, NX = CX / 2 * 4, IDLE = NC - 5 * TW / 2;
+  static_assert(NL <= NC + IDLE && NX <= NC, "one task per thread");
+  const int tid = threadIdx.x, n = blockIdx.z, x0 = blockIdx.x * TW, y0 = blockIdx.y * p.tile_h;
   const int rows = min(p.tile_h, p.h - y0), groups = (rows + 3) / 4;
-  const bool edge = x0 < 18 || x0 + TW + 18 > p.w || y0 < 18 || y0 + rows + 24 > p.h;
+  const bool edge_x = !pairs || x0 < 18 || x0 + TW + 18 > p.w;
+  const auto near_edge = [&](int i) {
+    return edge_x || y0 - 40 + 4 * i < R_LF || y0 - 14 + 4 * i > p.h;
+  };
   if (is_u8<T>::value && tid < 256) s.lut[tid] = lut_g[tid];
+  x += n * sh.sn;
+  y += n * sh.sn;
+  half += n * hs.sn;
 
-  const bool busy = tid < 5 * TW;                // (whole warps to spare)
-  const int pl = busy ? tid / TW : 0, col = tid % TW;     // what this thread blurs downwards
-  const int cx = x0 + col;
-  const float gx = cx < p.w ? p.lf.gain(cx, p.w) : 0.0f;
-  float* dst = rest + row_at(p, 5 * n + pl, y0) + cx;
-  float acc[32], cen[16];
+  // Task t of iteration i: rows y0 - 18 + 4i .. The pixels just outside the
+  // image are mirrored ones.
+  typedef typename PairOf<T>::type raw_t;
+  const auto ask = [&](int t, int i, raw_t (&raw)[2][3]) {
+    const int r = t / (CM / 2), c = t - r * (CM / 2);
+    const int iy = y0 - R_LF - 2 + 4 * i + (r & 1) * 2, ix = x0 - R_LF - 2 + 2 * c;
+    const T* f = r >> 1 ? y : x;
+    if (__builtin_expect(near_edge(i), 0)) {
+      const int m0 = mirror(ix, p.w), m1 = mirror(ix + 1, p.w);
 #pragma unroll
-  for (int k = 0; k < 32; ++k) acc[k] = 0.0f;
-#pragma unroll
-  for (int k = 0; k < 16; ++k) cen[k] = 0.0f;
-
-  for (int i = 0; i <= 10 + groups; ++i) {
-    __syncthreads();
-    // linear light, mixed: rows y0 - 18 + 4i ..
-    if (i <= 8 + groups) {
-      for (int t = tid; t < (CM / 2) * 8; t += NT) {
-        const int r = t / (CM / 2), c = t - r * (CM / 2), j = r & 3, img = r >> 2;
-        const int iy = y0 - R_LF - 2 + 4 * i + j, ix = x0 - R_LF - 2 + 2 * c;
-        if (edge && (iy < -2 || iy >= p.h + 2 || ix < -2 || ix >= p.w + 2)) continue;
-        float2 v[3];
-        light_pair<T, HALF>((img ? y : x) + n * sh.sn, sh.sc, sh.sh, iy, ix, pairs, p, s.lut, v);
-        float2* o = reinterpret_cast<float2*>(s.m[img * 3][(4 * i + j) & 7]) + c;
+      for (int e = 0; e < 2; ++e) {
+        const T* g = f + mirror(iy + e, p.h) * sh.sh;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
-          const float a = p.mix[k][0], b = p.mix[k][1], d = p.mix[k][2];
-          o[k * (8 * CM / 2)] = make_float2(fmaf(a, v[0].x, fmaf(b, v[1].x, d * v[2].x)),
-                                            fmaf(a, v[0].y, fmaf(b, v[1].y, d * v[2].y)));
+          const T a[2] = {g[k * sh.sc + m0], g[k * sh.sc + m1]};
+          raw[e][k] = *reinterpret_cast<const raw_t*>(a);
+        }
+      }
+    } else {
+      f += iy * sh.sh + ix;
+#pragma unroll
+      for (int e = 0; e < 2; ++e)
+#pragma unroll
+        for (int k = 0; k < 3; ++k) raw[e][k] = *reinterpret_cast<const raw_t*>(f + e * sh.sh + k * sh.sc);
+    }
+  };
+  const auto mix = [&](int t, int i, const raw_t (&raw)[2][3]) {
+    const int r = t / (CM / 2), c = t - r * (CM / 2);
+    float2 v[2][3];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      float2* o = reinterpret_cast<float2*>(s.m[(r >> 1) * 3][(4 * i + (r & 1) * 2 + e) & 7]) + c;
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        T a[2];
+        *reinterpret_cast<raw_t*>(a) = raw[e][k];
+        v[e][k] = make_float2(light(a, 0, p, s.lut), light(a, 1, p, s.lut));
+      }
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const float a = p.mix[k][0], b = p.mix[k][1], d = p.mix[k][2];
+        o[k * (8 * CM / 2)] = make_float2(fmaf(a, v[e][0].x, fmaf(b, v[e][1].x, d * v[e][2].x)),
+                                          fmaf(a, v[e][0].y, fmaf(b, v[e][1].y, d * v[e][2].y)));
+      }
+    }
+    const int cy = (r & 1) * 2 - R_LF - 2 + 4 * i, cx = 2 * c - R_LF - 2;
+    if (hs.sn && cy >= 0 && cy < rows && cx >= 0 && cx < TW && x0 + cx < p.w) {
+      float* o = half + (r >> 1) * 3 * hs.sc + (y0 + cy) / 2 * hs.sh + (x0 + cx) / 2;
+#pragma unroll
+      for (int k = 0; k < 3; ++k)
+        o[k * hs.sc] = 0.25f * ((v[0][k].x + v[0][k].y) + (v[1][k].x + v[1][k].y));
+    }
+  };
+
+  if (tid < NC) {
+    const int ctx = 2 * tid, pl = ctx / TW, col = ctx - pl * TW, cx = x0 + col;   // two columns
+    const float gx[2] = {cx < p.w ? p.lf.gain(cx, p.w) : 0.0f, cx + 1 < p.w ? p.lf.gain(cx + 1, p.w) : 0.0f};
+    float* dst = rest + row_at(p, 5 * n + pl, y0) + cx;
+    float acc[2][32];
+#pragma unroll
+    for (int k = 0; k < 32; ++k) acc[0][k] = acc[1][k] = 0.0f;
+    const int spare = ctx >= 5 * TW ? tid - 5 * TW / 2 + NL - IDLE : NL;       // task
+    raw_t raw[2][3];
+    if (spare < NL) ask(spare, 0, raw);
+    for (int i = 0; i <= 10 + groups; ++i) {
+      const bool on = i >= 2 && i <= 9 + groups && ctx < 5 * TW;
+      __syncthreads();
+      if (on) {        // rows y0 - 24 + 4i .. of the five planes, eight pixels
+        const int t = here(tid), r = t / (TW / 8), q = 2 * (t - r * (TW / 8));     // plane * 4 + row
+        const float4* f = reinterpret_cast<const float4*>(s.x[0][r]) + q;
+        // samples are added to the outputs as they come: as many operations as
+        // with pairs of samples, a third of the registers
+        float o[8];
+        float4 mid[2];
+#pragma unroll
+        for (int k = 0; k < 10; ++k) {
+          const float4 a = f[k];
+          const float v[4] = {a.x, a.y, a.z, a.w};
+          if (k == 4 || k == 5) mid[k - 4] = a;
+#pragma unroll
+          for (int c = 0; c < 4; ++c)
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+              const int e = 4 * k + c - R_LF - u, d = e < 0 ? -e : e;
+              if (d <= R_LF) o[u] = e == -R_LF ? p.lf.w[d] * v[c] : fmaf(p.lf.w[d], v[c], o[u]);
+            }
+        }
+        float4* g = reinterpret_cast<float4*>(s.l[0][r]) + q;
+        g[0] = make_float4(o[0], o[1], o[2], o[3]);
+        g[1] = make_float4(o[4], o[5], o[6], o[7]);
+        g = reinterpret_cast<float4*>(s.c[r >> 2][i % 5 * 4 + (r & 3)]) + q;
+        g[0] = mid[0];
+        g[1] = mid[1];
+      }
+      if (spare < NL && i <= 8 + groups) mix(spare, i, raw);
+      __syncthreads();
+      if (spare < NL && i < 8 + groups) ask(spare, i + 1, raw);
+      if (on) {        // output rows y0 - 40 + 4i ..
+        const bool edge = near_edge(i);
+        float in[2][4], out[2][4], old[2][4];
+        const float2* f = reinterpret_cast<const float2*>(s.l[pl][0] + col);
+        const float2* c = reinterpret_cast<const float2*>(s.c[pl][(i + 1) % 5 * 4] + col);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 a = f[j * (TW / 2)], b = c[j * (TW / 2)];
+          in[0][j] = a.x; in[1][j] = a.y;
+          old[0][j] = b.x; old[1][j] = b.y;
+        }
+        down_step<8>(acc[0], in[0], p.lf, out[0]);
+        down_step<8>(acc[1], in[1], p.lf, out[1]);
+        if (i >= 10 && cx < p.ws) {
+          const int oy = y0 - 40 + 4 * i, left = y0 + rows - oy;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float gy = edge ? p.lf.gain(min(oy + j, p.h - 1), p.h) : 1.0f;
+            const float a = out[0][j] * gx[0] * gy, b = out[1][j] * gx[1] * gy;
+            if (j < left)
+              *reinterpret_cast<float2*>(dst + j * static_cast<long>(p.ws)) =
+                  make_float2(old[0][j] - a, old[1][j] - b);
+            if (pl >= 2) {
+              const float w = p.wdc[pl - 2];
+              *reinterpret_cast<float2*>(s.d[pl - 2][j] + col) = make_float2(w * (a * a), w * (b * b));
+            }
+          }
+          dst += 4 * static_cast<long>(p.ws);
         }
       }
     }
-    // rows y0 - 24 + 4i .. of the five planes, blurred along the row
-    if (busy && i >= 2 && i <= 9 + groups) {
-      const int r = tid / (TW / 4), qc = tid - r * (TW / 4);     // plane * 4 + row
-      const float4* f = reinterpret_cast<const float4*>(s.x[0][r]) + qc;
-      float v[36];
-#pragma unroll
-      for (int k = 0; k < 9; ++k) {
-        const float4 a = f[k];
-        v[4 * k] = a.x; v[4 * k + 1] = a.y; v[4 * k + 2] = a.z; v[4 * k + 3] = a.w;
-      }
-      float o[4];
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        float t = p.lf.w[0] * v[16 + q];
-#pragma unroll
-        for (int k = 1; k <= R_LF; ++k) t = fmaf(p.lf.w[k], v[16 + q - k] + v[16 + q + k], t);
-        o[q] = t;
-      }
-      float4* g = reinterpret_cast<float4*>(s.l[0][r]) + qc;
-      g[0] = make_float4(o[0], o[1], o[2], o[3]);
-      g[5 * TW] = make_float4(v[16], v[17], v[18], v[19]);      // s.c
-    }
-    // the low-band difference, rows y0 + 4(i - 11) ..
-    if (i >= 11 && tid < TW) {
-      const int j = tid / (TW / 4), qc = tid % (TW / 4), oy = y0 + 4 * (i - 11) + j, ox = x0 + 4 * qc;
+    return;
+  }
+
+  const int me = tid - NC;
+  raw_t raw[2][3];
+  if (me < NL - IDLE) ask(me, 0, raw);
+  for (int i = 0; i <= 10 + groups; ++i) {
+    __syncthreads();
+    if (i <= 8 + groups && me < NL - IDLE) mix(here(me), i, raw);
+    if (i >= 11 && me < TW) {        // the low-band difference, rows y0 - 44 + 4i ..
+      const int t = here(me), j = t / (TW / 4), qc = t - j * (TW / 4), oy = y0 - 44 + 4 * i + j, ox = x0 + 4 * qc;
       if (oy < y0 + rows && ox < p.w) {
         const float4* f = reinterpret_cast<const float4*>(s.d[0][j]) + qc;
         const float4 a = f[0], b = f[TW], c = f[2 * TW];
@@ -264,88 +348,72 @@ __global__ __launch_bounds__((5 * TW + 127) / 128 * 128) void low_kernel(
       }
     }
     __syncthreads();
-    // XYB rows y0 - 20 + 4i ..: half a warp per image, 16 pixel quads
-    if (i >= 1 && i <= 8 + groups && warp < NQ / 4) {
-      const int q = warp * 16 + (lane & 15), img = lane >> 4, j = q / NQ, qc = q - j * NQ;
-      const int iy = y0 - R_LF + 4 * (i - 1) + j, ix = x0 - R_LF + 4 * qc;
-      const float4* row[5];
-#pragma unroll
-      for (int a = 0; a < 5; ++a)
-        row[a] = reinterpret_cast<const float4*>(s.m[img * 3][(4 * i - 4 + j + a) & 7]) + qc;
-      float cur[3][4];
+    if (i < 8 + groups && me < NL - IDLE) ask(here(me), i + 1, raw);
+    // XYB rows y0 - 20 + 4i ..: half a warp per image
+    if (i >= 1 && i <= 8 + groups && me < NX) {
+      const int t = here(me), img = (t >> 4) & 1, q = (t >> 5) * 16 + (t & 15);
+      const int j = q / (CX / 2) * 2, qc = q % (CX / 2);
+      const bool edge = near_edge(i);
+      float cur[3][2][2];
 #pragma unroll
       for (int k = 0; k < 3; ++k) {
-        float v[8], mid[4];
+        float v[2][6], mid[2][2];
 #pragma unroll
-        for (int a = 0; a < 5; ++a) {
-          const float4 u = row[a][k * (8 * CM / 4)], z = row[a][k * (8 * CM / 4) + 1];
-          const float r[8] = {u.x, u.y, u.z, u.w, z.x, z.y, z.z, z.w};
-          const float w = p.w5[a < 2 ? 2 - a : a - 2];
+        for (int a = 0; a < 6; ++a) {
+          float r[6];
+          load2<3>(s.m[img * 3 + k][(4 * i - 4 + j + a) & 7] + 2 * qc, r);
 #pragma unroll
-          for (int b = 0; b < 8; ++b) v[b] = a ? fmaf(w, r[b], v[b]) : w * r[b];
-          if (a == 2) {
+          for (int e = 0; e < 2; ++e) {
+            const int d = a - e - 2;
+            if (d < -2 || d > 2) continue;
+            const float w = p.w5[d < 0 ? -d : d];
 #pragma unroll
-            for (int b = 0; b < 4; ++b) mid[b] = r[b + 2];
+            for (int b = 0; b < 6; ++b) v[e][b] = d == -2 ? w * r[b] : fmaf(w, r[b], v[e][b]);
+            if (d == 0) mid[e][0] = r[2], mid[e][1] = r[3];
           }
         }
 #pragma unroll
-        for (int a = 0; a < 4; ++a) {
-          const float bl = fmaf(p.w5[2], v[a] + v[a + 4], fmaf(p.w5[1], v[a + 1] + v[a + 3],
-                                                              p.w5[0] * v[a + 2]));
-          const float pre = fmaxf(bl, 0.0f) + p.bias[k];
-          const float g = fmaf(19.245013259874995f * 0.6931471805599453f,
-                               lg2_approx(pre + 9.9710635769299145f), -23.16046239805755f);
-          const float sens = fmaxf(fdiv(g, pre), 1e-4f);
-          cur[k][a] = fmaxf((mid[a] + p.bias[k]) * sens, p.bias[k]);
+        for (int e = 0; e < 2; ++e)
+#pragma unroll
+          for (int a = 0; a < 2; ++a) {
+            const float* t = v[e] + a;
+            const float bl = fmaf(p.w5[2], t[0] + t[4], fmaf(p.w5[1], t[1] + t[3], p.w5[0] * t[2]));
+            const float pre = fmaxf(bl, 0.0f) + p.bias[k];
+            const float g = fmaf(19.245013259874995f * 0.6931471805599453f,
+                                 lg2_approx(pre + 9.9710635769299145f), -23.16046239805755f);
+            const float c = (mid[e][a] + p.bias[k]) * fmaxf(div_approx(g, pre), 1e-4f);
+            cur[k][e][a] = c < p.bias[k] ? p.bias[k] : c;      // NaN stays
+          }
+      }
+      if (edge) {      // the blurs see zeros outside the image
+        const int iy = y0 - R_LF + 4 * (i - 1) + j, ix = x0 - R_LF + 2 * qc;
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+#pragma unroll
+          for (int a = 0; a < 2; ++a) {
+            const bool in = iy + e >= 0 && iy + e < p.h && ix + a >= 0 && ix + a < p.w;
+#pragma unroll
+            for (int k = 0; k < 3; ++k) cur[k][e][a] = in ? cur[k][e][a] : 0.0f;
+          }
+      }
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        float o[3][2];
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+          const float vx = cur[0][e][a] - cur[1][e][a], vy = cur[0][e][a] + cur[1][e][a];
+          const float vb = cur[2][e][a];
+          const float ux = __shfl_xor_sync(0xffffffffu, vx, 16);
+          const float uy = __shfl_xor_sync(0xffffffffu, vy, 16);
+          const float ub = __shfl_xor_sync(0xffffffffu, vb, 16);
+          o[0][a] = img ? ux - vx : vx;
+          o[1][a] = img ? uy - vy : vy;
+          o[2][a] = fmaf(-C_BY, o[1][a], ub - vb);
         }
-      }
-      float o[3][4];
-#pragma unroll
-      for (int a = 0; a < 4; ++a) {
-        float vx = cur[0][a] - cur[1][a], vy = cur[0][a] + cur[1][a], vb = cur[2][a];
-        if (edge && !(iy >= 0 && iy < p.h && ix + a >= 0 && ix + a < p.w)) vx = vy = vb = 0.0f;
-        const float ux = __shfl_xor_sync(0xffffffffu, vx, 16);
-        const float uy = __shfl_xor_sync(0xffffffffu, vy, 16);
-        const float ub = __shfl_xor_sync(0xffffffffu, vb, 16);
-        o[0][a] = img ? ux - vx : vx;
-        o[1][a] = img ? uy - vy : vy;
-        o[2][a] = fmaf(-C_BY, o[1][a], ub - vb);
-      }
-      float4* f = reinterpret_cast<float4*>(s.x[img * 2][j]) + qc;
-      f[0] = make_float4(o[0][0], o[0][1], o[0][2], o[0][3]);
-      f[CX] = make_float4(o[1][0], o[1][1], o[1][2], o[1][3]);
-      if (img) f[2 * CX] = make_float4(o[2][0], o[2][1], o[2][2], o[2][3]);
-    }
-    // down the columns; output rows y0 + 4(i - 10) ..
-    if (busy && i >= 2 && i <= 9 + groups) {
-      const int g = i - 2;
-      float in[4], old[4], out[4];
-      const float* f = s.l[pl][0] + col;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) in[j] = f[j * TW];
-#define FA_STEP(V)                                                             \
-  case V: {                                                                    \
-    down_step<V, 8>(acc, in, p.lf, out);                                       \
-    for (int j = 0; j < 4; ++j) {                                              \
-      old[j] = cen[(V & 3) * 4 + j];                                           \
-      cen[(V & 3) * 4 + j] = f[(20 + j) * TW];                                 \
-    }                                                                          \
-  } break
-      switch (g & 7) {
-        FA_STEP(0); FA_STEP(1); FA_STEP(2); FA_STEP(3);
-        FA_STEP(4); FA_STEP(5); FA_STEP(6); FA_STEP(7);
-      }
-#undef FA_STEP
-      if (g >= 8 && cx < p.ws) {
-        const int oy = y0 + 4 * (g - 8), left = y0 + rows - oy;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          float low = out[j] * gx;
-          if (edge) low *= p.lf.gain(min(oy + j, p.h - 1), p.h);
-          if (j < left) dst[j * static_cast<long>(p.ws)] = old[j] - low;
-          if (pl >= 2) s.d[pl - 2][j][col] = p.wdc[pl - 2] * (low * low);
-        }
-        dst += 4 * static_cast<long>(p.ws);
+        float* g = s.x[img * 2][j + e] + 2 * qc;
+        put2(g, o[0][0], o[0][1]);
+        put2(g + 4 * CX, o[1][0], o[1][1]);
+        if (img) put2(g + 8 * CX, o[2][0], o[2][1]);
       }
     }
   }
@@ -359,8 +427,9 @@ __global__ __launch_bounds__((5 * TW + 127) / 128 * 128) void low_kernel(
 // each need a margin of the stage before.
 template <int TW>
 struct BandShared {
-  float h[5][4][TW + 32];       // from x0 - 16: rest, blurred down
-  float u[4][12][TW + 20];      // from x0 - 9: hx0, hy0, hx1, hy1
+  float t[4][4 * (TW + 20) + TW + 4];   // rest blurred along the row, a column per thread
+  float h[5][4][TW + 20];       // from x0 - 10: and down (plane 4 from x0)
+  float u[4][12][TW + 20];      // from x0 - 10: hx0, hy0, hx1, hy1
   float ul[4][4][TW + 20];      //   blurred down
   float mu[4][12][TW + 8];      // from x0 - 4: line filter input, uhf and hf
   float mm[2][20][TW + 8];      //   mf, which is ready earlier
@@ -389,7 +458,7 @@ __device__ __forceinline__ float half_open(float r0, float r1, float lo, float h
 }
 __device__ __forceinline__ float malta_diff(float r0, float r1, const Malta& m) {
   const float den = fmaf(0.5f, fabsf(r0) + fabsf(r1), m.n1);
-  return fdiv(fmaf(m.w0, r0 - r1, m.w1 * half_open(r0, r1, 0.55f, 1.05f)), den);
+  return div_approx(fmaf(m.w0, r0 - r1, m.w1 * half_open(r0, r1, 0.55f, 1.05f)), den);
 }
 __device__ __forceinline__ float l2_asym(float r0, float r1, const float (&w)[2]) {
   const float d = r0 - r1, v = half_open(r0, r1, 0.4f, 1.0f);
@@ -446,21 +515,23 @@ __device__ __forceinline__ float malta(const float (&d)[NR][NC], int r, int c) {
   return t;
 }
 
-// A 4 x 2 task of the line filter: rows [r0, r0 + 2) of the ring m.
-template <bool DENSE, int NR, int W>
-__device__ __forceinline__ void malta_task(const float (&m)[NR][W], int row, int qc, float weight,
+// A 4 x 2 task of the line filter; m is its first quad in row 0 of a ring of
+// nr rows, W floats each, and the samples it needs start at `row`.
+template <bool DENSE, int W>
+__device__ __forceinline__ void malta_task(const float4* m, int nr, int row, float weight,
                                            float4* o0, float4* o1) {
   float d[10][12];
+  const float4* f = m + row * (W / 4);
+  const float4* const end = m + nr * (W / 4);
 #pragma unroll
   for (int a = 0; a < 10; ++a) {
-    int r = row + a;
-    if (r >= NR) r -= NR;
-    const float4* f = reinterpret_cast<const float4*>(m[r]) + qc;
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
       const float4 v = f[k];
       d[a][4 * k] = v.x; d[a][4 * k + 1] = v.y; d[a][4 * k + 2] = v.z; d[a][4 * k + 3] = v.w;
     }
+    f += W / 4;
+    if (f >= end) f -= nr * (W / 4);
   }
   float o[2][4];
 #pragma unroll
@@ -518,92 +589,325 @@ __device__ __forceinline__ void put4(float* f, const float (&v)[4]) {
 
 constexpr int BW = 12;         // warps
 
+template <bool V> struct Flag { static constexpr bool value = V; };
+
+// Every iteration moves each stage four rows on. The stages alternate between
+// two half iterations, so two barriers serve the whole chain:
+//   first   the column blurs and the line filter
+//   second  the row blur of the input and the pointwise work
+// The long column blur is the odd one out: its state are partial sums in
+// registers, so that an input row is read once. Half of the warps do the line
+// filter, which needs all registers there are, the other half carry those sums;
+// each half has a loop of its own, barrier for barrier the same.
 template <int TW>
-__global__ __launch_bounds__(BW * 32) void bands_kernel(const float* __restrict__ rest, const Plan p, float* __restrict__ ac_g,
-                             float* __restrict__ act_g) {
+__global__ __launch_bounds__(BW * 32) void bands_kernel(const float* __restrict__ rest, const Plan p,
+                                                        float* __restrict__ ac_g,
+                                                        float* __restrict__ act_g) {
   extern __shared__ float4 smem[];
   BandShared<TW>& s = *reinterpret_cast<BandShared<TW>*>(smem);
-  constexpr int QH = (TW + 32) / 4, QU = (TW + 20) / 4, QA = (TW + 12) / 4, QO = TW / 4;
+  constexpr int NU = TW + 20, NE = TW + 4, QU = NU / 4, QA = (TW + 12) / 4, QO = TW / 4;
+  constexpr int NCTX = 4 * NU + NE;
+  static_assert(NCTX <= BW * 32, "two columns per thread of half the block");
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int n = blockIdx.z, x0 = blockIdx.x * TW, y0 = blockIdx.y * p.tile_h;
   const int rows = min(p.tile_h, p.h - y0), last = 6 + (rows + 3) / 4;
-  const bool edge = x0 < 16 || x0 + TW + 20 > p.w || y0 < 32 || y0 + rows + 32 > p.h;
+  const bool edge_x = x0 < 20 || x0 + TW + 20 > p.w;
   rest += row_at(p, 5 * n, 0);
   ac_g += row_at(p, n, 0);
   act_g += row_at(p, n, 0);
+  // In iteration i the hf blur, the uhf blur and the output start at rows
+  // y0 - 11, y0 - 18 and y0 - 28 (+ 4i); the line filter two below the last.
+  const auto near_edge = [&](int i) {
+    return edge_x || y0 - 28 + 4 * i < 8 || y0 + 4 * i + 12 > p.h;
+  };
 
-  for (int t = tid; t < 24 * TW; t += BW * 32) s.ac[0][t] = 0.0f;
+  // The next input rows, y0 + 4i .., blurred along the row, four pixels a task:
+  // planes 0..3 from x0 - 9, plane 4 from x0 - 1. Asked for half an iteration
+  // before they are used.
+  const auto ask = [&](int t, int i, bool edge, float (&raw)[20], unsigned& out) {
+    const int pl = t < 4 * NU ? t / NU : 4, c = t - pl * NU;
+    const int bw = pl < 4 ? QU : NE / 4, row = c / bw, bq = c - row * bw;
+    const int iy = y0 + 4 * i + row, bx = x0 - 16 + (pl < 4 ? 0 : 8) + 4 * bq;
+    const float4* f = reinterpret_cast<const float4*>(rest + row_at(p, pl, iy) + bx);
+    const float4* g[5];
+    out = 0;
+#pragma unroll
+    for (int k = 0; k < 5; ++k) g[k] = f + k;
+    if (__builtin_expect(edge, 0)) {
+      // outside: any address, and a note to take zeros; no branch around a load
+      const bool in_y = iy >= 0 && iy < p.h;
+#pragma unroll
+      for (int k = 0; k < 5; ++k)
+        if (!(in_y && bx + 4 * k >= 0 && bx + 4 * k < p.ws)) {
+          g[k] = reinterpret_cast<const float4*>(rest);
+          out |= 1u << k;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+      const float4 a = *g[k];
+      raw[4 * k] = a.x; raw[4 * k + 1] = a.y; raw[4 * k + 2] = a.z; raw[4 * k + 3] = a.w;
+    }
+  };
+  const auto across = [&](int t, bool edge, float (&raw)[20], unsigned out) {
+    const int pl = t < 4 * NU ? t / NU : 4, c = t - pl * NU;
+    const int bw = pl < 4 ? QU : NE / 4, row = c / bw, bq = c - row * bw;
+    if (__builtin_expect(edge, 0)) {
+#pragma unroll
+      for (int k = 0; k < 20; ++k) raw[k] = out >> (k / 4) & 1 ? 0.0f : raw[k];
+    }
+    float o[4];
+    blur_across(p.hf, raw, o);
+    put4(s.t[row] + pl * NU + 4 * bq, o);
+  };
+  // Split the input into mf and what is above it: rows ra .., columns x0 - 10 ..
+  const auto split = [&](auto flag, int i, const auto& between) {
+    constexpr bool E = decltype(flag)::value;
+    const int t = here(tid - 6 * 32), j = t / (NU / 2), qc = t - j * (NU / 2), iy = y0 - 11 + 4 * i + j, ix = x0 - 10 + 2 * qc;
+    const bool in_y = !E || (iy >= 0 && iy < p.h), inside = in_y && (!E || (ix >= 0 && ix < p.ws));
+    float c[4][2], mf[5][2];
+    const float* const at = inside ? rest + row_at(p, 0, iy) + ix : rest;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) load2<1>(at + row_at(p, k, 0), c[k]);
+    between();        // while those are on their way
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      if (!inside) c[k][0] = c[k][1] = 0.0f;
+      load2<1>(s.h[k][j] + 2 * qc, mf[k]);
+    }
+    const int co = 2 * qc - 10, cm = 2 * qc - 6;
+    const bool core = co >= 0 && co < TW;
+    mf[4][0] = mf[4][1] = 0.0f;
+    if (core) load2<1>(s.h[4][j] + co, mf[4]);
+    const float gy = E && in_y ? p.hf.gain(iy, p.h) : 1.0f;
+    float hx[2][2], hy[2][2], mx[2], my[2], ac[2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+      const bool in = !E || (in_y && ix + a >= 0 && ix + a < p.w);
+      const float g = E ? (in ? gy * p.hf.gain(ix + a, p.w) : 0.0f) : 1.0f;
+      // rounded here for both images alike: were only one of the differences
+      // below fused with its product, equal images would not cancel
+      const float mx0 = __fmul_rn(mf[0][a], g), my0 = __fmul_rn(mf[1][a], g);
+      const float mdx = __fmul_rn(mf[2][a], g), mdy = __fmul_rn(mf[3][a], g);
+      const float mx1 = mx0 - mdx, my1 = my0 - mdy;
+      const float db = fmaf(C_BY, mdy, mf[4][a] * g);
+      const float sx[2] = {c[0][a] - mx0, (c[0][a] - c[2][a]) - mx1};
+      const float sy[2] = {c[1][a] - my0, (c[1][a] - c[3][a]) - my1};
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const float sup = fmaf(div_approx(46.0f, fmaf(sy[m], sy[m], 46.0f)), 1.0f - 0.653020556257f,
+                               0.653020556257f);
+        hx[m][a] = in ? sx[m] * sup : 0.0f;
+        hy[m][a] = in ? sy[m] : 0.0f;
+      }
+      const float bx0 = remove0(mx0, 0.29f), bx1 = remove0(mx1, 0.29f);
+      const float by0 = amplify0(my0, 0.1f), by1 = amplify0(my1, 0.1f);
+      mx[a] = in ? malta_diff(bx0, bx1, p.mal[4]) : 0.0f;
+      my[a] = in ? malta_diff(by0, by1, p.mal[5]) : 0.0f;
+      const float dx = bx0 - bx1, dy = by0 - by1;
+      ac[a] = fmaf(p.wmf[0], dx * dx, fmaf(p.wmf[1], dy * dy, p.wmf[2] * (db * db)));
+    }
+    const int ru = (4 * i + j) % 12;
+    put2(s.u[0][ru] + 2 * qc, hx[0][0], hx[0][1]);
+    put2(s.u[1][ru] + 2 * qc, hy[0][0], hy[0][1]);
+    put2(s.u[2][ru] + 2 * qc, hx[1][0], hx[1][1]);
+    put2(s.u[3][ru] + 2 * qc, hy[1][0], hy[1][1]);
+    if (cm >= 0 && cm < TW + 8) {
+      float* f = s.mm[0][(4 * i + j) % 20] + cm;
+      put2(f, mx[0], mx[1]);
+      put2(f + 20 * (TW + 8), my[0], my[1]);
+    }
+    if (core) put2(s.ac[(4 * i + j) % 24] + co, ac[0], ac[1]);
+  };
+  // The two upper bands and the activity: rows rb .., columns x0 - 6 ..
+  const auto upper = [&](auto flag, int i) {
+    constexpr bool E = decltype(flag)::value;
+    constexpr int NP = (TW + 12) / 2;
+    const int t = here(tid), j = t / NP, qc = t - j * NP, iy = y0 - 18 + 4 * i + j, ix = x0 - 6 + 2 * qc;
+    if (j >= 4) return;
+    const int rc_ = (4 * i + j - 7 + 24) % 12;
+    float v[4][10], c[4][2];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      load2<5>(s.ul[k][j] + 2 * qc, v[k]);
+      load2<1>(s.u[k][rc_] + 4 + 2 * qc, c[k]);
+    }
+    const bool in_y = !E || (iy >= 0 && iy < p.h);
+    const float gy = E && in_y ? p.uhf.gain(iy, p.h) : 1.0f;
+    float act[2][2], md[4][2], l2[2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+      const bool in = !E || (in_y && ix + a >= 0 && ix + a < p.w);
+      const float g = E ? (in ? gy * p.uhf.gain(ix + a, p.w) : 0.0f) : 1.0f;
+      float lo[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float* q = v[k] + 4 + a;
+        // rounded, here and below: equal images have to cancel, whatever is fused
+        lo[k] = __fmul_rn(fmaf(p.uhf.w[3], q[-3] + q[3], fmaf(p.uhf.w[2], q[-2] + q[2],
+                          fmaf(p.uhf.w[1], q[-1] + q[1], p.uhf.w[0] * q[0]))), g);
+      }
+      float ux[2], uy[2], hx[2], hy[2];
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const float lx = lo[2 * m], ly = soft_clamp(lo[2 * m + 1], 28.4691806922f);
+        ux[m] = remove0(c[2 * m][a] - lx, 0.04f);
+        uy[m] = __fmul_rn(soft_clamp(c[2 * m + 1][a] - ly, 5.19175294647f), 2.69313763794f);
+        hx[m] = remove0(lx, 1.5f);
+        hy[m] = amplify0(__fmul_rn(ly, 2.155f), 0.132f);
+        const float xd = (ux[m] + hx[m]) * 2.5f, yd = (uy[m] + hy[m]) * 0.4f;
+        // sqrt(e + off) - sqrt(off), without the cancellation
+        const float e = 6.19424080439f * sqrt_approx(fmaf(xd, xd, yd * yd));
+        constexpr float off = (float)(6.19424080439 * 12.61050594197);
+        constexpr float root = 8.838128222070164f;
+        act[m][a] = in ? div_approx(e, sqrt_approx(e + off) + root) : 0.0f;
+      }
+      md[0][a] = in ? malta_diff(ux[0], ux[1], p.mal[0]) : 0.0f;
+      md[1][a] = in ? malta_diff(uy[0], uy[1], p.mal[1]) : 0.0f;
+      md[2][a] = in ? malta_diff(hx[0], hx[1], p.mal[2]) : 0.0f;
+      md[3][a] = in ? malta_diff(hy[0], hy[1], p.mal[3]) : 0.0f;
+      l2[a] = l2_asym(hx[0], hx[1], p.l2[0]) + l2_asym(hy[0], hy[1], p.l2[1]);
+    }
+    const int ru = (4 * i + j) % 12, cm = 2 * qc - 2, co = 2 * qc - 6;
+    put2(s.a[0][(4 * i + j) & 15] + 2 * qc, act[0][0], act[0][1]);
+    put2(s.a[1][(4 * i + j) & 15] + 2 * qc, act[1][0], act[1][1]);
+    if (cm >= 0 && cm < TW + 8) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) put2(s.mu[k][ru] + cm, md[k][0], md[k][1]);
+    }
+    if (co >= 0 && co < TW) {
+      float* f = s.ac[(4 * i + j - 7 + 48) % 24] + co;
+      const float2 q = *reinterpret_cast<const float2*>(f);
+      put2(f, q.x + l2[0], q.y + l2[1]);
+    }
+  };
+  // Everything meets: rows re ..
+  const auto meet = [&](auto flag, int i) {
+    constexpr bool E = decltype(flag)::value;
+    const int t = here((warp > 5 ? 32 : 0) + lane), j = t / QO, qc = t - j * QO, iy = y0 - 28 + 4 * i + j, ix = x0 + 4 * qc;
+    if (j >= 4) return;
+    float m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+      float v[4];
+      load4<1>(s.mo[k][(j + 2) & 3] + 4 * qc, v);
+#pragma unroll
+      for (int a = 0; a < 4; ++a) m[a] += v[a];
+    }
+    const int rs = (4 * i + j - 17 + 48) % 24;
+    if (j < 2) {      // these two rows are output next time
+      int rn = rs + 4;
+      if (rn >= 24) rn -= 24;
+      float v[4];
+      load4<1>(s.ac[rn] + 4 * qc, v);
+#pragma unroll
+      for (int a = 0; a < 4; ++a) v[a] += m[a];
+      put4(s.ac[rn] + 4 * qc, v);
+    }
+    if (i < 7 || iy >= y0 + rows || (E && ix >= p.ws)) return;
+    float act[2][4], v[4];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      float w[16];
+      load4<4>(s.al[k][j] + 4 * qc, w);
+      blur_across(p.mask, w, act[k]);
+    }
+    load4<1>(s.ac[rs] + 4 * qc, v);
+    const float gy = E ? p.mask.gain(iy, p.h) : 1.0f;
+    float oa[4], om[4];
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+      const bool in = !E || ix + a < p.w;
+      const float g = E && in ? gy * p.mask.gain(ix + a, p.w) : 1.0f;
+      const float d = (act[0][a] - act[1][a]) * g;
+      oa[a] = fmaf(10.0f, d * d, j < 2 ? v[a] : v[a] + m[a]);
+      // the padding never wins a minimum in the erosion
+      om[a] = in ? act[0][a] * g : INFINITY;
+    }
+    put4(ac_g + row_at(p, 0, iy) + ix, oa);
+    put4(act_g + row_at(p, 0, iy) + ix, om);
+  };
 
-  for (int i = 0; i <= last; ++i) {
-    // first image row of: the hf blur; the uhf blur; the output. The line
-    // filter's output starts two rows below the latter.
-    const int ra = y0 - 11 + 4 * i, rb = y0 - 18 + 4 * i, re = y0 - 28 + 4 * i, rc = re + 2;
-    __syncthreads();
-    // ---- first half
-    // Line filter: rows rc .. rc + 3, two at a time.
-    if (warp < 6 && i >= 6) {
-      const int t = lane, qc = t % QO, half = t / QO;
-      if (half < 2) {
-        float4* o0 = reinterpret_cast<float4*>(s.mo[warp][2 * half]) + qc;
-        float4* o1 = reinterpret_cast<float4*>(s.mo[warp][2 * half + 1]) + qc;
-        // uhf and hf rows sit in the ring at (row - (y0 - 18)) % 12, mf at
-        // (row - (y0 - 11)) % 20; here minus the filter's 4, plus a multiple
-        const int ru = (rc + 2 * half - 4 - y0 + 18 + 12) % 12;
-        const int rm = (rc + 2 * half - 4 - y0 + 11 + 40) % 20;
+  if (warp < 6) {
+    // Line filter: planes 0, 1 are uhf, 2, 3 hf, 4, 5 mf. The first four sit in
+    // the ring at (row - (y0 - 18)) % 12, mf at (row - (y0 - 11)) % 20.
+    const int nr = warp < 4 ? 12 : 20, half = lane / QO, qc = lane - half * QO;
+    const float4* ring = reinterpret_cast<const float4*>(warp < 4 ? s.mu[warp][0] : s.mm[warp - 4][0]) + qc;
+    float4* mo = reinterpret_cast<float4*>(s.mo[warp][2 * half]) + qc;
+    for (int i = -5; i <= last; ++i) {
+      const bool edge = near_edge(i);
+      __syncthreads();
+      if (i >= 6 && lane < 2 * QO) {
+        const int row = (4 * i + 2 * half + (warp < 4 ? -12 : -19 + 20)) % nr;
         const float wt = (warp & 1) ? 1.0f : p.xmul;
         if (warp < 2)
-          malta_task<true>(s.mu[warp], ru, qc, wt, o0, o1);
-        else if (warp < 4)
-          malta_task<false>(s.mu[warp], ru, qc, wt, o0, o1);
+          malta_task<true, TW + 8>(ring, nr, row, wt, mo, mo + QO);
         else
-          malta_task<false>(s.mm[warp - 4], rm, qc, wt, o0, o1);
+          malta_task<false, TW + 8>(ring, nr, row, wt, mo, mo + QO);
       }
-    }
-    // rest, blurred down: rows ra ..
-    if (warp >= 6 && warp < 10 && ra < y0 + rows + 9) {
-      const int t = (warp - 6) * 32 + lane;
-      if (t < 5 * QH) {
-        const int pl = t / QH, qc = t % QH, ix = x0 - 16 + 4 * qc;
-        float o[4][4];
-        if (ix >= 0 && ix < p.ws) {
-          const float* f = rest + ix;
-          blur_down(p.hf, [&](int a) {
-            const int r = ra - R_HF + a;
-            return r >= 0 && r < p.h ? *reinterpret_cast<const float4*>(f + row_at(p, pl, r)) : zero4();
-          }, o);
-        } else {
-#pragma unroll
-          for (int j = 0; j < 4; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+      __syncthreads();
+      if (warp < 5) {
+        if (i >= 3) {
+          if (__builtin_expect(edge, 0)) upper(Flag<true>(), i); else upper(Flag<false>(), i);
         }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) put4(s.h[pl][j] + 4 * qc, o[j]);
+      } else if (i >= 6) {
+        if (__builtin_expect(edge, 0)) meet(Flag<true>(), i); else meet(Flag<false>(), i);
       }
     }
-    // the hf input, blurred down: rows rb ..
-    if ((warp == 6 || warp >= 10) && i >= 3) {
-      const int t = (warp == 6 ? 2 : warp - 10) * 32 + lane;
-      if (t < 4 * QU) {
-        const int pl = t / QU, qc = t % QU;
-        const int r0 = (rb - R_UHF - (y0 - 11) + 24) % 12;
+    return;
+  }
+
+  // two neighbouring columns
+  const int ctx = 2 * (tid - 6 * 32), cpl = ctx < 4 * NU ? ctx / NU : 4, ccol = ctx - cpl * NU;
+  const int slot = (warp & 2) ? (warp < 8 ? warp - 6 : warp - 8) : -1;     // on the other schedulers
+  float acc[2][16];
+#pragma unroll
+  for (int k = 0; k < 16; ++k) acc[0][k] = acc[1][k] = 0.0f;
+  for (int i = -5; i <= last; ++i) {
+    const bool edge = near_edge(i), more = 4 * i < rows + 16;
+    __syncthreads();
+    float raw[2][20];
+    unsigned out[2];
+    if (more) {
+#pragma unroll
+      for (int a = 0; a < 2; ++a)
+        if (tid - 6 * 32 + a * 6 * 32 < NCTX) ask(here(tid - 6 * 32) + a * 6 * 32, i, edge, raw[a], out[a]);
+    }
+    if (i >= -4 && ctx < NCTX) {
+      float in[2][4], o[2][4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 a = *reinterpret_cast<const float2*>(s.t[j] + ctx);
+        in[0][j] = a.x; in[1][j] = a.y;
+      }
+      down_step<4>(acc[0], in[0], p.hf, o[0]);
+      down_step<4>(acc[1], in[1], p.hf, o[1]);
+      if (i >= 0) {
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+          const int c = ccol + a + (cpl < 4 ? 1 : -1);
+          if (c < 0 || c >= (cpl < 4 ? NU : TW)) continue;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) s.h[cpl][j][c] = o[a][j];
+        }
+      }
+    }
+    if (slot >= 0 && i >= 3) {
+      int t = here(slot * 32 + lane);
+      float o[4][4];
+      if (t < 4 * QU) {                                   // the hf input
+        const int pl = t / QU, qc = t % QU, r0 = (4 * i - 10 + 24) % 12;
         const float* f = s.u[pl][0] + 4 * qc;
-        float o[4][4];
         blur_down(p.uhf, [&](int a) {
           int r = r0 + a;
           if (r >= 12) r -= 12;
-          return *reinterpret_cast<const float4*>(f + r * (TW + 20));
+          return *reinterpret_cast<const float4*>(f + r * NU);
         }, o);
 #pragma unroll
         for (int j = 0; j < 4; ++j) put4(s.ul[pl][j] + 4 * qc, o[j]);
-      }
-    }
-    // activity, blurred down: rows re ..
-    if (warp >= 10 && i >= 7) {
-      const int t = (warp - 10) * 32 + lane;
-      if (t < 2 * QA) {
-        const int pl = t / QA, qc = t % QA;
-        const int r0 = re - R_MASK - (y0 - 18);
+      } else if ((t -= 4 * QU) < 2 * QA && i >= 7) {      // activity
+        const int pl = t / QA, qc = t % QA, r0 = 4 * i - 16;
         const float* f = s.a[pl][0] + 4 * qc;
-        float o[4][4];
         blur_down(p.mask, [&](int a) {
           return *reinterpret_cast<const float4*>(f + ((r0 + a) & 15) * (TW + 12));
         }, o);
@@ -612,168 +916,19 @@ __global__ __launch_bounds__(BW * 32) void bands_kernel(const float* __restrict_
       }
     }
     __syncthreads();
-    // ---- second half
-    // Split rest into mf and what is above it: rows ra .., columns x0 - 9 ..
-    if (warp < 3 && ra < y0 + rows + 9) {
-      const int t = warp * 32 + lane;
-      if (t < 4 * QU) {
-        const int qc = t % QU, j = t / QU, iy = ra + j, ix = x0 - 9 + 4 * qc;
-        float mf[5][4], c[4][4];
+    const auto rows_done = [&] {
+      if (!more) return;
 #pragma unroll
-        for (int k = 0; k < 5; ++k) {
-          float v[20];
-          load4<5>(s.h[k][j] + 4 * qc, v);
-          blur_across(p.hf, v, mf[k]);
-        }
-        const bool in_y = iy >= 0 && iy < p.h;
-#pragma unroll
-        for (int k = 0; k < 4; ++k)
-#pragma unroll
-          for (int a = 0; a < 4; ++a)
-            c[k][a] = in_y && ix + a >= 0 && ix + a < p.ws ? rest[row_at(p, k, iy) + ix + a] : 0.0f;
-        const float gy = edge && in_y ? p.hf.gain(iy, p.h) : 1.0f;
-        const int ru = (4 * i + j) % 12, rm = (4 * i + j) % 20, rs = (4 * i + j) % 24;
-        float hx[2][4], hy[2][4];
-#pragma unroll
-        for (int a = 0; a < 4; ++a) {
-          const bool in = !edge || (in_y && ix + a >= 0 && ix + a < p.w);
-          const float g = edge && in ? gy * p.hf.gain(ix + a, p.w) : 1.0f;
-          const float mx0 = mf[0][a] * g, my0 = mf[1][a] * g, mdx = mf[2][a] * g, mdy = mf[3][a] * g;
-          const float mx1 = mx0 - mdx, my1 = my0 - mdy;
-          const float db = fmaf(C_BY, mdy, mf[4][a] * g);
-          const float sx[2] = {c[0][a] - mx0, (c[0][a] - c[2][a]) - mx1};
-          const float sy[2] = {c[1][a] - my0, (c[1][a] - c[3][a]) - my1};
-#pragma unroll
-          for (int m = 0; m < 2; ++m) {
-            const float sup = fmaf(fdiv(46.0f, fmaf(sy[m], sy[m], 46.0f)), 1.0f - 0.653020556257f,
-                                   0.653020556257f);
-            hx[m][a] = in ? sx[m] * sup : 0.0f;
-            hy[m][a] = in ? sy[m] : 0.0f;
-          }
-          const float bx0 = remove0(mx0, 0.29f), bx1 = remove0(mx1, 0.29f);
-          const float by0 = amplify0(my0, 0.1f), by1 = amplify0(my1, 0.1f);
-          const int cm = 4 * qc + a - 5, co = cm - 4;
-          if (cm >= 0 && cm < TW + 8) {
-            s.mm[0][rm][cm] = in ? malta_diff(bx0, bx1, p.mal[4]) : 0.0f;
-            s.mm[1][rm][cm] = in ? malta_diff(by0, by1, p.mal[5]) : 0.0f;
-          }
-          if (co >= 0 && co < TW) {
-            const float dx = bx0 - bx1, dy = by0 - by1;
-            s.ac[rs][co] = fmaf(p.wmf[0], dx * dx, fmaf(p.wmf[1], dy * dy, p.wmf[2] * (db * db)));
-          }
-        }
-        put4(s.u[0][ru] + 4 * qc, hx[0]);
-        put4(s.u[1][ru] + 4 * qc, hy[0]);
-        put4(s.u[2][ru] + 4 * qc, hx[1]);
-        put4(s.u[3][ru] + 4 * qc, hy[1]);
-      }
-    }
-    // The two upper bands and the activity: rows rb .., columns x0 - 6 ..
-    if (warp >= 3 && warp < 6 && i >= 3) {
-      const int t = (warp - 3) * 32 + lane;
-      if (t < 4 * QA) {
-        const int qc = t % QA, j = t / QA, iy = rb + j, ix = x0 - 6 + 4 * qc;
-        const int rc_ = (rb + j - (y0 - 11) + 24) % 12;
-        float lo[4][4], c[4][4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          float v[12], w[8];
-          load4<3>(s.ul[k][j] + 4 * qc, v);
-          blur_across(p.uhf, v, lo[k]);
-          load4<2>(s.u[k][rc_] + 4 * qc, w);
-#pragma unroll
-          for (int a = 0; a < 4; ++a) c[k][a] = w[3 + a];
-        }
-        const bool in_y = iy >= 0 && iy < p.h;
-        const float gy = edge && in_y ? p.uhf.gain(iy, p.h) : 1.0f;
-        float act[2][4], md[4][4], l2[4];
-#pragma unroll
-        for (int a = 0; a < 4; ++a) {
-          const bool in = !edge || (in_y && ix + a >= 0 && ix + a < p.w);
-          const float g = edge && in ? gy * p.uhf.gain(ix + a, p.w) : 1.0f;
-          float ux[2], uy[2], hx[2], hy[2];
-#pragma unroll
-          for (int m = 0; m < 2; ++m) {
-            const float lx = lo[2 * m][a] * g;
-            const float ly = soft_clamp(lo[2 * m + 1][a] * g, 28.4691806922f);
-            ux[m] = remove0(c[2 * m][a] - lx, 0.04f);
-            uy[m] = soft_clamp(c[2 * m + 1][a] - ly, 5.19175294647f) * 2.69313763794f;
-            hx[m] = remove0(lx, 1.5f);
-            hy[m] = amplify0(ly * 2.155f, 0.132f);
-            const float xd = (ux[m] + hx[m]) * 2.5f, yd = (uy[m] + hy[m]) * 0.4f;
-            // sqrt(e + off) - sqrt(off), without the cancellation
-            const float e = 6.19424080439f * sqrt_approx(fmaf(xd, xd, yd * yd));
-            constexpr float off = (float)(6.19424080439 * 12.61050594197);
-            constexpr float root = 8.838128222070164f;
-            act[m][a] = in ? fdiv(e, sqrt_approx(e + off) + root) : 0.0f;
-          }
-          md[0][a] = in ? malta_diff(ux[0], ux[1], p.mal[0]) : 0.0f;
-          md[1][a] = in ? malta_diff(uy[0], uy[1], p.mal[1]) : 0.0f;
-          md[2][a] = in ? malta_diff(hx[0], hx[1], p.mal[2]) : 0.0f;
-          md[3][a] = in ? malta_diff(hy[0], hy[1], p.mal[3]) : 0.0f;
-          l2[a] = l2_asym(hx[0], hx[1], p.l2[0]) + l2_asym(hy[0], hy[1], p.l2[1]);
-        }
-        const int ru = (4 * i + j) % 12, ra_ = (4 * i + j) & 15;
-#pragma unroll
-        for (int m = 0; m < 2; ++m) put4(s.a[m][ra_] + 4 * qc, act[m]);
-        const int cm = 4 * qc - 2;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          float2* f = reinterpret_cast<float2*>(s.mu[k][ru]) + 2 * qc - 1;
-          if (qc > 0) f[0] = make_float2(md[k][0], md[k][1]);
-          if (qc < QA - 1) f[1] = make_float2(md[k][2], md[k][3]);
-        }
-        const int rs = (rb + j - (y0 - 11) + 48) % 24;
-#pragma unroll
-        for (int a = 0; a < 4; ++a) {
-          const int co = cm + a - 4;
-          if (co >= 0 && co < TW) s.ac[rs][co] += l2[a];
-        }
-      }
-    }
-    // Everything meets: rows re ..
-    if (warp >= 6 && warp < 8 && i >= 6) {
-      const int t = (warp - 6) * 32 + lane;
-      if (t < TW) {
-        const int qc = t % QO, j = t / QO, iy = re + j, ix = x0 + 4 * qc;
-        float m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int k = 0; k < 6; ++k) {
-          float v[4];
-          load4<1>(s.mo[k][(j + 2) & 3] + 4 * qc, v);
-#pragma unroll
-          for (int a = 0; a < 4; ++a) m[a] += v[a];
-        }
-        const int rs = (re + j - (y0 - 11) + 48) % 24;
-        if (j < 2) {      // these two rows are output next time
-          int rn = rs + 4;
-          if (rn >= 24) rn -= 24;
-#pragma unroll
-          for (int a = 0; a < 4; ++a) s.ac[rn][4 * qc + a] += m[a];
-        }
-        if (i >= 7 && iy < y0 + rows && ix < p.ws) {
-          float act[2][4], v[4];
-#pragma unroll
-          for (int k = 0; k < 2; ++k) {
-            float w[16];
-            load4<4>(s.al[k][j] + 4 * qc, w);
-            blur_across(p.mask, w, act[k]);
-          }
-          load4<1>(s.ac[rs] + 4 * qc, v);
-          const float gy = edge ? p.mask.gain(iy, p.h) : 1.0f;
-          float oa[4], om[4];
-#pragma unroll
-          for (int a = 0; a < 4; ++a) {
-            const bool in = !edge || ix + a < p.w;
-            const float g = edge && in ? gy * p.mask.gain(ix + a, p.w) : 1.0f;
-            const float d = (act[0][a] - act[1][a]) * g;
-            oa[a] = fmaf(10.0f, d * d, j < 2 ? v[a] : v[a] + m[a]);
-            // the padding never wins a minimum in the erosion
-            om[a] = in ? act[0][a] * g : INFINITY;
-          }
-          put4(ac_g + row_at(p, 0, iy) + ix, oa);
-          put4(act_g + row_at(p, 0, iy) + ix, om);
-        }
+      for (int a = 0; a < 2; ++a)
+        if (tid - 6 * 32 + a * 6 * 32 < NCTX) across(here(tid - 6 * 32) + a * 6 * 32, edge, raw[a], out[a]);
+    };
+    if (warp < 11 && i >= 0 && 4 * i < rows + 20 && tid - 6 * 32 < 2 * NU) {
+      if (__builtin_expect(edge, 0)) split(Flag<true>(), i, rows_done);
+      else split(Flag<false>(), i, rows_done);
+    } else {
+      rows_done();
+      if (warp == 11 && i >= 6) {
+        if (__builtin_expect(edge, 0)) meet(Flag<true>(), i); else meet(Flag<false>(), i);
       }
     }
   }
@@ -816,9 +971,9 @@ __global__ void finish_kernel(const float* __restrict__ dc, const float* __restr
 #pragma unroll
         for (int c = 0; c < 3; ++c) {
           const int q = ix + 4 * c - 4;
-          const float4 t = r >= 0 && r < p.h && q >= 0 && q < p.ws
-                               ? *reinterpret_cast<const float4*>(act + static_cast<long>(r) * p.ws + q)
-                               : make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
+          const bool in = r >= 0 && r < p.h && q >= 0 && q < p.ws;
+          float4 t = *reinterpret_cast<const float4*>(in ? act + static_cast<long>(r) * p.ws + q : act);
+          if (!in) t = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
           v[a][4 * c] = t.x; v[a][4 * c + 1] = t.y; v[a][4 * c + 2] = t.z; v[a][4 * c + 3] = t.w;
         }
       }
@@ -845,8 +1000,8 @@ __global__ void finish_kernel(const float* __restrict__ dc, const float* __restr
         }
         const float mask = fmaf(0.45f, m0, fmaf(0.3f, m1, 0.25f * m2));
         constexpr float S = (float)(1.0 / (17.83 * 0.79079917404));
-        const float g_ac = fmaf(S, fdiv(2.5485944793f, fmaf(0.451936922203f, mask, 0.829591754942f)), S);
-        const float g_dc = fmaf(S, fdiv(0.505054525019f, fmaf(3.87449418804f, mask, 0.20025578522f)), S);
+        const float g_ac = fmaf(S, div_approx(2.5485944793f, fmaf(0.451936922203f, mask, 0.829591754942f)), S);
+        const float g_dc = fmaf(S, div_approx(0.505054525019f, fmaf(3.87449418804f, mask, 0.20025578522f)), S);
         float d = sqrtf(fmaf(dv[c], g_dc * g_dc, av[c] * (g_ac * g_ac)));
         if (half) d = fmaf(0.85f, d, 0.5f * (c < 2 ? h2.x : h2.y));
         o[c] = d;
@@ -1010,7 +1165,7 @@ static Malta make_malta(double w, double norm1, double up, double down, double m
           static_cast<float>(norm1)};
 }
 
-static Plan make_plan(int h, int w, int h0, int w0, double inv_l, bool linear, double it,
+static Plan make_plan(int h, int w, double inv_l, bool linear, double it,
                       double asym, double xmul) {
   static const double mix[3][3] = {{0.29956550340058319, 0.63373087833825936, 0.077705617820981968},
                                    {0.22158691104574774, 0.69391388044116142, 0.0987313588422},
@@ -1020,8 +1175,6 @@ static Plan make_plan(int h, int w, int h0, int w0, double inv_l, bool linear, d
   p.h = h;
   p.w = w;
   p.ws = (w + 3) & ~3;
-  p.h0 = h0;
-  p.w0 = w0;
   p.inv_l = static_cast<float>(inv_l);
   p.linear = linear;
   p.xmul = static_cast<float>(xmul);
@@ -1078,18 +1231,18 @@ struct Job {
   bool pairs;
   int device;
   cudaStream_t st;
-  float *rest, *dc, *ac, *act, *half;
+  float *rest, *dc, *ac, *act;
   int n;                       // images in this chunk
 };
 
-template <typename T, int TW, bool HALF>
-static int run_low(const Job& j, Plan p, int sms) {
+template <typename T, int TW>
+static int run_low(const Job& j, Plan p, float* half, const Shape& hs, int sms) {
   const int cols = div_up(p.w, TW), device = j.device;
-  p.tile_h = pick_tile_h(static_cast<long>(cols) * j.n, p.h, sms, 2 * R_LF + 8);
+  p.tile_h = pick_tile_h(static_cast<long>(cols) * j.n, p.h, sms, 2 * R_LF + 12);
   FA_LAUNCH_BIG(sizeof(LowShared<TW>), dim3(cols, div_up(p.h, p.tile_h), j.n),
-                (5 * TW + 127) / 128 * 128, j.st,
-                low_kernel<T, TW, HALF>)(static_cast<const T*>(j.x), static_cast<const T*>(j.y), j.sh,
-                                         j.pairs, p, j.lut, j.rest, j.dc);
+                low_columns<TW>() * 64, j.st,
+                low_kernel<T, TW>)(static_cast<const T*>(j.x), static_cast<const T*>(j.y), j.sh, j.pairs,
+                                   p, j.lut, j.rest, j.dc, half, hs);
   FA_LAUNCH_CHECK();
   return FA_OK;
 }
@@ -1097,7 +1250,7 @@ static int run_low(const Job& j, Plan p, int sms) {
 template <int TW>
 static int run_bands(const Job& j, Plan p, int sms) {
   const int cols = div_up(p.w, TW), device = j.device;
-  p.tile_h = pick_tile_h(static_cast<long>(cols) * j.n, p.h, sms, 24);
+  p.tile_h = pick_tile_h(static_cast<long>(cols) * j.n, p.h, sms, 40);
   FA_LAUNCH_BIG(sizeof(BandShared<TW>), dim3(cols, div_up(p.h, p.tile_h), j.n), BW * 32, j.st,
                 bands_kernel<TW>)(j.rest, p, j.ac, j.act);
   FA_LAUNCH_CHECK();
@@ -1123,8 +1276,8 @@ FA_API int fa_iqa_cuda_butteraugli(const void* x, const void* y, int dtype, int 
   using namespace fa::iqa;
   if (N < 1 || H < 8 || W < 8) return FA_E_SHAPE;
   const bool two = min(H, W) >= 15;
-  Plan full = make_plan(H, W, H, W, inv_l, linear != 0, intensity, asym, xmul);
-  Plan half = make_plan((H + 1) / 2, (W + 1) / 2, H, W, inv_l, linear != 0, intensity, asym, xmul);
+  const Plan full = make_plan(H, W, inv_l, linear != 0, intensity, asym, xmul);
+  const Plan half = make_plan((H + 1) / 2, (W + 1) / 2, 1.0, true, intensity, asym, xmul);
   const long plane = static_cast<long>(H) * full.ws, hplane = static_cast<long>(half.h) * half.ws;
   // as many images at a time as make up about a 1080p frame
   const int chunk = static_cast<int>(min(static_cast<long>(N), max(1L, (1L << 21) / plane)));
@@ -1132,7 +1285,7 @@ FA_API int fa_iqa_cuda_butteraugli(const void* x, const void* y, int dtype, int 
   const long np = want_map ? 0 : 3L * N * fb;
   if (!work) {
     if (!work_bytes) return FA_E_ARG;
-    *work_bytes = 8 * np + 4 * (8 * plane + (two ? hplane : 0)) * chunk;
+    *work_bytes = 8 * np + 4 * (8 * plane + (two ? 6 * hplane : 0)) * chunk;
     return FA_OK;
   }
   if (!x || !y || !out || (dtype == FA_U8 && !lut)) return FA_E_ARG;
@@ -1141,48 +1294,61 @@ FA_API int fa_iqa_cuda_butteraugli(const void* x, const void* y, int dtype, int 
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   const Device dev = device_info();
   const bool big_low = dev.shared >= (int)sizeof(LowShared<96>);
-  const bool big_bands = dev.shared >= (int)sizeof(BandShared<64>);
+  const bool big_bands = dev.shared >= (int)sizeof(BandShared<60>);
   float* f = static_cast<float*>(work);
-  float2* partial = reinterpret_cast<float2*>(f + (8 * plane + (two ? hplane : 0)) * chunk);
+  float2* partial = reinterpret_cast<float2*>(f + (8 * plane + (two ? 6 * hplane : 0)) * chunk);
+  // The planes of the full scale: rest (5), dc, ac, act, and the half-size
+  // image. Once `rest` is used up, all of the half scale fits in its place.
   for (int n0 = 0; n0 < N; n0 += chunk) {
-    Job j{x, y, static_cast<const float*>(lut), {N, 3, H, W, sn, sc, sh}, false, device, st,
-          f, f + 5 * plane * chunk, f + 6 * plane * chunk, f + 7 * plane * chunk, f + 8 * plane * chunk,
-          min(chunk, N - n0)};
-    for (int k = two ? 1 : 0; k >= 0; --k) {
-      const Plan& p = k ? half : full;
-      int rc = FA_OK;
-      FA_IQA_DISPATCH(dtype, {
-        Job t = j;
-        t.x = static_cast<const scalar_t*>(x) + n0 * sn;
-        t.y = static_cast<const scalar_t*>(y) + n0 * sn;
-        t.pairs = pairs_aligned<scalar_t>(t.x, t.y, t.sh);
-        rc = big_low ? (k ? run_low<scalar_t, 96, true>(t, p, dev.sms)
-                          : run_low<scalar_t, 96, false>(t, p, dev.sms))
-                     : (k ? run_low<scalar_t, 48, true>(t, p, dev.sms)
-                          : run_low<scalar_t, 48, false>(t, p, dev.sms));
-      })
+    const int m = min(chunk, N - n0);
+    const auto planes = [&](long size) {
+      return Job{nullptr, nullptr, static_cast<const float*>(lut), {}, false, device, st, f,
+                 f + 5 * size * chunk, f + 6 * size * chunk, f + 7 * size * chunk, m};
+    };
+    float* const lin = f + 8 * plane * chunk;
+    float* const hmap = f + 8 * hplane * chunk;
+    const Shape hs{m, 3, half.h, half.w, two ? 6 * hplane : 0, hplane, half.ws};
+    Job j = planes(plane);
+    int rc = FA_OK;
+    FA_IQA_DISPATCH(dtype, {
+      j.x = static_cast<const scalar_t*>(x) + n0 * sn;
+      j.y = static_cast<const scalar_t*>(y) + n0 * sn;
+      j.sh = {m, 3, H, W, sn, sc, sh};
+      j.pairs = pairs_aligned<scalar_t>(static_cast<const scalar_t*>(j.x),
+                                        static_cast<const scalar_t*>(j.y), j.sh);
+      rc = big_low ? run_low<scalar_t, 96>(j, full, lin, hs, dev.sms)
+                   : run_low<scalar_t, 48>(j, full, lin, hs, dev.sms);
+    })
+    if (rc == FA_OK) rc = big_bands ? run_bands<60>(j, full, dev.sms) : run_bands<28>(j, full, dev.sms);
+    if (rc != FA_OK) return rc;
+    if (two) {
+      Job t = planes(hplane);
+      t.x = lin;
+      t.y = lin + 3 * hplane;
+      t.sh = hs;
+      t.pairs = true;
+      rc = big_low ? run_low<float, 96>(t, half, nullptr, {}, dev.sms)
+                   : run_low<float, 48>(t, half, nullptr, {}, dev.sms);
+      if (rc == FA_OK) rc = big_bands ? run_bands<60>(t, half, dev.sms) : run_bands<28>(t, half, dev.sms);
       if (rc != FA_OK) return rc;
-      rc = big_bands ? run_bands<64>(j, p, dev.sms) : run_bands<32>(j, p, dev.sms);
-      if (rc != FA_OK) return rc;
-      const dim3 grid(div_up(p.w, FW), div_up(p.h, FH), j.n);
-      if (k)
-        finish_kernel<OUT_MAP><<<grid, 128, 0, st>>>(j.dc, j.ac, j.act, nullptr, 0, 0, p, 0.0f, j.half,
-                                                     p.ws, nullptr, 0);
-      else if (want_map)
-        finish_kernel<OUT_MAP><<<grid, 128, 0, st>>>(j.dc, j.ac, j.act, two ? j.half : nullptr, half.h,
-                                                     half.ws, p, 0.0f,
-                                                     static_cast<float*>(out) + n0 * static_cast<long>(H) * W,
-                                                     W, nullptr, 0);
-      else if (pw == 0.0)
-        finish_kernel<OUT_MAX><<<grid, 128, 0, st>>>(j.dc, j.ac, j.act, two ? j.half : nullptr, half.h,
-                                                     half.ws, p, 0.0f, nullptr, 0,
-                                                     partial + 3L * n0 * fb, fb);
-      else
-        finish_kernel<OUT_NORM><<<grid, 128, 0, st>>>(j.dc, j.ac, j.act, two ? j.half : nullptr, half.h,
-                                                      half.ws, p, static_cast<float>(pw), nullptr, 0,
-                                                      partial + 3L * n0 * fb, fb);
+      finish_kernel<OUT_MAP><<<dim3(div_up(half.w, FW), div_up(half.h, FH), m), 128, 0, st>>>(
+          t.dc, t.ac, t.act, nullptr, 0, 0, half, 0.0f, hmap, half.ws, nullptr, 0);
       FA_LAUNCH_CHECK();
     }
+    const dim3 grid(div_up(W, FW), div_up(H, FH), m);
+    const float* const from = two ? hmap : nullptr;
+    float2* const sums = partial + 3L * n0 * fb;
+    if (want_map)
+      finish_kernel<OUT_MAP><<<grid, 128, 0, st>>>(j.dc, j.ac, j.act, from, half.h, half.ws, full, 0.0f,
+                                                   static_cast<float*>(out) + n0 * static_cast<long>(H) * W,
+                                                   W, nullptr, 0);
+    else if (pw == 0.0)
+      finish_kernel<OUT_MAX><<<grid, 128, 0, st>>>(j.dc, j.ac, j.act, from, half.h, half.ws, full, 0.0f,
+                                                   nullptr, 0, sums, fb);
+    else
+      finish_kernel<OUT_NORM><<<grid, 128, 0, st>>>(j.dc, j.ac, j.act, from, half.h, half.ws, full,
+                                                    static_cast<float>(pw), nullptr, 0, sums, fb);
+    FA_LAUNCH_CHECK();
   }
   if (!want_map) {
     score_kernel<<<N, 256, 0, st>>>(partial, fb, static_cast<double>(H) * W, static_cast<float>(pw),
