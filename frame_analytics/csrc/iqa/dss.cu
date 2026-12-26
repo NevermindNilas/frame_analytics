@@ -132,10 +132,11 @@ struct Row {
 };
 
 // What the pooling reads: 0 for anything a float32 similarity would round to 1
-// with bits to spare, else [2^-31, 2); -1 for a NaN.
-constexpr float D_MIN = 4.656612873077393e-10f;
+// with bits to spare, else [2^-31, 2); -1 for a NaN. The correlation term of
+// two opposite images may round to 2 or just above.
+constexpr float D_MIN = 4.656612873077393e-10f, D_MAX = 1.99999988079071f;
 __device__ __forceinline__ float clean(float d) {
-  return d >= D_MIN ? d : (d != d ? -1.0f : 0.0f);
+  return d >= D_MIN ? fminf(d, D_MAX) : (d != d ? -1.0f : 0.0f);
 }
 
 // Which entry of its stratum of 2^thin a sample takes
@@ -350,23 +351,24 @@ __device__ __forceinline__ FF sum_largest(Pool& s, const float4* m, int groups, 
       }
     __syncthreads();
     if (s.bin < 0) break;
-    k -= s.above;
-    extra = s.extra;                   // entries of the bin beyond the k-th
+    k -= s.above;                      // entries to take from the bin
+    extra = s.extra;                   // and those to leave
     hi = lo + ((s.bin + 1) << shift);
     lo += s.bin << shift;
     if (extra == 0 || shift == 0) break;
     shift = max(shift - BIN_BITS, 0);
     __syncthreads();
   }
-  // everything from lo up; if that is too much, lo is the k-th largest itself
+  // everything from lo up; if that is too much, the bin is a single value
+  const int from = extra ? lo + 1 : lo;
   FF sum = {0.0f, 0.0f};
   for (int c = 0; c < chunks; ++c) {
     if (chunks > 1) e.load(m, groups, c);
     float f = 0.0f;
-    e.each([&](float v) { f += order(v) >= lo ? v : 0.0f; });
+    e.each([&](float v) { f += order(v) >= from ? v : 0.0f; });
     sum.add(f);
   }
-  if (tid == 0 && extra) sum.add_prod(-static_cast<float>(extra), value(lo));
+  if (tid == 0 && extra) sum.add_prod(static_cast<float>(k), value(lo));
   return sum;
 }
 

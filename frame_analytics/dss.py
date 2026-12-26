@@ -226,14 +226,14 @@ _NATIVE_CONST: dict = {}
 
 def _native_constants(sigma_weight: float, sigma_similarity: float):
     """The 3-tap Gaussian's outer tap and the subband weights as a C array, or
-    None if a kept subband is not one the kernels compute."""
+    None if a kept subband is not one the kernels compute, or none is kept."""
     key = (sigma_weight, sigma_similarity)
     hit = _NATIVE_CONST.get(key, 0)
     if hit == 0:
         wfull, kept = _freq_weights(_DCT_SIZE, sigma_weight, torch.device("cpu"))
         g = _gaussian_kernel(_KERNEL_SIZE, sigma_similarity, torch.device("cpu"), torch.float64)
         hit = None
-        if set(kept) <= set(_NATIVE_BANDS):
+        if kept and set(kept) <= set(_NATIVE_BANDS):
             w = [float(wfull[b]) for b in _NATIVE_BANDS]
             hit = (math.sqrt(float(g[0, 0])), (ctypes.c_double * len(w))(*w))
         if len(_NATIVE_CONST) < 64:

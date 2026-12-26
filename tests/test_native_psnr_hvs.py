@@ -135,9 +135,58 @@ def test_eps_and_nan(dev, name):
     x, y, L = pair(dtype=torch.float32, dev=dev)
     fn = getattr(fa, name)
     assert float(fn(x, x.clone(), data_range=L, eps=1e-10)) == pytest.approx(100.0)
+    assert math.isnan(float(fn(x, y, data_range=L, eps=math.nan)))
     y[0, 1, 20, 33] = math.nan
     assert math.isnan(float(fn(x, y, data_range=L)))
     assert math.isnan(float(fn(y, x, data_range=L)))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("bad", [math.inf, -math.inf])
+def test_infinite_samples(dev, name, bad):
+    # one infinite sample: an infinite error, or NaN once a masking energy is
+    # taken from it, whichever image has it
+    x, y, L = pair(dtype=torch.float32, dev=dev)
+    y[0, 1, 20, 33] = bad
+    fn = getattr(fa, name)
+    for a, b in ((x, y), (y, x)):
+        got = fn(a, b, data_range=L)
+        with torch_path():
+            want = fn(a, b, data_range=L)
+        assert torch.equal(got, want) or (got.isnan() and want.isnan())
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="needs CUDA")
+@pytest.mark.parametrize("name", ["mse_hvs", "mse_hvs_m"])
+def test_scratch_memory_and_graph_replay(name):
+    # the work buffer is whatever the allocator had, and a replay finds its own leftovers
+    x, y, L = pair(3, 3, 200, 184, dev="cuda")
+    score = lambda: getattr(fa, name)(x, y, data_range=L, reduction="none")
+    want = score()
+    for fill in (0, 1, 127, 255):
+        junk = torch.full((1 << 20,), fill, dtype=torch.uint8, device="cuda")
+        del junk
+        assert torch.equal(score(), want)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = score()
+    first = x.clone()
+    for src in (first, 255 - first, first):
+        x.copy_(src)
+        graph.replay()
+        assert torch.equal(out, score())
+    assert torch.equal(out, want)
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="needs CUDA")
+def test_more_images_than_a_launch_takes(monkeypatch):
+    monkeypatch.setattr(nat, "_warned", set())
+    x, y, L = pair(65536, 1, 8, 8, dev="cuda")
+    with pytest.warns(RuntimeWarning, match="PSNR-HVS kernel declined"):
+        got = fa.mse_hvs(x, y, data_range=L, reduction="none")
+    head = fa.mse_hvs(x[:-1], y[:-1], data_range=L, reduction="none")
+    torch.testing.assert_close(got[:-1], head, rtol=1e-5, atol=0.0)
 
 
 @pytest.mark.parametrize("dev", DEVICES)

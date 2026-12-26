@@ -123,10 +123,10 @@ __device__ __forceinline__ float block_hvsm(const T* x, const T* y, int64_t sh) 
       my = fmaf(q * q, K.mask[i], my);
     }
   }
-  const float emax = sqrtf(fmaxf(mx * vx.pop(), my * vy.pop()));
-  // DC is not masked. A NaN anywhere in the block reaches it, so fmaxf may
-  // drop the others.
-  float e = d[0] * d[0] * K.csf[0];
+  const float ex = mx * vx.pop(), ey = my * vy.pop(), emax = sqrtf(fmaxf(ex, ey));
+  // DC is not masked. fmaxf drops the NaN of a masking energy (an infinite
+  // sample leaves DC infinite) and those it gives the others: DC carries it.
+  float e = fmaf(d[0] * d[0], K.csf[0], 0.0f * (ex + ey));
 #pragma unroll
   for (int i = 1; i < 64; ++i) {
     const float u = fmaxf(fmaf(-K.inv[i], emax, fabsf(d[i])), 0.0f);
@@ -175,7 +175,7 @@ __global__ __launch_bounds__(BT) void blocks_kernel(const T* __restrict__ x,
   if (threadIdx.x == 0) {
     double m = v[0] / f.count;
     if (f.db) {
-      if (f.eps > 0.0 && m < f.eps) m = f.eps;
+      if (m < f.eps || f.eps != f.eps) m = f.eps;
       m = f.bias - 10.0 * log10(m);
     }
     out[blockIdx.y] = m;

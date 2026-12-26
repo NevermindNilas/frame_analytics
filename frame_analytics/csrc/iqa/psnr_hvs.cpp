@@ -100,10 +100,10 @@ FA_INLINE vf block_hvsm(const T* x, const T* y, int64_t sh) {
     const float p = f[0] - f[4], h = f[1] - f[5], e = (f[0] + f[4]) - (f[1] + f[5]);
     const float all = within + 0.0625f * (p * p + h * h + 0.5f * e * e);
     // mask energy times quadrant variances over the block's: (16/15) / (64/63)
-    en[i] = all > 0.0f ? m * (1.05f * within / all) : 0.0f;
+    en[i] = m * (all > 0.0f ? 1.05f * within / all : 0.0f);
   }
   const vf emax(std::sqrt(std::max(en[0], en[1])));
-  vf e(0.0f);
+  vf e(0.0f * (en[0] + en[1]));      // 0, or the NaN std::max may drop
   for (int i = 0; i < 8; ++i) {
     const vf t = fnmadd(vf::load(K.inv + 8 * i), emax, vabs(d[i]));
     const vf u = i ? vmax(t, vf(0.0f)) : select(t < vf(0.0f), vf(0.0f), t);   // DC keeps a NaN
@@ -143,7 +143,7 @@ int run(const void* x, const void* y, int dtype, int N, int C, int hb, int wb, i
     for (int64_t t = n * per; t < (n + 1) * per; ++t) m += sums[t];
     m /= static_cast<double>(C) * hb * wb;
     if (db) {
-      if (eps > 0.0 && m < eps) m = eps;
+      if (m < eps || std::isnan(eps)) m = eps;
       m = bias - 10.0 * std::log10(m);
     }
     out[n] = m;

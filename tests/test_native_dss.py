@@ -97,6 +97,24 @@ def test_pooling_of_uneven_maps(dev):
     check(x, y, L, percentile=1.0)
 
 
+def checkerboard(side, dev):
+    """Black and white 8x8 blocks, and the opposite image: every window away
+    from the border has the same, largest, dissimilarity."""
+    b = torch.arange(side, device=dev) // 8
+    x = (b.view(side, 1) + b).remainder(2).float().expand(1, 1, side, side)
+    return x, 1 - x
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("side", [440, 1024])          # select on the map; bracket it first
+@pytest.mark.parametrize("percentile", [1e-9, 0.05, 1.0])
+def test_equal_worst_samples(dev, side, percentile):
+    x, y = checkerboard(side, dev)
+    check(x, y, 1.0, percentile=percentile)
+    # 0..255 samples called 0..1: the correlation term rounds to its limit, -1
+    check(x * 255, y * 255, 1.0, percentile=percentile)
+
+
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("shape", [(3, 3, 96, 104), (2, 1, 736, 800)])
 def test_identity_batch_and_reduction(dev, shape):
@@ -122,6 +140,46 @@ def test_nan(dev, size):
     check(x, y, L)
     y[:] = math.nan
     assert math.isnan(float(fa.dss(x, y, data_range=L)))
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="needs CUDA")
+@pytest.mark.parametrize("shape", [(2, 3, 120, 96), (1, 1, 800, 960), (3, 1, 600, 640)])
+def test_scratch_memory_and_graph_replay(shape):
+    # the work buffer is whatever the allocator had, and a replay finds its own leftovers
+    x, y, L = pair(*shape, dev="cuda")
+    score = lambda: fa.dss(x, y, data_range=L, reduction="none")
+    want = score()
+    for fill in (0, 1, 127, 255):
+        junk = torch.full((64 << 20,), fill, dtype=torch.uint8, device="cuda")
+        del junk
+        assert torch.equal(score(), want)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = score()
+    first = x.clone()
+    for src in (first, 255 - first, first):
+        x.copy_(src)
+        graph.replay()
+        assert torch.equal(out, score())
+    assert torch.equal(out, want)
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="needs CUDA")
+def test_more_planes_than_a_launch_takes(monkeypatch):
+    monkeypatch.setattr(nat, "_warned", set())
+    x, y, L = pair(65536, 1, 8, 8, dev="cuda")
+    with pytest.warns(RuntimeWarning, match="DSS kernel declined"):
+        got = fa.dss(x, y, data_range=L, reduction="none")
+    head = fa.dss(x[:-1], y[:-1], data_range=L, reduction="none")
+    torch.testing.assert_close(got[:-1], head, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_no_subband_left(dev, calls):
+    x, y, L = pair(dev=dev)
+    with pytest.raises(RuntimeError):
+        fa.dss(x, y, data_range=L, sigma_weight=0.2)
+    assert not calls
 
 
 @pytest.mark.parametrize("dev", DEVICES)
