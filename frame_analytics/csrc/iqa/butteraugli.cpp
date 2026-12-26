@@ -602,11 +602,12 @@ void tile(const Job& J, bool halved, const Rect& q, const T* const* src, const f
   }
 }
 
-// About as many tiles as go around twice, squarish: every tile pays for a
-// margin of tens of pixels.
-Grid make_grid(int h, int w) {
+// About as many tiles as go around twice, or four times for n images, squarish:
+// every tile pays for a margin of tens of pixels.
+Grid make_grid(int h, int w, int n) {
   const double px = static_cast<double>(h) * w;
-  const double area = std::min(std::max(px / (2.0 * num_threads()), 12000.0), 384.0 * 384.0);
+  const double share = std::max(px / 2.0, px * n / 4.0) / num_threads();
+  const double area = std::min(std::max(share, 12000.0), 384.0 * 384.0);
   const double side = std::sqrt(area);
   Grid g;
   g.h = h;
@@ -624,6 +625,32 @@ int run(const void* x, const void* y, int dtype, int N, int H, int W, int64_t sn
                                    {0.22158691104574774, 0.69391388044116142, 0.0987313588422},
                                    {0.02, 0.02, 0.20480129041026129}};
   static const double bias[3] = {1.7557483643287353, 1.7557483643287353, 12.226454707163354};
+  const Grid G = make_grid(H, W, N);
+  const int64_t nt = static_cast<int64_t>(G.nx) * G.ny;
+
+  // The small tiles of a small image are mostly margin, and each would decode
+  // its share of the sRGB curve again: do that once, for up to half a megapixel.
+  if (dtype != FA_U8 && !linear && nt > 1 && static_cast<int64_t>(N) * H * W <= (1 << 19)) {
+    constexpr int ROWS = 64;
+    const int64_t s1 = (W + VL - 1) / VL * VL, s2 = s1 * H, s3 = 3 * s2;
+    Buf<float> light(static_cast<size_t>(2 * N * s3));
+    const int parts = (H + ROWS - 1) / ROWS;
+    const int rc = parallel_for(static_cast<int64_t>(6) * N * parts, [&](int64_t t) {
+      const int64_t plane = t / parts, n = plane / 3, k = plane % 3;      // x's images, then y's
+      const int y0 = static_cast<int>(t % parts) * ROWS, y1 = std::min(H, y0 + ROWS);
+      FA_IQA_DISPATCH(dtype, {
+        const scalar_t* p = static_cast<const scalar_t*>(n < N ? x : y) + n % N * sn + k * sc;
+        for (int r = y0; r < y1; ++r)
+          linear_row(p + r * sh, W, static_cast<float>(inv_l), lut, false,
+                     light.data() + plane * s2 + r * s1);
+      })
+      return FA_OK;
+    });
+    if (rc != FA_OK) return rc;
+    return run(light.data(), light.data() + N * s3, FA_F32, N, H, W, s3, s2, s1, 1.0, 1, nullptr,
+               intensity, asym, xmul, pw, want_map, out);
+  }
+
   Job J{};
   J.H = H;
   J.W = W;
@@ -665,8 +692,6 @@ int run(const void* x, const void* y, int dtype, int N, int H, int W, int64_t sn
   J.mal[5].init(37.0819870399, 130262059.556, 1.0, 1.0, sparse);
 
   const bool two = std::min(H, W) >= 15;
-  const Grid G = make_grid(H, W);
-  const int64_t nt = static_cast<int64_t>(G.nx) * G.ny;
   std::vector<double> part(static_cast<size_t>(nt) * 3 * N);
   const int rc = parallel_for(nt * N, [&](int64_t t) {
     const int64_t i = t / nt;

@@ -66,7 +66,7 @@ def native(monkeypatch):
 
 # Below 15 pixels there is no half scale, below 8 the image is padded.
 @pytest.mark.parametrize("dev", DEVICES)
-@pytest.mark.parametrize("size", [(5, 23), (8, 8), (14, 40), (15, 15), (9, 131), (64, 64),
+@pytest.mark.parametrize("size", [(5, 23), (8, 8), (14, 40), (15, 15), (9, 131), (131, 9), (64, 64),
                                   (65, 129), (211, 263)])
 def test_map_and_scores_match_float64(dev, size, native):
     x, y = pair(1, *size, dev)
@@ -175,3 +175,12 @@ def test_falls_back_to_pytorch(dev, monkeypatch):
         warnings.simplefilter("ignore")
         got = fa.butteraugli(x, y, data_range=255.0)
     close(got, truth(x, y, data_range=255.0), 1e-4)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_long_batch(dev, native):
+    """More images than are scored at a time (CUDA: about 2 MP of them)."""
+    x, y = pair(35, 256, 256, dev)
+    d = fa.butteraugli(x, y, data_range=255.0, reduction="none")
+    for i in (0, 31, 32, 34):
+        assert d[i] == fa.butteraugli(x[i:i + 1], y[i:i + 1], data_range=255.0)
