@@ -30,6 +30,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <vector>
 
 namespace {
 namespace vmc {
@@ -1004,9 +1007,61 @@ inline int pieces(int blocks, int tiles, int sms, int maps, int room, double bus
   return best;
 }
 
-// What one kernel launch works on.  The features run one after the other in the same workspace:
-// per scale the images the next one reads, then the split sums' terms; the row sums of all of
-// them stay
+// A stream of the library's own beside the caller's, and the events that tie the two together
+struct Side {
+  cudaStream_t st;
+  cudaEvent_t fork, join;
+};
+// Kept from call to call, per device.  A call owns the one it takes until it has queued its work;
+// what a later call puts on the same stream merely comes after it.
+struct Sides {
+  std::mutex mu;
+  std::map<int, std::vector<Side>> idle;
+};
+inline Sides& sides() {
+  static Sides* s = new Sides;  // never destroyed: the CUDA runtime may be gone by then
+  return *s;
+}
+
+// False, and no side stream, when `st` is being captured into a graph (a stream shared with other
+// threads must not end up in it) or when there is none to be had
+inline bool take_side(cudaStream_t st, int& dev, Side& out) {
+  cudaStreamCaptureStatus cap;
+  if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone ||
+      cudaGetDevice(&dev) != cudaSuccess)
+    return false;
+  {
+    std::lock_guard<std::mutex> g(sides().mu);
+    std::vector<Side>& idle = sides().idle[dev];
+    if (!idle.empty()) {
+      out = idle.back();
+      idle.pop_back();
+      return true;
+    }
+  }
+  Side s{};
+  // non-blocking: else it would take turns with the default stream
+  if (cudaStreamCreateWithFlags(&s.st, cudaStreamNonBlocking) == cudaSuccess) {
+    if (cudaEventCreateWithFlags(&s.fork, cudaEventDisableTiming) == cudaSuccess) {
+      if (cudaEventCreateWithFlags(&s.join, cudaEventDisableTiming) == cudaSuccess) {
+        out = s;
+        return true;
+      }
+      cudaEventDestroy(s.fork);
+    }
+    cudaStreamDestroy(s.st);
+  }
+  cudaGetLastError();  // not this call's failure
+  return false;
+}
+inline void give_side(int dev, const Side& s) {
+  std::lock_guard<std::mutex> g(sides().mu);
+  sides().idle[dev].push_back(s);
+}
+
+// What one kernel launch works on.  VIF runs beside ADM and motion, which take turns, so the
+// workspace has two parts: per scale the images the next one reads, then the split sums' terms.
+// The row sums of all of them stay
 struct Step {
   int h, w;        // input size
   int bands, segs;
@@ -1050,9 +1105,10 @@ Plan plan_of(int n, int h, int w, int flags) {
     }
     top = std::max(top, free);
   }
+  const size_t part = al(top);  // where the second part starts
   if (flags & 2) {
     int ih = h, iw = w;
-    const size_t one = al(sizeof(float) * (size_t)2 * n * ((h + 1) / 2) * ((w + 1) / 2));
+    const size_t one = part + al(sizeof(float) * (size_t)2 * n * ((h + 1) / 2) * ((w + 1) / 2));
     const size_t free =
         one + al(sizeof(float) * (size_t)2 * n * (((h + 1) / 2 + 1) / 2) * (((w + 1) / 2 + 1) / 2));
     for (int l = 0; l < 4; l++) {
@@ -1063,7 +1119,7 @@ Plan plan_of(int n, int h, int w, int flags) {
       S.w = iw;
       S.bands = (hb + kInner - 1) / kInner;
       S.segs = pieces(S.bands * n, (wb + 2 + kHalf - 1) / kHalf, sms, 6, 2, 1.5);
-      S.img = l & 1 ? one : 0;
+      S.img = l & 1 ? one : part;
       S.terms = l == 0 ? one : free;
       if (S.segs > 1)
         top = std::max(top, S.terms + sizeof(float) * (size_t)6 * n * S.bands * kN * rw);
@@ -1080,7 +1136,8 @@ Plan plan_of(int n, int h, int w, int flags) {
     S.w = w;
     S.bands = (h + kN - 1) / kN;
     S.segs = pieces(S.bands * n, (w + 4 + kN - 1) / kN, sms, 1, 4, 2.0);
-    if (S.segs > 1) top = std::max(top, sizeof(float) * (size_t)n * S.bands * kN * w);
+    S.terms = part;
+    if (S.segs > 1) top = std::max(top, part + sizeof(float) * (size_t)n * S.bands * kN * w);
     S.rows = rows;
     rows += (int64_t)n * h;
   }
@@ -1181,6 +1238,19 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
     return Split{S.segs, S.segs > 1 ? (float*)(ws + S.terms) : nullptr};
   };
 
+  // ADM and motion on a second stream: neither they nor VIF keep the GPU busy alone.  To the
+  // caller it is all on `stream`: the side starts after what is queued there, and what follows
+  // there waits for the side
+  Side side{};
+  int dev = 0;
+  const bool two = do_vif && (do_adm || do_mot) && take_side(st, dev, side);
+  const cudaStream_t st2 = two ? side.st : st;
+  if (two) {
+    if (cudaEventRecord(side.fork, st) != cudaSuccess ||
+        cudaStreamWaitEvent(side.st, side.fork, 0) != cudaSuccess)
+      cudaStreamSynchronize(st);
+  }
+
   if (do_vif) {
     In xr = xr0, yr = yr0;
     for (int s = 0; s < 4; s++) {
@@ -1223,20 +1293,20 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
       double* rw = rows + S.rows;
       const dim3 grid(S.bands, n * S.segs);
       if (l == 0 && dtype == 0)
-        adm_kernel<kU8><<<grid, 256, 0, st>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
-                                              low, rw, n, exact);
+        adm_kernel<kU8><<<grid, 256, 0, st2>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
+                                               low, rw, n, exact);
       else if (l == 0 && dtype < 4)
-        adm_kernel<kI16><<<grid, 256, 0, st>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
-                                               low, rw, n, exact);
+        adm_kernel<kI16><<<grid, 256, 0, st2>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
+                                                low, rw, n, exact);
       else if (l == 0)
-        adm_kernel<kF32><<<grid, 256, 0, st>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
-                                               low, rw, n, exact);
+        adm_kernel<kF32><<<grid, 256, 0, st2>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp, tab,
+                                                low, rw, n, exact);
       else
-        adm_kernel<kUnits><<<grid, 256, 0, st>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp,
-                                                 tab, low, rw, n, exact);
+        adm_kernel<kUnits><<<grid, 256, 0, st2>>>(xr, yr, S.h, S.w, hb, wb, top, left, l, a, sp,
+                                                  tab, low, rw, n, exact);
       if (sp.terms)
-        sum_kernel<<<dim3(S.bands, 6 * n), 160, 0, st>>>(sp.terms, wb - 2 * left, kInner, 1 + top,
-                                                         1, kInner, rh, rw, exact);
+        sum_kernel<<<dim3(S.bands, 6 * n), 160, 0, st2>>>(sp.terms, wb - 2 * left, kInner, 1 + top,
+                                                          1, kInner, rh, rw, exact);
       add_group(fin, S, adm_out, 6, rh, 6 * l, 0);
       const int64_t pl = (int64_t)hb * wb;
       xr = plane_of(low, 2 * pl, (int64_t)4 * wb);
@@ -1250,14 +1320,21 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
     const dim3 grid(S.bands, n * S.segs);
     double* rw = rows + S.rows;
     if (dtype == 0)
-      motion_kernel<kU8><<<grid, 64, 0, st>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
+      motion_kernel<kU8><<<grid, 64, 0, st2>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
     else if (dtype < 4)
-      motion_kernel<kI16><<<grid, 64, 0, st>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
+      motion_kernel<kI16><<<grid, 64, 0, st2>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
     else
-      motion_kernel<kF32><<<grid, 64, 0, st>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
+      motion_kernel<kF32><<<grid, 64, 0, st2>>>(xr0, h, w, a, sp, prev_blur, blur_last, rw, exact);
     if (sp.terms)
-      sum_kernel<<<dim3(S.bands, n), 160, 0, st>>>(sp.terms, w, kN, 0, 0, kN - 1, h, rw, exact);
+      sum_kernel<<<dim3(S.bands, n), 160, 0, st2>>>(sp.terms, w, kN, 0, 0, kN - 1, h, rw, exact);
     add_group(fin, S, sad_out, 1, h, 0, prev_blur ? 0 : 1);
+  }
+
+  if (two) {
+    if (cudaEventRecord(side.join, side.st) != cudaSuccess ||
+        cudaStreamWaitEvent(st, side.join, 0) != cudaSuccess)
+      cudaStreamSynchronize(side.st);
+    give_side(dev, side);
   }
 
   // every frame sum, top to bottom, in one launch

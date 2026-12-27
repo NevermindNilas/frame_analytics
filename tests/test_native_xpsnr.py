@@ -96,3 +96,16 @@ def test_identity_and_illegal_samples(dev):
     for t in (torch.int32, torch.int16):
         with pytest.raises(ValueError):
             fa.xpsnr(r.to(t).to(dev), d.to(t).to(dev), bit_depth=10)
+
+
+def test_declined_call_falls_back(monkeypatch):
+    r, d = clip(2, 70, 90, 8)
+    want = fa.xpsnr(r, d, bit_depth=8, backend="torch")
+
+    def declines(*a, **k):
+        raise vn._cabi.KernelError("not today")
+    monkeypatch.setattr(vn, "xpsnr_wsse", declines)
+    with pytest.warns(RuntimeWarning, match="not today"):
+        same(fa.xpsnr(r, d, bit_depth=8), want)
+    with pytest.raises(vn._cabi.KernelError):
+        fa.xpsnr(r, d, bit_depth=8, backend="native")

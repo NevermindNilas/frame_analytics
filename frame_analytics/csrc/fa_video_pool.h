@@ -5,6 +5,9 @@
 // kernel here is a few stages of well under a millisecond, and a condition
 // variable round trip (~45 us) between them would cost more than the work.
 // The spin is bounded, so an idle pool parks itself.
+//
+// The size follows torch.set_num_threads (_video_native.py passes it on), and
+// a forked child, which has none of its parent's threads, builds a new pool.
 
 #ifndef FRAME_ANALYTICS_VIDEO_POOL_H
 #define FRAME_ANALYTICS_VIDEO_POOL_H
@@ -16,8 +19,13 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
@@ -39,27 +47,41 @@ inline void cpu_relax() {
 
 class Pool {
  public:
-  ~Pool() { shutdown(); }
+  // threads a job uses at most, the caller included
+  int threads() const { return want_.load(std::memory_order_relaxed) + 1; }
 
+  // takes effect between jobs
   void set_threads(int n) {
     std::lock_guard<std::mutex> g(run_mu_);
-    if (n < 1) n = 1;
-    if (n == want_) return;
-    shutdown();
-    want_ = n;
+    n = std::max(n - 1, 0);
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      want_.store(n, std::memory_order_relaxed);
+      cv_.notify_all();
+    }
+    for (; (int)workers_.size() > n; workers_.pop_back()) workers_.back().join();
+    // from the current generation on: a worker must not join a finished job
+    const uint64_t seen = job_.load(std::memory_order_relaxed) >> kBits;
+    try {
+      while ((int)workers_.size() < n) {
+        const int id = (int)workers_.size();
+        workers_.emplace_back([this, id, seen] { worker(id, seen); });
+      }
+    } catch (const std::system_error&) {
+      // no more threads to be had (a container's pid limit): work with these
+      want_.store((int)workers_.size(), std::memory_order_relaxed);
+    }
   }
-  int threads() const { return want_; }
 
   // one job at a time: a second caller queues behind the first
   void run(int n, const std::function<void(int)>& f) {
     if (n <= 0) return;
-    if (n == 1 || want_ <= 1) {
+    if (n == 1 || threads() == 1) {
       for (int i = 0; i < n; i++) f(i);
       return;
     }
     std::lock_guard<std::mutex> g(run_mu_);
-    start();
-    const int helpers = std::min(n - 1, (int)workers_.size());
+    const int helpers = std::min(n, threads()) - 1;
     fn_ = &f;
     total_ = n;
     next_.store(0, std::memory_order_relaxed);
@@ -111,10 +133,11 @@ class Pool {
     }
   }
   void worker(int id, uint64_t seen) {
+    const auto surplus = [&] { return id >= want_.load(std::memory_order_relaxed); };
     for (;;) {
       bool woke = false;
       for (int i = 0; i < kSpin && !woke; i++) {
-        if (stop_.load(std::memory_order_acquire)) return;
+        if (surplus()) return;
         woke = (job_.load(std::memory_order_acquire) >> kBits) != seen;
         if (!woke) cpu_relax();
       }
@@ -122,11 +145,10 @@ class Pool {
         std::unique_lock<std::mutex> lk(m_);
         parked_.fetch_add(1, std::memory_order_seq_cst);
         cv_.wait(lk, [&] {
-          return stop_.load(std::memory_order_acquire) ||
-                 (job_.load(std::memory_order_seq_cst) >> kBits) != seen;
+          return surplus() || (job_.load(std::memory_order_seq_cst) >> kBits) != seen;
         });
         parked_.fetch_sub(1, std::memory_order_seq_cst);
-        if (stop_.load(std::memory_order_acquire)) return;
+        if (surplus()) return;
       }
       const uint64_t job = job_.load(std::memory_order_acquire);
       seen = job >> kBits;
@@ -138,42 +160,67 @@ class Pool {
       }
     }
   }
-  void start() {
-    if (!workers_.empty()) return;
-    stop_.store(false);
-    const uint64_t seen = job_.load() >> kBits;
-    for (int t = 0; t + 1 < want_; t++) workers_.emplace_back([this, t, seen] { worker(t, seen); });
-  }
-  void shutdown() {
-    {
-      std::lock_guard<std::mutex> lk(m_);
-      stop_.store(true);
-    }
-    cv_.notify_all();
-    for (auto& t : workers_) t.join();
-    workers_.clear();
-  }
 
   std::mutex run_mu_, m_;
   std::exception_ptr err_;
   std::condition_variable cv_, done_;
   std::vector<std::thread> workers_;
   const std::function<void(int)>* fn_ = nullptr;
-  int total_ = 0, want_ = 1;
+  int total_ = 0;
+  std::atomic<int> want_{0};  // workers; changes only between jobs
   // each written by one thread and polled by all the others: own cache lines
   alignas(64) std::atomic<int> next_{0};
   alignas(64) std::atomic<int> active_{0};
   alignas(64) std::atomic<int> parked_{0};
   alignas(64) std::atomic<uint64_t> job_{0};
-  alignas(64) std::atomic<bool> stop_{false};
 };
 
 // Never destroyed: joining workers from a static destructor races with the
 // interpreter shutting down around it.
+struct PoolSlot {
+  std::atomic<Pool*> pool{nullptr};
+  std::atomic<int> threads{1};
+  std::mutex* mu = new std::mutex;   // guards building it
+};
+inline PoolSlot& pool_slot() {
+  static PoolSlot* s = new PoolSlot;
+  return *s;
+}
+
 inline Pool& pool() {
-  static Pool* p = new Pool;
+  PoolSlot& s = pool_slot();
+  Pool* p = s.pool.load(std::memory_order_acquire);
+  if (!p) {
+    std::lock_guard<std::mutex> g(*s.mu);
+    p = s.pool.load(std::memory_order_relaxed);
+    if (!p) {
+      p = new Pool;
+      p->set_threads(s.threads.load(std::memory_order_relaxed));
+      s.pool.store(p, std::memory_order_release);
+    }
+  }
   return *p;
 }
+
+inline void set_num_threads(int n) {
+  pool_slot().threads.store(n, std::memory_order_relaxed);
+  pool().set_threads(n);
+}
+
+#if !defined(_WIN32)
+// The child drops its copy of the pool, whose locks may be held.  Hooked when
+// the library loads, so that no fork can fall between a lock and the hook.
+struct ForkHook {
+  ForkHook() {
+    pool_slot();
+    pthread_atfork(nullptr, nullptr, [] {
+      pool_slot().pool.store(nullptr, std::memory_order_relaxed);
+      pool_slot().mu = new std::mutex;
+    });
+  }
+};
+static const ForkHook fork_hook;
+#endif
 
 }  // namespace fav
 

@@ -48,6 +48,7 @@ from the ones before it. ``ref`` is the original, which drives the weighting.
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Dict, List, Optional, Sequence, Union
 
 import numpy as np
@@ -482,10 +483,16 @@ def xpsnr(
     wsse = None
     with torch.no_grad():
         if backend != "torch":
-            from . import _video_native
-            wsse = _video_native.xpsnr_wsse(
-                rp, dp, st.m1, st.m2, b, w * h > 2048 * 1152, order if temporal else 0, bd,
-                avg_act, strict=(backend == "native"))
+            from . import _cabi, _video_native
+            try:
+                wsse = _video_native.xpsnr_wsse(
+                    rp, dp, st.m1, st.m2, b, w * h > 2048 * 1152, order if temporal else 0, bd,
+                    avg_act, strict=(backend == "native"))
+            except _cabi.KernelError as exc:
+                if backend == "native":
+                    raise
+                warnings.warn(f"native XPSNR kernel declined this call ({exc}); using the "
+                              "torch path", RuntimeWarning, stacklevel=2)
         if wsse is not None:
             if temporal and b >= 4 and state is not None:
                 st._push(rp[0], order)

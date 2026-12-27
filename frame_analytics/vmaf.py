@@ -1437,7 +1437,7 @@ def _score_with_neighbours(ref, dist, prev_ref=None, next_ref=None, *,
         seq.insert(0, _to_luma(prev_ref, **kw))
     if next_ref is not None:
         seq.append(_to_luma(next_ref, **kw))
-    if any(s.dtype != r.dtype for s in seq):
+    if any(s.dtype != r.dtype or _scale_of(s) != bd for s in seq):
         seq = [_units(s, _scale_of(s)) for s in seq]
         bd = None
     h, w = r.shape[-2:]

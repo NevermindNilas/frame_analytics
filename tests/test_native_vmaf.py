@@ -165,9 +165,65 @@ def test_float_ranges(dev, monkeypatch):
         same(g, fa.vmaf_features(a, b, **kw))
 
 
+def _sums(r, d):
+    """The kernels' result, still on the device: no synchronisation yet."""
+    return vm._accumulate(r, d, 8, parts=("vif", "adm", "motion"))
+
+
+@needs_cuda
+def test_order_on_the_callers_stream():
+    """VIF runs beside ADM and motion on a stream of the library's own.  The caller sees one
+    stream: samples that are still on their way, and buffers reused right after the call."""
+    r, d = (t.to(torch.uint8).cuda() for t in clip("texture", 2, 540, 960, seed=6))
+    want = {k: v.clone() for k, v in _sums(r, d).items()}
+    for stream in (torch.cuda.default_stream(), torch.cuda.Stream(), torch.cuda.Stream()):
+        with torch.cuda.stream(stream):
+            a, b, m = torch.zeros_like(r), torch.zeros_like(d), torch.ones(2500, 2500).cuda()
+            for _ in range(3):
+                for _ in range(8):
+                    m = m @ m * 4e-4
+                a.copy_(r)
+                b.copy_(d)
+                got = _sums(a, b)
+                a.zero_()
+                b.zero_()
+                got = {k: v.clone() for k, v in got.items()}
+                torch.full((64 << 20,), 255, dtype=torch.uint8, device="cuda")
+                for k in ("vif", "adm", "sad"):
+                    assert torch.equal(got[k], want[k]), k
+
+
+@needs_cuda
+def test_graph_capture():
+    r, d = (t.to(torch.uint8).cuda() for t in clip("texture", 2, 270, 480, seed=7))
+    want = {k: v.clone() for k, v in _sums(d, r).items()}
+    a, b = r.clone(), d.clone()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = _sums(a, b)
+    a.copy_(d)
+    b.copy_(r)
+    g.replay()
+    for k in ("vif", "adm", "sad"):
+        assert torch.equal(out[k], want[k]), k
+
+
 def test_falls_back_without_the_library(monkeypatch):
     r, d = (t.to(torch.uint8) for t in clip("texture", 2, 40, 56))
     want = fa.vmaf(r, d)
     monkeypatch.setenv("FA_NATIVE", "0")
     monkeypatch.setattr(vn, "load_cpu", lambda: None)
     assert float(fa.vmaf(r, d)) == pytest.approx(float(want), abs=1e-4)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_neighbours_of_mixed_dtypes(dev):
+    """A float reference with integer distorted frames, one frame at a time."""
+    r, d = (t.to(dev) for t in clip("texture", 3, 48, 70, seed=4))
+    r = r.to(torch.float32)
+    kw = dict(bit_depth=8)
+    whole = fa.vmaf_features(r, d.to(torch.float32), **kw)
+    for q in (d.to(torch.uint8), d.to(torch.float32)):
+        f = vm._score_with_neighbours(r[1:2], q[1:2], r[:1], r[2:3], **kw)
+        assert float(f["motion"]) == float(whole["motion"][1])
+        assert float(f["motion2"]) == float(whole["motion2"][1])

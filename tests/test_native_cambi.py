@@ -57,11 +57,21 @@ def test_matches_portable_path(dev, kind):
 @pytest.mark.parametrize("dev", DEVICES)
 @pytest.mark.parametrize("kw", [dict(topk=1.0), dict(topk=0.01), dict(max_log_contrast=0),
                                 dict(max_log_contrast=4), dict(eotf="pq", vis_lum_threshold=1.0),
-                                dict(window_size=127), dict(window_size=15),
+                                dict(window_size=127), dict(window_size=15), dict(window_size=1),
+                                dict(vis_lum_threshold=30, tvi_threshold=0.05),
                                 dict(enc_width=300, enc_height=218),
                                 dict(enc_bitdepth=8), dict(tvi_threshold=0.05)])
 def test_options(dev, kw):
     both(picture("bands", 1, 240, 322, 10, 1), dev, bit_depth=10, **kw)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_window_of_one_with_far_apart_levels(dev):
+    # rows whose levels do not fit the kernel's tables, and no padding to walk back over
+    both(picture("noise", 1, 220, 260, 10), dev, bit_depth=10, window_size=1)
+    x = picture("bands", 1, 220, 260, 10)
+    x[..., 130:] = (x[..., 130:] + 600).clamp(max=1023)
+    both(x, dev, bit_depth=10, window_size=1)
 
 
 @pytest.mark.parametrize("dev", DEVICES)
@@ -91,6 +101,10 @@ def test_batch_equals_single_and_views(dev):
     pad[..., 3:243, 5:306] = x
     same(fa.cambi(pad[..., 3:243, 5:306], **kw), whole)
     same(fa.cambi(x[::2], **kw), whole[::2])
+    # columns that are not next to each other
+    wide = torch.stack([x, x.flip(0)], -1).flatten(-2)
+    same(fa.cambi(wide[..., ::2], **kw), whole)
+    same(fa.cambi(x.mT.contiguous().mT, **kw), whole)
     same(fa.cambi(x, bit_depth=10), whole.mean())
 
 
@@ -117,6 +131,11 @@ def test_illegal_samples_are_refused(dev):
             fa.cambi(t.to(dev), bit_depth=10)
         with pytest.raises(ValueError):     # the resize would skip that sample
             fa.cambi(t.to(dev), bit_depth=10, enc_width=290, enc_height=230)
+    nan = x.float() / 1023
+    nan[1, 0, 239, 299] = float("nan")
+    for dt in (torch.float32, torch.float16, torch.float64):
+        with pytest.raises(ValueError):
+            fa.cambi(nan.to(dt).to(dev), bit_depth=10)
     x[1, 0, 239, 299] = -1
     with pytest.raises(ValueError):
         fa.cambi(x.to(torch.int16).to(dev), bit_depth=10)

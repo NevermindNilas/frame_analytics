@@ -9,7 +9,6 @@ the bit depth, where the dtype allows such samples.
 from __future__ import annotations
 
 import ctypes
-import os
 
 import numpy as np
 import torch
@@ -40,8 +39,8 @@ def _check(code: int, what: str):
 # Tuned on an RTX 3090, 1080p and 4K: rows per c-value block (each block
 # re-reads a window of rows, but short blocks balance better), and how many
 # pixels are scored at a time (memory against launches).
-_ROWS = int(os.environ.get("FA_CAMBI_ROWS", 0))
-_GROUP_PIXELS = int(os.environ.get("FA_CAMBI_GROUP", 4 * 1920 * 1080))
+_ROWS = 32
+_GROUP_PIXELS = 4 * 1920 * 1080
 
 
 def cambi_scores_raw(lib, frames: torch.Tensor, bd: int, width: int, height: int,
@@ -63,7 +62,7 @@ def cambi_scores_raw(lib, frames: torch.Tensor, bd: int, width: int, height: int
     iy = _dev_index(h, height, dev) if resize else None
     ix = _dev_index(w, width, dev) if resize else None
     group = min(n, max(1, _GROUP_PIXELS // (height * width)))
-    rows = _ROWS or 32
+    rows = _ROWS
     nbytes = ctypes.c_int64(0)
     _check(lib.fav_cuda_cambi_workspace(group, height, width, int(speedup), float(P.topk),
                                         rows, ctypes.byref(nbytes)), "fav_cuda_cambi_workspace")
@@ -146,7 +145,8 @@ def vmaf_acc(lib, r, d, dtype_code, n, h, w, div, flags, params, sigma_nsq, adm_
         r.data_ptr(), None if d is None else d.data_ptr(), dtype_code, n, h, w, r.stride(0),
         r.stride(-2), div, flags, params.ctypes.data, sigma_nsq, adm_egl,
         None if prev_blur is None else prev_blur.data_ptr(),
-        None if blur is None else blur.data_ptr(), p, p + 64, p + 256, None if tab is None else tab.data_ptr(), bits, ws.data_ptr(), stream)
+        None if blur is None else blur.data_ptr(), p, p + 64, p + 256,
+        None if tab is None else tab.data_ptr(), bits, ws.data_ptr(), stream)
     _check(code, "fav_cuda_vmaf")
     out = {"raw": raw, "blur_last": blur}
     if flags & 1:

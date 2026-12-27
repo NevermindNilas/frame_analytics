@@ -535,7 +535,7 @@ __global__ void __launch_bounds__(kLanes) cval_kernel(const uint16_t* __restrict
     while (r < re) {
       const int stop = run(r, re, 0u, size, 0u, size);
       if (stop == re) break;
-      if (stop - r >= a.pad) {                // levels that have gone hold slots
+      if (stop > r && stop - r >= a.pad) {    // levels that have gone hold slots
         r = stop;
         continue;
       }

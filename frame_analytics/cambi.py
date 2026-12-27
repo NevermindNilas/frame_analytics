@@ -189,7 +189,9 @@ class _Params:
         self.weights = _CONTRAST_WEIGHTS[:nd]
         lo = self.vlt - 3 * nd + 1
         self.band_base = lo if lo > 0 else 0
-        self.band_size = self.tvi[nd - 1] + 1 - self.band_base
+        # empty when no level is both visible and bright enough: one level then,
+        # none of whose contrast steps passes the thresholds
+        self.band_size = max(1, self.tvi[nd - 1] + 1 - self.band_base)
         self.topk = float(topk)
         self.key = (nd, self.tvi, self.vlt, self.topk)
 
@@ -263,7 +265,7 @@ def _integer_samples(x: torch.Tensor, bd: int) -> torch.Tensor:
     mx = (1 << bd) - 1
     if x.is_floating_point():
         x = torch.round(x.to(torch.float64) * mx)
-        if bool(((x < 0) | (x > mx)).any()):
+        if not bool(((x >= 0) & (x <= mx)).all()):      # NaN too
             raise ValueError(f"float input must lie in [0, 1] (bit_depth={bd})")
         return x.to(torch.int32)
     if x.dtype == torch.bool or x.is_complex():

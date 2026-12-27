@@ -302,6 +302,8 @@ def cambi_raw(frames: torch.Tensor, bd: int, width: int, height: int, anti_dithe
               strict: bool = False) -> Optional[torch.Tensor]:
     """Native CAMBI from raw ``(N, H, W)`` samples on the CPU or a CUDA device;
     ``None`` when no kernel can take it (the caller then uses torch)."""
+    if frames.stride(-1) != 1:
+        frames = frames.contiguous()    # the kernels take a frame and a row stride only
     if frames.is_cuda:
         lib = load_cuda()
         if lib is None:

@@ -25,7 +25,7 @@ extern "C" {
 FA_API int fav_cpu_abi_version(void) { return FAV_ABI_VERSION; }
 
 FA_API int fav_cpu_set_num_threads(int n) {
-  fav::pool().set_threads(n);
+  fav::set_num_threads(n);
   return FA_OK;
 }
 
