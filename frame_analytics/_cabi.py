@@ -420,6 +420,26 @@ def _build_cached(stem: str, sources: Sequence[Path],
 _BUILD_LOCKS: dict = {}
 
 
+def _install(tmp: Path, out: Path, stamp_file: Path, stamp: str) -> None:
+    """Move a fresh build into place, or accept the same one from another process.
+
+    Windows refuses to replace a DLL that is loaded. When two processes compile
+    at once, the second finds the first's library there, already in use.
+    """
+    try:
+        os.replace(tmp, out)
+    except PermissionError:
+        for _ in range(50):                 # the stamp is written after the library
+            try:
+                if out.exists() and stamp_file.read_text().strip() == stamp.strip():
+                    return
+            except OSError:
+                pass
+            time.sleep(0.1)
+        raise
+    stamp_file.write_text(stamp)
+
+
 def _build_cached_locked(stem: str, sources: Sequence[Path], make_cmd) -> Path:
     root = build_root() / stem
     root.mkdir(parents=True, exist_ok=True)
@@ -440,8 +460,7 @@ def _build_cached_locked(stem: str, sources: Sequence[Path], make_cmd) -> Path:
     tmp_cmd = make_cmd(tmp, root)
     try:
         _run_build(tmp_cmd, root)
-        os.replace(tmp, out)
-        stamp_file.write_text(stamp_want)
+        _install(tmp, out, stamp_file, stamp_want)
     finally:
         for junk in root.glob(f".{os.getpid()}-{threading.get_ident()}*"):
             try:
@@ -793,8 +812,7 @@ def iqa_library(cuda: bool = False, avx2: bool = False) -> Path:
         tmp = root / f".{os.getpid()}-{threading.get_ident()}-{library_filename(stem)}"
         try:
             build_iqa(tmp, root / "obj", cuda=cuda, avx2=avx2)
-            os.replace(tmp, out)
-            stamp_file.write_text(stamp)
+            _install(tmp, out, stamp_file, stamp)
         finally:
             for junk in root.glob(f".{os.getpid()}-{threading.get_ident()}*"):
                 try:

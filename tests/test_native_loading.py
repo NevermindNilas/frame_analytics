@@ -72,3 +72,24 @@ def test_forward_mode_derivative_is_kept(name, luma):
         out = torch.autograd.forward_ad.unpack_dual(
             fn(torch.autograd.forward_ad.make_dual(x, t), y, luma=luma))
     assert float(out.tangent) == pytest.approx(float(want), rel=1e-3, abs=1e-6)
+
+
+def test_library_in_use_by_a_process_that_built_the_same(tmp_path, monkeypatch):
+    """Windows will not replace a loaded DLL; the one in place is as good."""
+    from frame_analytics import _cabi
+
+    tmp, out, stamp = tmp_path / "new", tmp_path / "lib", tmp_path / "stamp"
+    tmp.write_text("b"), out.write_text("a"), stamp.write_text("same")
+
+    def refuse(*_):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(_cabi.os, "replace", refuse)
+    monkeypatch.setattr(_cabi.time, "sleep", lambda _: None)
+    _cabi._install(tmp, out, stamp, "same")
+    assert out.read_text() == "a"
+    with pytest.raises(PermissionError):
+        _cabi._install(tmp, out, stamp, "another version")
+    monkeypatch.undo()
+    _cabi._install(tmp, out, stamp, "another version")
+    assert out.read_text() == "b" and stamp.read_text() == "another version"
