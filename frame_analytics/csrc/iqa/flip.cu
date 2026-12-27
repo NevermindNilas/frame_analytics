@@ -21,11 +21,11 @@ struct Flip {
   static constexpr int NC = 7, NF = 8, NOUT = 7;
   FA_HDC int src(int c) { return c == 1 ? 1 : c == 2 || c == 3 ? 2 : 0; }
   FA_HDC int rad(int c) { return c < 2 ? RN : c < 4 ? R_ : RF; }
-  FA_HDC bool odd(int c) { return c == 4; }
+  FA_HDC sep::Kind kind(int c) { return c == 4 ? sep::ODD : c == 5 ? sep::LEVEL : sep::EVEN; }
   // column filters: outputs A, RG, BY, edge x, point x, edge y, point y
   FA_HDC int vsrc(int f) { return f < 7 ? f : 6; }
   FA_HDC int out(int f) { return f < 3 ? f : f - 1; }
-  FA_HDC bool vodd(int f) { return f == 6; }
+  FA_HDC sep::Kind vkind(int f) { return f == 6 ? sep::ODD : f == 7 ? sep::LEVEL : sep::EVEN; }
   FA_HDC bool first(int f) { return f != 3; }
 
   struct Par {
@@ -137,7 +137,7 @@ FA_API int fa_iqa_cuda_flip(const void* x, const void* y, int dtype, int N, int 
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   const Shape s{N, 3, H, W, sn, sc, sh};
-  const sep::Input in{x, y, dtype, (float)inv_range, s, sep::aligned_quads(x, y, dtype, s)};
+  const sep::Input in{x, y, dtype, (float)inv_range, s, sep::aligned_quads(x, y, dtype, s), R};
   if (R <= 10 && rn <= 6 && rf <= 9)
     return launch<Flip71>(in, gain, eps, cmax, pc, pt, R, taps, inv_range, out, work, work_bytes, st);
   if (R <= 20 && rn <= 15 && rf <= 19)

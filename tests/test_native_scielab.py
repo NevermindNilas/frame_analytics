@@ -87,6 +87,24 @@ def test_half(dev, kernel_calls, dtype):
     assert set(kernel_calls) == {"scielab"}
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["f32", "f16"])
+@pytest.mark.parametrize("ppd", [30.0, 45.0, 60.0])
+def test_nan(dev, kernel_calls, ppd, dtype):
+    """NaN spreads as far as the filters reach, and those pixels count 0; an
+    infinity is clipped."""
+    x, y = images((3, 3, 150, 171), 8, dtype, dev)
+    x[0, 1, 0, 0] = y[0, 2, 70, 63] = y[0, 0, 71, 64] = x[2, 0, 149, 170] = float("nan")
+    x[1, 0, 20, 30], y[1, 1, 90, 90] = float("inf"), -float("inf")
+    check(x, y, tol=TOL if dtype is torch.float32 else 2 * TOL, ppd=ppd)
+    assert set(kernel_calls) == {"scielab"}
+
+
+def test_all_nan(dev, kernel_calls):
+    x, y = images((1, 3, 40, 71), 8, torch.float32, dev)
+    assert fa.scielab(torch.full_like(x, float("nan")), y) == 0
+    assert kernel_calls
+
+
 def test_identity(dev, kernel_calls):
     for dtype in (torch.uint8, torch.float32):
         x, _ = images((2, 3, 150, 171), 5, dtype, dev)

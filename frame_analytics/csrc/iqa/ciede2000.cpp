@@ -6,6 +6,7 @@
 // The hue terms stay in the (a', b) plane, as in ciede2000.cu: no atan2, sine
 // or cosine, and no cancellation for nearly equal colours.
 
+#include "ciede2000_lab.h"
 #include "colour_cpu.h"
 
 namespace fa {
@@ -17,23 +18,30 @@ constexpr int64_t GRAIN = 8192;   // pixels per task
 
 struct Lab { vf fy, a, b; };   // L* = 116 fy - 16
 
-FA_INLINE vf lab_f(vf t) {
-  return select(t > vf(0.008856451679035631f), cbrt_pos(t),
-                fmadd(t, vf(7.787037037037037f), vf(0.13793103448275862f)));
+FA_INLINE vf row(double kr, vf r, double kb, vf b, double kg, vf g) {   // on scaled linear RGB
+  return fmadd(vf(static_cast<float>(kb / LIN_SCALE)), b,
+               fmadd(vf(static_cast<float>(kr / LIN_SCALE)), r, vf(static_cast<float>(kg / LIN_SCALE)) * g));
 }
-
-// scaled linear RGB -> a row of sRGB -> XYZ over its white
-#define FA_ROW(M0, M1, M2, WHITE)                                              \
-  fmadd(vf(static_cast<float>(M2 / (WHITE * LIN_SCALE))), b,                   \
-        fmadd(vf(static_cast<float>(M0 / (WHITE * LIN_SCALE))), r,             \
-              vf(static_cast<float>(M1 / (WHITE * LIN_SCALE))) * g))
 FA_INLINE Lab to_lab(vf r, vf g, vf b) {
-  const vf fx = lab_f(FA_ROW(0.4124564, 0.3575761, 0.1804375, 0.95047));
-  const vf fy = lab_f(FA_ROW(0.2126729, 0.7151522, 0.0721750, 1.0));
-  const vf fz = lab_f(FA_ROW(0.0193339, 0.1191920, 0.9503041, 1.08883));
-  return {fy, vf(500.0f) * (fx - fy), vf(200.0f) * (fy - fz)};
+  const vf rg = r - g, bg = b - g;
+  const vf Y = row(lab::YR, r, lab::YB, b, lab::YG, g);
+  const vf A = row(lab::AR, rg, lab::AB, bg, lab::AS, g);   // 500 (X - Y)
+  const vf B = row(lab::BR, rg, lab::BB, bg, lab::BS, g);   // 200 (Y - Z)
+  const vf X = fmadd(A, vf(0.002f), Y), Z = fnmadd(B, vf(0.005f), Y);
+  vf fx = cbrt_pos(X), fy = cbrt_pos(Y), fz = cbrt_pos(Z);
+  const vf yy = fy * fy;
+  vf ea = A / fmadd(fx, fx + fy, yy), eb = B / fmadd(fz, fz + fy, yy);
+  const vf eps(lab::EPS), lx = X <= eps, ly = Y <= eps, lz = Z <= eps;
+  if (movemask(mask_or(mask_or(lx, ly), lz))) {     // the linear piece of f
+    const vf k(lab::SLOPE), c(lab::OFFSET);
+    fx = select(lx, fmadd(X, k, c), fx);
+    fy = select(ly, fmadd(Y, k, c), fy);
+    fz = select(lz, fmadd(Z, k, c), fz);
+    ea = select(mask_or(lx, ly), select(mask_and(lx, ly), A * k, vf(500.0f) * (fx - fy)), ea);
+    eb = select(mask_or(ly, lz), select(mask_and(ly, lz), B * k, vf(200.0f) * (fy - fz)), eb);
+  }
+  return {fy, ea, eb};
 }
-#undef FA_ROW
 
 // sqrt(q^7 / (q^7 + 1)), q = C / 25
 FA_INLINE vf chroma7(vf C) {
@@ -58,11 +66,12 @@ FA_INLINE Hue hue_terms(vf pa, vf b1, vf qa, vf b2) {
   const vf a1 = g * pa, a2 = g * qa;
   const vf C1p = vsqrt(fmadd(a1, a1, b1 * b1)), C2p = vsqrt(fmadd(a2, a2, b2 * b2));
 
-  // cross(v1, v2), exactly 0 for equal colours; an achromatic one is masked,
-  // since the products may be contracted
+  // cross(v1, v2) with the rounding of its products put back (Kahan): near 180
+  // degrees its sign picks the side that the mean hue is on
   const vf cc = C1p * C2p;
   const vf dot = fmadd(a1, a2, b1 * b2);
-  const vf cross = mask_and(cc > zero, a1 * (b2 - b1) - b1 * (a2 - a1));
+  const vf ba = b1 * a2;
+  const vf cross = fnmadd(b1, a2, ba) - fnmadd(a1, b2, ba);
   const vf near = dot >= zero;
   const vf m = half * (cc + vabs(dot));
   const vf sm = vsqrt(m);
@@ -142,7 +151,8 @@ void rows(const T* x, const T* y, int64_t sc, int64_t sh, int W, int y0, int y1,
         const vf r1 = vf::load(v[0] + c), g1 = vf::load(v[1] + c), b1 = vf::load(v[2] + c);
         const vf r2 = vf::load(v[3] + c), g2 = vf::load(v[4] + c), b2 = vf::load(v[5] + c);
         // equal colours score exactly 0 however the compiler contracts the
-        // two sides (the values are at most LIN_SCALE: no NaN from the ORs)
+        // two sides (the values are at most LIN_SCALE: no NaN from the ORs),
+        // and a pixel with a NaN counts 0 as well
         vf d = vabs(mask_or(mask_or(r1 - r2, g1 - g2), b1 - b2)) > vf(0.0f);
         if (c + VL > n) d = mask_and(first_n(n - c), d);
         d.store(differ + c);

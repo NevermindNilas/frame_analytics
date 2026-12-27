@@ -22,10 +22,14 @@ constexpr int TW = 128, S = 32, BAND = 128;   // tile width, rows per step, most
 constexpr int MAX_COMP = 7, MAX_COL = 8, MAX_OUT = 7;
 
 // Row filters that share a source plane and hence their pair sums: `sym`
-// symmetric ones, then an antisymmetric one if `odd`; zero-extended to r.
+// symmetric ones, then an antisymmetric one if `odd` (the second symmetric one
+// then has taps that sum to zero); zero-extended to r.
 struct RowGroup { int src, r, sym; bool odd; int comp[4]; };
 
-struct ColFilter { int comp, r, out; bool add, odd; };   // add: to an earlier filter's output
+// add: to an earlier filter's output. A LEVEL filter's taps sum to zero: it runs
+// on differences to the centre, and a flat area gives 0, not a rounding error.
+enum ColKind { EVEN, ODD, LEVEL };
+struct ColFilter { int comp, r, out; bool add; ColKind kind; };
 
 struct Plan {
   int R = 0, nout = 0;
@@ -49,33 +53,33 @@ struct Plan {
   }
 };
 
-// One row through SYM symmetric filters and, if ODD, an antisymmetric one, U
-// vectors at a time. p: the first output's centre. Writes n rounded up to
-// U whole vectors.
-template <int U, int SYM, bool ODD>
+// One row through SYM symmetric filters (number ZERO of them with taps that sum
+// to zero, see LEVEL) and, if ANTI, an antisymmetric one, U vectors at a time.
+// p: the first output's centre. Writes n rounded up to U whole vectors.
+template <int U, int SYM, bool ANTI, int ZERO>
 FA_INLINE void filter_row(const float* FA_RESTRICT p, int n, int r, const float* const* taps,
                           float* const* dst) {
-  constexpr int K = SYM + (ODD ? 1 : 0);
+  constexpr int K = SYM + (ANTI ? 1 : 0);
   for (int x = 0; x < n; x += U * VL) {
-    vf acc[K][U];
-    for (int k = 0; k < SYM; ++k) {
-      const vf t(taps[k][0]);
-      for (int u = 0; u < U; ++u) acc[k][u] = t * vf::load(p + x + u * VL);
+    vf acc[K][U], twice[U];
+    for (int u = 0; u < U; ++u) {
+      const vf c = vf::load(p + x + u * VL);
+      twice[u] = c + c;
+      for (int k = 0; k < K; ++k)
+        acc[k][u] = k == ZERO || k == SYM ? vf(0.0f) : vf(taps[k][0]) * c;
     }
-    if (ODD)
-      for (int u = 0; u < U; ++u) acc[K - 1][u] = vf(0.0f);
     for (int j = 1; j <= r; ++j) {
       vf sum[U], dif[U];
       for (int u = 0; u < U; ++u) {
         const vf lo = vf::load(p + x + u * VL - j), hi = vf::load(p + x + u * VL + j);
         sum[u] = lo + hi;
-        if (ODD) dif[u] = hi - lo;
+        if (ANTI) dif[u] = hi - lo;
       }
       for (int k = 0; k < SYM; ++k) {
         const vf t(taps[k][j]);
-        for (int u = 0; u < U; ++u) acc[k][u] = fmadd(t, sum[u], acc[k][u]);
+        for (int u = 0; u < U; ++u) acc[k][u] = fmadd(t, k == ZERO ? sum[u] - twice[u] : sum[u], acc[k][u]);
       }
-      if (ODD) {
+      if (ANTI) {
         const vf t(taps[K - 1][j]);
         for (int u = 0; u < U; ++u) acc[K - 1][u] = fmadd(t, dif[u], acc[K - 1][u]);
       }
@@ -88,22 +92,23 @@ FA_INLINE void filter_row(const float* FA_RESTRICT p, int n, int r, const float*
 // One output row of a column filter, UC vectors at a time; b: the row of its
 // centre tap. Pair sums keep a third port busy next to the two multipliers.
 constexpr int UC = 8;
-template <bool ODD, bool ADD>
+template <ColKind KIND, bool ADD>
 FA_INLINE void filter_col(const float* FA_RESTRICT b, int stride, int n, int r, const float* FA_RESTRICT taps,
                           float* FA_RESTRICT dst) {
   for (int x = 0; x < n; x += UC * VL) {
-    vf acc[UC];
+    vf acc[UC], twice[UC];
     const vf t0(taps[0]);
     for (int u = 0; u < UC; ++u) {
-      const vf c = ODD ? vf(0.0f) : t0 * vf::load(b + x + u * VL);
-      acc[u] = ADD ? c + vf::load(dst + x + u * VL) : c;
+      const vf c = vf::load(b + x + u * VL), s = KIND == EVEN ? t0 * c : vf(0.0f);
+      if (KIND == LEVEL) twice[u] = c + c;
+      acc[u] = ADD ? s + vf::load(dst + x + u * VL) : s;
     }
     for (int j = 1; j <= r; ++j) {
       const float *lo = b - static_cast<int64_t>(j) * stride + x, *hi = b + static_cast<int64_t>(j) * stride + x;
       const vf t(taps[j]);
       for (int u = 0; u < UC; ++u) {
         const vf a = vf::load(lo + u * VL), c = vf::load(hi + u * VL);
-        acc[u] = fmadd(t, ODD ? c - a : c + a, acc[u]);
+        acc[u] = fmadd(t, KIND == ODD ? c - a : KIND == EVEN ? c + a : c + a - twice[u], acc[u]);
       }
     }
     for (int u = 0; u < UC; ++u) acc[u].store(dst + x + u * VL);
@@ -171,9 +176,9 @@ void tile(const T* px, const T* py, int64_t sc, int64_t sh, int H, int W, int x0
           float* d[4];
           for (int c = 0; c < k; ++c)
             d[c] = bufs + (im * P.ncomp + G.comp[c]) * buf_sz + static_cast<size_t>(at + i) * stride;
-          if (G.odd) filter_row<2, 3, true>(s, n, G.r, taps, d);
-          else if (G.sym == 2) filter_row<4, 2, false>(s, n, G.r, taps, d);
-          else filter_row<4, 1, false>(s, n, G.r, taps, d);
+          if (G.odd) filter_row<2, 3, true, 1>(s, n, G.r, taps, d);
+          else if (G.sym == 2) filter_row<4, 2, false, -1>(s, n, G.r, taps, d);
+          else filter_row<4, 1, false, -1>(s, n, G.r, taps, d);
         }
       }
     }
@@ -190,9 +195,10 @@ void tile(const T* px, const T* py, int64_t sc, int64_t sh, int H, int W, int x0
         const float* t = P.ct(f);
         float* d = outs + (im * P.nout + F.out) * static_cast<size_t>(S) * stride;
         for (int q = 0; q < nr; ++q, b += stride, d += stride) {
-          if (F.odd) filter_col<true, false>(b, stride, n, F.r, t, d);
-          else if (F.add) filter_col<false, true>(b, stride, n, F.r, t, d);
-          else filter_col<false, false>(b, stride, n, F.r, t, d);
+          if (F.add) filter_col<EVEN, true>(b, stride, n, F.r, t, d);
+          else if (F.kind == EVEN) filter_col<EVEN, false>(b, stride, n, F.r, t, d);
+          else if (F.kind == ODD) filter_col<ODD, false>(b, stride, n, F.r, t, d);
+          else filter_col<LEVEL, false>(b, stride, n, F.r, t, d);
         }
       }
       if (top + S < rows) {        // keep the rows the next step still reaches

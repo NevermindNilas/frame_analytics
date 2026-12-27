@@ -9,6 +9,10 @@
 namespace fa {
 namespace iqa {
 
+// x limited to [0, 1], NaN stays NaN: vmin and vmax return their second argument
+// if either is one.
+FA_INLINE vf clamp01(vf x) { return vmin(vf(1.0f), vmax(vf(0.0f), x)); }
+
 // Cube root of a positive normal number, ~1 ulp. The seed y ~ t^(-1/3) is a
 // third of the exponent field (|1 - t y^3| <= 0.103); then
 // t^(1/3) = t y^2 (1 - e)^(-2/3), the last factor a fitted series (2e-8).
@@ -54,14 +58,14 @@ struct SrgbTable {
   }
 };
 
-// n samples of any dtype -> scaled linear light. out has room for n rounded up
-// to whole vectors.
+// n samples of any dtype -> scaled linear light; NaN stays NaN. out has room
+// for n rounded up to whole vectors.
 template <typename T>
 FA_INLINE void decode_row(const T* FA_RESTRICT p, int n, float inv_range, const SrgbTable&,
                           float* FA_RESTRICT out) {
   load_row(p, n, inv_range, out);
   for (int i = n; i % VL; ++i) out[i] = 0.0f;
-  for (int i = 0; i < n; i += VL) srgb_eotf(vclamp(vf::load(out + i), 0.0f, 1.0f)).store(out + i);
+  for (int i = 0; i < n; i += VL) srgb_eotf(clamp01(vf::load(out + i))).store(out + i);
 }
 template <>
 FA_INLINE void decode_row<uint8_t>(const uint8_t* FA_RESTRICT p, int n, float, const SrgbTable& t,

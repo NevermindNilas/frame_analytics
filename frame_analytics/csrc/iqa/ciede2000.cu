@@ -8,6 +8,7 @@
 // and no cancellation for nearly equal colours. Past 90 degrees of hue
 // difference the complementary forms take over.
 
+#include "ciede2000_lab.h"
 #include "colour_cuda.h"
 
 namespace fa {
@@ -18,23 +19,33 @@ constexpr int NT = 256;
 
 struct Lab { float fy, a, b; };   // L* = 116 fy - 16
 
-__device__ __forceinline__ float lab_f(float t) {
-  return t > 0.008856451679035631f ? q_cbrt(t)
-                                   : fmaf(t, 7.787037037037037f, 0.13793103448275862f);
-}
-
-// scaled linear RGB -> a row of sRGB -> XYZ over its white
-#define FA_ROW(M0, M1, M2, WHITE)                                              \
-  fmaf(static_cast<float>(M2 / (WHITE * LIN_SCALE)), b,                        \
-       fmaf(static_cast<float>(M0 / (WHITE * LIN_SCALE)), r,                   \
-            static_cast<float>(M1 / (WHITE * LIN_SCALE)) * g))
+// KR r + KB b + KG g on scaled linear RGB
+#define FA_ROW(KR, r, KB, b, KG, g)                                            \
+  fmaf(static_cast<float>(KB / LIN_SCALE), b,                                  \
+       fmaf(static_cast<float>(KR / LIN_SCALE), r,                             \
+            __fmul_rn(static_cast<float>(KG / LIN_SCALE), g)))
+// Every product and sum is rounded explicitly: contracted into a later
+// operation on one side only, equal colours would differ.
 __device__ __forceinline__ Lab to_lab(float r, float g, float b) {
-  const float fx = lab_f(FA_ROW(0.4124564, 0.3575761, 0.1804375, 0.95047));
-  const float fy = lab_f(FA_ROW(0.2126729, 0.7151522, 0.0721750, 1.0));
-  const float fz = lab_f(FA_ROW(0.0193339, 0.1191920, 0.9503041, 1.08883));
-  // __fmul_rn: contracted into a later subtraction, one image's product would
-  // be rounded and the other's not, and equal colours would differ
-  return {fy, __fmul_rn(500.0f, fx - fy), __fmul_rn(200.0f, fy - fz)};
+  const float rg = __fsub_rn(r, g), bg = __fsub_rn(b, g);
+  const float Y = FA_ROW(lab::YR, r, lab::YB, b, lab::YG, g);
+  const float A = FA_ROW(lab::AR, rg, lab::AB, bg, lab::AS, g);   // 500 (X - Y)
+  const float B = FA_ROW(lab::BR, rg, lab::BB, bg, lab::BS, g);   // 200 (Y - Z)
+  const float X = fmaf(A, 0.002f, Y), Z = fmaf(B, -0.005f, Y);
+  // fx and fz only divide, where an error of 3e-7 does not grow
+  float fx = q_ex2(q_lg2(X) * (1.0f / 3.0f)), fy = q_cbrt(Y), fz = q_ex2(q_lg2(Z) * (1.0f / 3.0f));
+  const float yy = __fmul_rn(fy, fy);
+  float ea = __fmul_rn(A, q_rcp(fmaf(fx, __fadd_rn(fx, fy), yy)));
+  float eb = __fmul_rn(B, q_rcp(fmaf(fz, __fadd_rn(fz, fy), yy)));
+  if (fminf(fminf(X, Y), Z) <= lab::EPS) {                      // the linear piece of f
+    const bool lx = X <= lab::EPS, ly = Y <= lab::EPS, lz = Z <= lab::EPS;
+    fx = lx ? fmaf(X, lab::SLOPE, lab::OFFSET) : q_cbrt(X);
+    if (ly) fy = fmaf(Y, lab::SLOPE, lab::OFFSET);
+    fz = lz ? fmaf(Z, lab::SLOPE, lab::OFFSET) : q_cbrt(Z);
+    if (lx || ly) ea = lx && ly ? __fmul_rn(A, lab::SLOPE) : __fmul_rn(500.0f, __fsub_rn(fx, fy));
+    if (ly || lz) eb = ly && lz ? __fmul_rn(B, lab::SLOPE) : __fmul_rn(200.0f, __fsub_rn(fy, fz));
+  }
+  return {fy, ea, eb};
 }
 #undef FA_ROW
 
@@ -55,10 +66,12 @@ __device__ __forceinline__ float delta_e(const Lab& p, const Lab& q, const Weigh
   const float C1p = q_sqrt(fmaf(a1, a1, b1 * b1));
   const float C2p = q_sqrt(fmaf(a2, a2, b2 * b2));
 
-  // cross in this form, each product rounded alike, is exactly 0 for equal
-  // colours and for an achromatic one
+  // The cross product with the rounding of its products put back (Kahan): near
+  // 180 degrees its sign picks the side that the mean hue is on. Exactly 0 for
+  // equal colours and for an achromatic one.
   const float dot = fmaf(a1, a2, b1 * b2);
-  const float cross = __fsub_rn(__fmul_rn(a1, b2 - b1), __fmul_rn(b1, a2 - a1));
+  const float ba = __fmul_rn(b1, a2);
+  const float cross = __fsub_rn(fmaf(-b1, a2, ba), fmaf(-a1, b2, ba));
   const bool near = dot >= 0.0f;
   const float m = 0.5f * fmaf(C1p, C2p, fabsf(dot));
   const float rm = q_rsqrt(m + 1e-30f);
@@ -169,17 +182,21 @@ __global__ __launch_bounds__(NT) void de_kernel(const T* __restrict__ x, const T
         acc.add((d[0] + d[1]) + (d[2] + d[3]));
       } else {
         float v[6];
+        bool bad = false;         // a NaN: the PyTorch path scores that pixel 0
         #pragma unroll
         for (int i = 0; i < 3; ++i) {
           if (U8) {
             v[i] = lut[*reinterpret_cast<const unsigned char*>(x + o + i * g.sc)];
             v[3 + i] = lut[*reinterpret_cast<const unsigned char*>(y + o + i * g.sc)];
           } else {
-            v[i] = srgb_eotf(__saturatef(ld(x, o + i * g.sc) * inv_l));
-            v[3 + i] = srgb_eotf(__saturatef(ld(y, o + i * g.sc) * inv_l));
+            const float a = ld(x, o + i * g.sc), b = ld(y, o + i * g.sc);
+            bad |= a != a || b != b;
+            v[i] = srgb_eotf(__saturatef(a * inv_l));
+            v[3 + i] = srgb_eotf(__saturatef(b * inv_l));
           }
         }
-        acc.add(delta_e(to_lab(v[0], v[1], v[2]), to_lab(v[3], v[4], v[5]), k));
+        const float d = delta_e(to_lab(v[0], v[1], v[2]), to_lab(v[3], v[4], v[5]), k);
+        acc.add(bad ? 0.0f : d);
       }
     }
   }

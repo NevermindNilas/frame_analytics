@@ -69,9 +69,7 @@ def check(x, y, tol=TOL, **kw):
 @pytest.mark.parametrize("hw", [(1, 1), (1, 40), (40, 1), (2, 3), (5, 70), (31, 33), (32, 64), (33, 95), (150, 97), (301, 34)])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float32], ids=["u8", "f32"])
 def test_sizes(dev, kernel_calls, hw, dtype):
-    # (a flat colour's features are the square root of a rounding error, 4e-5 rms
-    # in the PyTorch float32 path too)
-    check(*images((2, 3, *hw), sum(hw), dtype, dev), tol=TOL if hw != (1, 1) else 5e-4)
+    check(*images((2, 3, *hw), sum(hw), dtype, dev))
     assert set(kernel_calls) == {"flip"}
 
 
@@ -93,6 +91,38 @@ def test_options(dev, kernel_calls, kw):
 def test_half(dev, kernel_calls, dtype):
     check(*images((1, 3, 90, 131), 3, dtype, dev))
     assert set(kernel_calls) == {"flip"}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["f32", "f16"])
+@pytest.mark.parametrize("ppd", [67.0, 130.0])
+def test_nan(dev, kernel_calls, ppd, dtype):
+    """NaN spreads as far as the filters reach, and those pixels count 0; an
+    infinity is clipped."""
+    x, y = images((3, 3, 150, 171), 8, dtype, dev)
+    x[0, 1, 0, 0] = y[0, 2, 70, 63] = y[0, 0, 71, 64] = x[2, 0, 149, 170] = float("nan")
+    x[1, 0, 20, 30], y[1, 1, 90, 90] = float("inf"), -float("inf")
+    check(x, y, tol=TOL if dtype is torch.float32 else 2 * TOL, ppd=ppd)
+    assert set(kernel_calls) == {"flip"}
+
+
+def test_all_nan(dev, kernel_calls):
+    x, y = images((1, 3, 40, 71), 8, torch.float32, dev)
+    assert fa.flip(torch.full_like(x, float("nan")), y) == 0
+    assert kernel_calls
+
+
+def test_flat_colours(dev, kernel_calls):
+    """On a flat area the edge and point filters give 0, not a rounding error, of
+    which the metric would take the root."""
+    g = torch.Generator().manual_seed(2)
+    a, b = torch.rand(2, 200, 3, 1, 1, generator=g).expand(-1, -1, -1, 9, 11).to(dev)
+    kw = dict(data_range=1.0, reduction="none")
+    out, want = fa.flip(a, b, **kw), ref(a, b, **kw)
+    assert (out - want).abs().max() < 2e-6
+    a, b = (a * 255).byte(), (b * 255).byte()
+    assert (fa.flip(a, b, reduction="none") - ref(a, b, reduction="none")).abs().max() < 2e-6
+    assert torch.equal(fa.flip(a, a.clone(), reduction="none"), torch.zeros_like(out))
+    assert kernel_calls
 
 
 def test_identity(dev, kernel_calls):

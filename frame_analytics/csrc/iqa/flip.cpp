@@ -21,9 +21,9 @@ struct Front {
     for (int i = 0; i < n; i += VL) {
       vf r = vf::load(pr + i), g = vf::load(pg + i), b = vf::load(pb + i);
       if (gain != 1.0f) {
-        r = vmin(r * vf(gain), top);
-        g = vmin(g * vf(gain), top);
-        b = vmin(b * vf(gain), top);
+        r = vmin(top, r * vf(gain));
+        g = vmin(top, g * vf(gain));
+        b = vmin(top, b * vf(gain));
       }
       fmadd(vf(0.1869961086464462f), r,
             fmadd(vf(0.6289429719628747f), g, vf(0.06347638079280919f) * b)).store(o[0] + i);
@@ -39,15 +39,17 @@ struct Error {
   Consts k;
 
   // filtered planes of one image -> Hunt-adjusted Lab (L* as fy) and features
+  // (NaN goes through to the colour difference, whose power then takes it for 0,
+  // as in the PyTorch path)
   static void side(const float* const* o, int n, float (*s)[sep::TW]) {
     for (int i = 0; i < n; i += VL) {
       const vf y = vf::load(o[0] + i), cx = vf::load(o[1] + i), cz = vf::load(o[2] + i);
-      const vf r = vclamp(fmadd(vf(0.9999999986768993f), y,
-                                fmadd(vf(3.080341987058016f), cx, vf(0.5429430188923317f) * cz)), 0.0f, 1.0f);
-      const vf g = vclamp(fmadd(vf(1.0000000003739613f), y,
-                                fmadd(vf(-0.9211783957995505f), cx, vf(-0.045248412478336185f) * cz)), 0.0f, 1.0f);
-      const vf b = vclamp(fmadd(vf(1.0000000001924227f), y,
-                                fmadd(vf(0.052881292854557095f), cx, vf(-1.1511299134617756f) * cz)), 0.0f, 1.0f);
+      const vf r = clamp01(fmadd(vf(0.9999999986768993f), y,
+                                fmadd(vf(3.080341987058016f), cx, vf(0.5429430188923317f) * cz)));
+      const vf g = clamp01(fmadd(vf(1.0000000003739613f), y,
+                                fmadd(vf(-0.9211783957995505f), cx, vf(-0.045248412478336185f) * cz)));
+      const vf b = clamp01(fmadd(vf(1.0000000001924227f), y,
+                                fmadd(vf(0.052881292854557095f), cx, vf(-1.1511299134617756f) * cz)));
       const vf fx = lab_f(fmadd(vf(0.43389537830358577f), r,
                                 fmadd(vf(0.3762423634932106f), g, vf(0.18986223393948112f) * b)));
       const vf fy = lab_f(fmadd(vf(0.21263682167732384f), r,
@@ -129,7 +131,7 @@ FA_API int fa_iqa_cpu_flip(const void* x, const void* y, int dtype, int N, int H
     // outputs A, RG, BY, edge x, point x, edge y, point y
     for (int f = 0; f < 8; ++f) {
       const int c = f < 7 ? f : 6;
-      p.col[f] = {c, rad[c], f < 3 ? f : f - 1, f == 3, f == 6};
+      p.col[f] = {c, rad[c], f < 3 ? f : f - 1, f == 3, f == 6 ? sep::ODD : f == 7 ? sep::LEVEL : sep::EVEN};
     }
     p.set_taps(taps);
     return sep::run(x, y, dtype, N, H, W, sn, sc, sh, inv_range, p, Front{k.gain}, Error{k}, out);

@@ -16,10 +16,10 @@ struct Scielab {
   static constexpr int NC = 7, NF = 7, NOUT = 3;
   FA_HDC int src(int c) { return c < 3 ? 0 : c < 5 ? 1 : 2; }
   FA_HDC int rad(int c) { return c == 0 ? R0 : c == 3 ? R3 : c == 5 ? R5 : R_; }
-  FA_HDC bool odd(int) { return false; }
+  FA_HDC sep::Kind kind(int) { return sep::EVEN; }
   FA_HDC int vsrc(int f) { return f; }
   FA_HDC int out(int f) { return src(f); }
-  FA_HDC bool vodd(int) { return false; }
+  FA_HDC sep::Kind vkind(int) { return sep::EVEN; }
   FA_HDC bool first(int f) { return f == 0 || f == 3 || f == 5; }
 
   struct Par { float h[NC][R_ + 1], v[NF][R_ + 1]; };
@@ -99,7 +99,7 @@ FA_API int fa_iqa_cuda_scielab(const void* x, const void* y, int dtype, int N, i
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   const Shape s{N, 3, H, W, sn, sc, sh};
-  const sep::Input in{x, y, dtype, (float)inv_range, s, sep::aligned_quads(x, y, dtype, s)};
+  const sep::Input in{x, y, dtype, (float)inv_range, s, sep::aligned_quads(x, y, dtype, s), R};
   if (R <= 14 && r0 <= 2 && r3 <= 3 && r5 <= 5)
     return launch<Scielab30>(in, R, taps, inv_range, out, work, work_bytes, st);
   if (R <= 22 && r0 <= 4 && r3 <= 6 && r5 <= 9)

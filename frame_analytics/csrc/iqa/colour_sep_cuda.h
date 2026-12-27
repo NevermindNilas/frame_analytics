@@ -28,9 +28,9 @@
 // The metric M supplies (all static constexpr where possible):
 //   R, BW, S            lead radius, strip width, rows per step
 //   NT, PX              threads, columns each of them row-filters at once (2 or 4)
-//   NC, src(c), rad(c), odd(c)    row filters: source plane, radius, antisymmetric?
-//   NF, vsrc(f), out(f), vodd(f), first(f)   column filters: row filter they
-//                       read, output they add to, antisymmetric?, first to add?
+//   NC, src(c), rad(c), kind(c)   row filters: source plane, radius, Kind
+//   NF, vsrc(f), out(f), vkind(f), first(f)   column filters: row filter they
+//                       read, output they add to, Kind, first to add?
 //   NOUT, REFLECT       outputs per image; reflect or replicate at the border
 //   Par                 its constants, with float h[NC][R + 1], v[NF][R + 1]
 //   front(r, g, b, par, out[3]), error(const float2 (&)[NOUT], par)
@@ -83,18 +83,29 @@ __device__ __forceinline__ float2 fma2(float k, float2 a, float2 b) {
   return make_float2(fmaf(k, a.x, b.x), fmaf(k, a.y, b.y));
 }
 __device__ __forceinline__ float2 mul2(float k, float2 a) { return make_float2(k * a.x, k * a.y); }
-template <bool ODD>
-__device__ __forceinline__ float2 pair2(float2 a, float2 b) {   // a: the tap at -j, b: at +j
-  return ODD ? make_float2(__fsub_rn(b.x, a.x), __fsub_rn(b.y, a.y))
-             : make_float2(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
+__device__ __forceinline__ float2 add2(float2 a, float2 b) {
+  return make_float2(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
+}
+__device__ __forceinline__ float2 sub2(float2 a, float2 b) {
+  return make_float2(__fsub_rn(a.x, b.x), __fsub_rn(a.y, b.y));
+}
+
+// A filter is symmetric (EVEN), antisymmetric (ODD), or symmetric with taps that
+// sum to zero (LEVEL). The last runs on differences to the centre, so that a
+// flat area gives 0 and not a rounding error, of which FLIP takes the root.
+enum Kind { EVEN, ODD, LEVEL };
+template <Kind K>
+__device__ __forceinline__ float2 pair2(float2 a, float2 b, float2 c) {   // the taps at -j, +j; twice the centre
+  return K == ODD ? sub2(b, a) : K == EVEN ? add2(a, b) : sub2(add2(a, b), c);
 }
 
 // k[0..r] on a window centred at w[0]
-template <int r, bool ODD>
+template <int r, Kind K>
 __device__ __forceinline__ float2 fir(const float* k, const float2* w) {
-  float2 s = ODD ? mul2(k[1], pair2<true>(w[-1], w[1])) : mul2(k[0], w[0]);
+  const float2 c = add2(w[0], w[0]);
+  float2 s = K == EVEN ? mul2(k[0], w[0]) : mul2(k[1], pair2<K>(w[-1], w[1], c));
   #pragma unroll
-  for (int j = ODD ? 2 : 1; j <= r; ++j) s = fma2(k[j], pair2<ODD>(w[-j], w[j]), s);
+  for (int j = K == EVEN ? 1 : 2; j <= r; ++j) s = fma2(k[j], pair2<K>(w[-j], w[j], c), s);
   return s;
 }
 
@@ -122,7 +133,7 @@ __device__ __forceinline__ void row_filter(const typename M::Par& par, const flo
                                            float2 (&v)[M::NC][Layout<M>::PX]) {
   if constexpr (M::src(C) == P) {
     #pragma unroll
-    for (int q = 0; q < Layout<M>::PX; ++q) v[C][q] = fir<M::rad(C), M::odd(C)>(par.h[C], ctr + q);
+    for (int q = 0; q < Layout<M>::PX; ++q) v[C][q] = fir<M::rad(C), M::kind(C)>(par.h[C], ctr + q);
   }
 }
 
@@ -184,7 +195,7 @@ __device__ __forceinline__ void col_filter(const typename M::Par& par, const flo
   if constexpr (M::vsrc(F) == C) {
     #pragma unroll
     for (int q = 0; q < Layout<M>::Q; ++q) {
-      const float2 v = fir<M::rad(C), M::vodd(F)>(par.v[F], w + M::rad(C) + q);
+      const float2 v = fir<M::rad(C), M::vkind(F)>(par.v[F], w + M::rad(C) + q);
       acc[q][M::out(F)] = M::first(F) ? v : make_float2(acc[q][M::out(F)].x + v.x,
                                                         acc[q][M::out(F)].y + v.y);
     }
@@ -257,6 +268,7 @@ struct Input {
   float inv_l;
   Shape s;
   bool aligned;      // whole quads can be read at once
+  int reach;         // radius of the widest filter, at most M::R
 };
 
 // Four neighbouring pixels of both images as they come from memory.
@@ -307,6 +319,42 @@ __device__ __forceinline__ void load_quad(const Input& in, int64_t row, int gx, 
   }
 }
 
+__device__ __forceinline__ bool has_nan(const Raw<true>&) { return false; }
+__device__ __forceinline__ bool has_nan(const Raw<false>& raw) {
+  bool bad = false;
+  #pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const float4 v = raw.v[i];
+    bad |= v.x != v.x || v.y != v.y || v.z != v.z || v.w != v.w;   // two instructions
+  }
+  return bad;
+}
+
+// Bit q < n: do the filters at column x and row y + q reach a NaN?
+__device__ __forceinline__ unsigned int nan_mask(const Input& in, int64_t base, int x, int y, int n) {
+  const Shape& s = in.s;
+  const int R = in.reach, x0 = max(x - R, 0), across = min(x + R, s.w - 1) - x0 + 1;
+  unsigned int mask = 0;
+  #pragma unroll 1
+  for (int j = max(y - R, 0); j <= min(y + n - 1 + R, s.h - 1); ++j) {
+    bool bad = false;
+    #pragma unroll 1
+    for (int i = 0; i < 6 * across && !bad; ++i) {       // image, channel, column
+      const int k = i / across;
+      const int64_t at = base + (k % 3) * s.sc + j * s.sh + x0 + i % across;
+      const void* p = k < 3 ? in.x : in.y;
+      const float v = in.dtype == FA_F32 ? ld(static_cast<const float*>(p), at)
+                    : in.dtype == FA_F16 ? ld(static_cast<const half_t*>(p), at)
+                                         : ld(static_cast<const bf16_t*>(p), at);
+      bad = v != v;
+    }
+    #pragma unroll 1
+    for (int q = 0; bad && q < n; ++q)
+      if (abs(j - y - q) <= R) mask |= 1u << q;
+  }
+  return mask;
+}
+
 // scaled linear light of the four pixels, channel i (x: 0..2, y: 3..5)
 __device__ __forceinline__ float4 value(const Raw<true>& raw, int i, float, const float* lut) {
   const unsigned int w = raw.w[i];
@@ -339,10 +387,13 @@ __device__ __forceinline__ void stage_quad(float2* buf, const Raw<U8>& raw, int 
   put_quad<M, 2>(buf, r, gx, o[2]);
 }
 
-// one strip segment; the caller's threads return their share of its error
-template <class M, bool U8, bool PLAIN>
+// One strip segment; the caller's threads return their share of its error. bad:
+// did this one read a NaN (which counts as 0 on its way through the filters)?
+// SKIP: leave out every pixel whose filters reach one.
+template <class M, bool U8, bool PLAIN, bool SKIP>
 __device__ __forceinline__ FF march(const Input& in, int x0, int y0, int rows, int64_t base,
-                                    const typename M::Par& par, float2* buf, const float* lut) {
+                                    const typename M::Par& par, float2* buf, const float* lut,
+                                    bool& bad) {
   using L = Layout<M>;
   const auto cs = std::make_integer_sequence<int, M::NC>();
   const Shape& s = in.s;
@@ -375,7 +426,10 @@ __device__ __forceinline__ FF march(const Input& in, int x0, int y0, int rows, i
     #pragma unroll
     for (int i = 0; i < L::ROUNDS; ++i) {
       const int k = tid + i * L::NT, r = k / L::GW;
-      if (r < L::S) stage_quad<M, U8>(buf, raw[i], r, 4 * (k % L::GW) - L::RA, in.inv_l, lut, par);
+      if (r < L::S) {
+        if (!SKIP) bad |= has_nan(raw[i]);         // (not in `read`: that would wait for the load)
+        stage_quad<M, U8>(buf, raw[i], r, 4 * (k % L::GW) - L::RA, in.inv_l, lut, par);
+      }
     }
     __syncthreads();
     float2 v[M::NC][Layout<M>::PX];
@@ -393,11 +447,13 @@ __device__ __forceinline__ FF march(const Input& in, int x0, int y0, int rows, i
     if (x0 + x < s.w && top + row + L::Q > 0 && top + row < rows) {
       float2 acc[L::Q][M::NOUT];
       all_cols<M>(par, buf, x, row, acc, cs);
+      unsigned int dead = 0;
+      if (SKIP) dead = nan_mask(in, base, x0 + x, y0 + top + row, L::Q);
       #pragma unroll
       for (int q = 0; q < L::Q; ++q) {
         const float e = M::error(acc[q], par);
         const int o = top + row + q;
-        if (o >= 0 && o < rows) sum.add(e);
+        if (o >= 0 && o < rows && !(dead >> q & 1u)) sum.add(e);
       }
     }
     if (L::ROUNDS > 2 && top + L::S < rows) read();
@@ -412,11 +468,17 @@ struct Cut {
   __host__ __device__ int start(int i, int S, int R) const { return i * (steps * S - 2 * R) + min(i, longer) * S; }
 };
 
-template <class M, bool U8>
+// The PyTorch path lets a NaN spread and then counts the pixels it reached as 0.
+// Here a block that reads one, which costs next to nothing to notice, leaves NaN
+// for its sum, and a second launch (REDO) does those blocks again pixel by pixel.
+template <class M, bool U8, bool REDO>
 __global__ __launch_bounds__(M::NT) void strip_kernel(Input in, Cut cut, typename M::Par par, SrgbTable tab,
                                                    double* __restrict__ partial) {
   using L = Layout<M>;
   extern __shared__ __align__(16) float2 sm[];
+  double* const result =
+      partial + (static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+  if (REDO && *result == *result) return;
   float* const lut = reinterpret_cast<float*>(sm + L::LUT);
   const Shape& s = in.s;
   const int x0 = blockIdx.x * L::BW, y0 = cut.start(blockIdx.y, L::S, L::R);
@@ -424,15 +486,15 @@ __global__ __launch_bounds__(M::NT) void strip_kernel(Input in, Cut cut, typenam
   const int64_t base = blockIdx.z * s.sn;
   if (U8)
     for (int i = threadIdx.x; i < 256; i += L::NT) lut[i] = tab.lin[i];
-  const bool plain = in.aligned && x0 >= L::RA && x0 + L::BW + L::RA <= s.w;
-  const FF sum = plain ? march<M, U8, true>(in, x0, y0, rows, base, par, sm, lut)
-                       : march<M, U8, false>(in, x0, y0, rows, base, par, sm, lut);
-
+  const bool plain = !REDO && in.aligned && x0 >= L::RA && x0 + L::BW + L::RA <= s.w;
+  bool bad = false;
+  const FF sum = plain ? march<M, U8, true, false>(in, x0, y0, rows, base, par, sm, lut, bad)
+                       : march<M, U8, false, REDO>(in, x0, y0, rows, base, par, sm, lut, bad);
+  // only thread 0 of block_sum has the result, but any of its terms may be NaN
+  double v[1] = {bad ? nan("") : sum.value()};
   __syncthreads();
-  double v[1] = {sum.value()};
   block_sum(v, reinterpret_cast<double*>(sm));
-  if (threadIdx.x == 0)
-    partial[(static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] = v[0];
+  if (threadIdx.x == 0) *result = v[0];
 }
 
 static inline bool aligned_quads(const void* x, const void* y, int dtype, const Shape& s) {
@@ -479,9 +541,16 @@ static inline int run(const Input& in, const typename M::Par& par, double inv_ra
   const Cut cut = cut_strips<M>(s.n, s.h, s.w, sms);
   const dim3 grid(strips, cut.count, s.n);
   double* partial = static_cast<double*>(work);
-  const auto kernel = in.dtype == FA_U8 ? strip_kernel<M, true> : strip_kernel<M, false>;
-  cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Layout<M>::BYTES);
-  kernel<<<grid, M::NT, Layout<M>::BYTES, st>>>(in, cut, par, srgb_table(inv_range), partial);
+  const auto launch = [&](auto kernel) {
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Layout<M>::BYTES);
+    kernel<<<grid, M::NT, Layout<M>::BYTES, st>>>(in, cut, par, srgb_table(inv_range), partial);
+  };
+  if (in.dtype == FA_U8) {
+    launch(strip_kernel<M, true, false>);
+  } else {
+    launch(strip_kernel<M, false, false>);
+    launch(strip_kernel<M, false, true>);
+  }
   FA_LAUNCH_CHECK();
   mean_rows_kernel<<<s.n + 1, 128, 0, st>>>(partial, static_cast<int>(grid.x * grid.y), s.n,
                                             static_cast<double>(s.h) * s.w, out);

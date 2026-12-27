@@ -42,13 +42,12 @@ __device__ __forceinline__ float q_cbrt(float t) {
 // and the colour matrices absorb the factor.
 constexpr double LIN_SCALE = 1.1371189658248801;   // 1.055^2.4
 
-// sRGB code value in [0, 1] -> LIN_SCALE * linear light. x^2.4 = x^3 * r^3 with
-// r ~ x^(-1/5), corrected for r's error like the cube root.
+// sRGB code value in [0, 1] -> LIN_SCALE * linear light. x^2.4 = x^2 * x^0.4:
+// the error of the logarithm is scaled by 0.4 and not by 2.4, which leaves
+// 9e-8 rms, no bias, over all floats (powf(y, 2.4f) as PyTorch has it: 1.2e-7).
 __device__ __forceinline__ float srgb_eotf(float v) {
   const float x = v + 0.055f;
-  const float r = q_ex2(q_lg2(x) * -0.2f), r2 = r * r;
-  const float y = x * r2 * r;
-  const float hi = fmaf(y * 0.6f, fmaf(-y, r2, 1.0f), y) * (x * x);
+  const float hi = q_ex2(q_lg2(x) * 0.4f) * (x * x);
   return v <= 0.04045f ? v * static_cast<float>(LIN_SCALE / 12.92) : hi;
 }
 

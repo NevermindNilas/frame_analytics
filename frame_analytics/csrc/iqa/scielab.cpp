@@ -26,15 +26,18 @@ FA_INLINE vf lab_f(vf t) {
 }
 
 struct Error {
+  // (NaN passes the first form of vmax and ends at the second, below: a pixel
+  // whose filters reach a NaN counts 0, as in the PyTorch path)
   static void side(const float* const* o, int n, float (*s)[sep::TW]) {
+    const vf zero(0.0f);
     for (int i = 0; i < n; i += VL) {
       const vf o0 = vf::load(o[0] + i), o1 = vf::load(o[1] + i), o2 = vf::load(o[2] + i);
-      const vf tx = vmax(fmadd(vf(0.010306114260343275f), o0,
-                               fmadd(vf(-0.016146404011219792f), o1, vf(0.0046775133435494375f) * o2)), vf(0.0f));
-      const vf ty = vmax(fmadd(vf(0.011889779067423238f), o0,
-                               fmadd(vf(0.007643549575179939f), o1, vf(0.0013512574791125836f) * o2)), vf(0.0f));
-      const vf tz = vmax(fmadd(vf(0.011313678489389504f), o0,
-                               fmadd(vf(0.010682946911863075f), o1, vf(0.019088974915511175f) * o2)), vf(0.0f));
+      const vf tx = vmax(zero, fmadd(vf(0.010306114260343275f), o0,
+                                     fmadd(vf(-0.016146404011219792f), o1, vf(0.0046775133435494375f) * o2)));
+      const vf ty = vmax(zero, fmadd(vf(0.011889779067423238f), o0,
+                                     fmadd(vf(0.007643549575179939f), o1, vf(0.0013512574791125836f) * o2)));
+      const vf tz = vmax(zero, fmadd(vf(0.011313678489389504f), o0,
+                                     fmadd(vf(0.010682946911863075f), o1, vf(0.019088974915511175f) * o2)));
       const vf fx = lab_f(tx), fy = lab_f(ty), fz = lab_f(tz);
       select(ty > vf(0.008856f), vf(116.0f) * fy, fmadd(vf(903.3f), ty, vf(16.0f))).store(s[0] + i);
       (vf(500.0f) * (fx - fy)).store(s[1] + i);
@@ -49,7 +52,7 @@ struct Error {
     for (int i = 0; i < n; i += VL) {
       const vf d0 = vf::load(a[0] + i) - vf::load(b[0] + i), d1 = vf::load(a[1] + i) - vf::load(b[1] + i);
       const vf d2 = vf::load(a[2] + i) - vf::load(b[2] + i);
-      vf e = vsqrt(fmadd(d0, d0, fmadd(d1, d1, d2 * d2)));
+      vf e = vmax(vsqrt(fmadd(d0, d0, fmadd(d1, d1, d2 * d2))), vf(0.0f));
       if (i + VL > n) e = mask_and(first_n(n - i), e);
       sum.add(e);
     }
@@ -89,7 +92,7 @@ FA_API int fa_iqa_cpu_scielab(const void* x, const void* y, int dtype, int N, in
     const int rad[7] = {r0, R, R, r3, R, r5, R};
     for (int c = 0; c < 7; ++c) {
       p.rad[c] = rad[c];
-      p.col[c] = {c, rad[c], c < 3 ? 0 : c < 5 ? 1 : 2, c != 0 && c != 3 && c != 5, false};
+      p.col[c] = {c, rad[c], c < 3 ? 0 : c < 5 ? 1 : 2, c != 0 && c != 3 && c != 5, sep::EVEN};
     }
     p.set_taps(taps);
     return sep::run(x, y, dtype, N, H, W, sn, sc, sh, inv_range, p, Front{}, Error{}, out);
