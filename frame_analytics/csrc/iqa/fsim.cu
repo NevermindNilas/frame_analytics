@@ -1,16 +1,18 @@
-// FSIM / FSIMc on CUDA: six kernels, columns and rows once per chunk.
+// FSIM / FSIMc on CUDA: five kernels, columns and rows once per chunk.
 //
 //   front    colour transform and decimation straight from the input
 //   spectra  the half spectrum of every luma row
 //   columns  a block owns the column pair +-fx of one image: forward FFT, the
 //            four log-Gabor scales of each orientation, inverse FFTs
 //   rows     a block owns a row: inverse FFTs, phase energy and amplitude per
-//            orientation, power of the finest scale and a sample of it
-//   select   the exact medians of that power -> noise thresholds
-//   pool     phase congruency, gradients, similarity, weighted sums
+//            orientation, power of the finest scale and a histogram of a
+//            sample of it
+//   finish   select: the exact medians of that power -> noise thresholds;
+//            pool: phase congruency, gradients, similarity, weighted sums
 //
 // The complex responses (16 per image, the only big thing here) pass from
-// columns to rows through one buffer that holds a chunk of orientations.
+// columns to rows through one buffer that holds a chunk of orientations. That
+// traffic is half of the time; rows spare the DRAM what they can of it.
 
 #include "spectral_cuda.h"
 
@@ -175,7 +177,8 @@ rows_kernel(const float2* __restrict__ Z, Dims d, FftPlan pw, const float2* __re
     discard_lines(in, static_cast<int64_t>(w) * NS * 8);
     const int64_t plane = static_cast<int64_t>(im0 + im) * NO + o;
     for (int i = tid; i < w; i += blockDim.x) {
-      const float4 lo = reinterpret_cast<const float4*>(S + i * NS)[0], hi = reinterpret_cast<const float4*>(S + i * NS)[1];
+      const float4* at4 = reinterpret_cast<const float4*>(S + i * NS);
+      const float4 lo = at4[0], hi = at4[1];
       const float2 r[NS] = {{lo.x, lo.y}, {lo.z, lo.w}, {hi.x, hi.y}, {hi.z, hi.w}};
       float2 sum = {0.0f, 0.0f};
       float an = 0.0f, q0 = 0.0f;
@@ -594,12 +597,13 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
 
   const int gx = div_up(d.w, BW), gy = div_up(d.h, BH);
   const int64_t n_part = INT64_C(2) * N * gx * gy;
-  const int64_t n_count = 2 + INT64_C(2) * N, n_zero = n_count + I * NO * static_cast<int64_t>(sizeof(Found) / 4) + I * NO * static_cast<int64_t>(BINS);
+  const int64_t n_count = 2 + INT64_C(2) * N, n_found = I * NO * static_cast<int64_t>(sizeof(Found) / 4);
   Sample sm{1, d.w, 0};
   if (px > SAMPLE) {                           // (shared memory keeps h far below SAMPLE)
     while (static_cast<int64_t>(d.h) * sm.across > SAMPLE) sm.across = div_up(d.w, ++sm.step);
     sm.n = d.h * sm.across;
   }
+  const int64_t n_zero = n_count + n_found + (sm.n ? I * NO * static_cast<int64_t>(BINS) : 0);
   int64_t at = 0;
   const auto take = [&](int64_t bytes) { const int64_t o = at; at += (bytes + 255) / 256 * 256; return o; };
   const int64_t o_part = take(n_part * 8), o_zero = take(n_zero * 4), o_thr = take(I * NO * INT64_C(4));
@@ -620,7 +624,7 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
   char* base = static_cast<char*>(work);
   const auto fp = [&](int64_t o) { return reinterpret_cast<float*>(base + o); };
   int* zero = reinterpret_cast<int*>(base + o_zero);
-  unsigned int* hist = reinterpret_cast<unsigned int*>(zero + n_count + I * NO * static_cast<int64_t>(sizeof(Found) / 4));
+  unsigned int* hist = reinterpret_cast<unsigned int*>(zero + n_count + n_found);
   float2* spec = reinterpret_cast<float2*>(base + o_spec);
   float2* Z = reinterpret_cast<float2*>(base + o_z);
   const float2* th = reinterpret_cast<const float2*>(twh);
