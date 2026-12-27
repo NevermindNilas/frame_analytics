@@ -1,124 +1,163 @@
-// MS-GMSD on the CPU: bands of rows per plane, one pass per scale.
+// MS-GMSD on the CPU: every scale of a band of rows in one task.
 //
-// Each band keeps three pooled rows of either image and slides the Prewitt
-// window over them, writing the next level as the rows go by. The first level
-// is pooled straight from the input, so nothing larger than the second level
-// (a sixteenth of the input's pixels) is stored. As on CUDA, the deviation is
-// accumulated on d = 1 - GMS, exactly 0 for identical images.
+// A task owns some rows of the first scale and, through them, rows of every
+// coarser one. A scale keeps its last four rows of either image; one that is
+// missing is pooled from the scale below, or the input, on demand. The Prewitt
+// window looks two rows ahead, so a band pools a few rows that the next one
+// pools again; in exchange there is a single parallel section and nothing is
+// stored but those rows. As on CUDA, the deviation is accumulated on
+// d = 1 - GMS, exactly 0 for identical images.
 
-#include "iqa_cpu.h"
+#include "pyramid_cpu.h"
 
 namespace fa {
 namespace iqa {
 namespace {
 
-constexpr int BAND = 32;   // rows; even, so a band owns whole rows of the next level
+constexpr int MAX_SCALES = 16;
+constexpr int ROWS = 4;            // rows a scale keeps
+constexpr int PAD = 2 * VL;        // vectors read past a row's end
 
-FA_INLINE vf grad_mag(const float* const* r, int c, vf eps) {
-  const vf third(1.0f / 3.0f);
-  const vf a0 = vf::load(r[0] + c), a1 = vf::load(r[0] + c + 1), a2 = vf::load(r[0] + c + 2);
-  const vf b0 = vf::load(r[1] + c), b2 = vf::load(r[1] + c + 2);
-  const vf c0 = vf::load(r[2] + c), c1 = vf::load(r[2] + c + 1), c2 = vf::load(r[2] + c + 2);
-  const vf dx = ((a0 - a2) + (b0 - b2) + (c0 - c2)) * third;
-  const vf dy = ((a0 - c0) + (a1 - c1) + (a2 - c2)) * third;
-  return vsqrt(fmadd(dx, dx, fmadd(dy, dy, eps)));
-}
+struct Params {
+  bool down;
+  int m;
+  int h[MAX_SCALES], w[MAX_SCALES];
+  float T, eps;
+};
 
-struct Row { };
+struct Rows { };                   // thread_scratch tag
 
-// one band of one plane; rows of the level are y0..y1, plus two of halo
 template <typename T>
-void band(const T* px, const T* py, int64_t stride, bool down, int H, int W, int y0, int y1,
-          float Tc, float eps, float* nx, float* ny, double* sums) {
-  const int pad = W + 2 * VL;                         // vector reads run past the row's end
-  float* ring = thread_scratch<Row, float>(static_cast<size_t>(6) * pad);
-  const auto fetch = [&](const T* p, int y, float* out) {
-    if (down) pool2_row(p + 2 * y * stride, p + (2 * y + 1) * stride, W, out);
-    else load_row(p + y * stride, W, 1.0f, out);
-  };
-  VSum s1, s2;
-  const int last = std::min(y1 + 2, H);
-  for (int y = y0; y < last; ++y) {
-    float* rx = ring + (y % 3) * pad;
-    float* ry = ring + (3 + y % 3) * pad;
-    fetch(px, y, rx);
-    fetch(py, y, ry);
-    if (nx && (y & 1) && y < y1) {
-      const int Wn = W / 2;
-      pool2_row(ring + ((y - 1) % 3) * pad, rx, Wn, nx + static_cast<int64_t>(y / 2) * Wn);
-      pool2_row(ring + (3 + (y - 1) % 3) * pad, ry, Wn, ny + static_cast<int64_t>(y / 2) * Wn);
+struct Band {
+  const Params& p;
+  const T* src[2];
+  int64_t stride;
+  float *ring[MAX_SCALES], *line;  // ring: [ROWS][2][width]
+  int pitch[MAX_SCALES];
+  int tag[MAX_SCALES][ROWS];
+  RunSum s1[MAX_SCALES], s2[MAX_SCALES];
+
+  Band(const Params& q, const T* x, const T* y, int64_t sh) : p(q), stride(sh) {
+    src[0] = x;
+    src[1] = y;
+    size_t n = 0;
+    for (int s = 0; s < p.m; ++s) {
+      pitch[s] = (p.w[s] + PAD + VL - 1) / VL * VL;
+      n += static_cast<size_t>(2 * ROWS) * pitch[s];
     }
-    if (y < y0 + 2) continue;
-    const float* a[3] = {ring + ((y - 2) % 3) * pad, ring + ((y - 1) % 3) * pad, rx};
-    const float* b[3] = {ring + (3 + (y - 2) % 3) * pad, ring + (3 + (y - 1) % 3) * pad, ry};
-    const int n = W - 2;
-    for (int c = 0; c < n; c += VL) {
-      const vf g1 = grad_mag(a, c, vf(eps)), g2 = grad_mag(b, c, vf(eps));
-      const vf df = g1 - g2;
-      vf d = df * df / (g1 * g1 + g2 * g2 + vf(Tc));
-      if (c + VL > n) d = mask_and(first_n(n - c), d);
-      s1.add(d);
-      s2.add(d * d);
+    float* b = thread_scratch<Rows, float>(n + static_cast<size_t>(4) * pitch[0]);
+    line = b;
+    b += static_cast<size_t>(4) * pitch[0];
+    for (int s = 0; s < p.m; ++s) {
+      ring[s] = b;
+      b += static_cast<size_t>(2 * ROWS) * pitch[s];
+      for (int i = 0; i < ROWS; ++i) tag[s][i] = -1;
     }
   }
-  sums[0] = s1.sum();
-  sums[1] = s2.sum();
-}
-
-int run(const void* x, const void* y, int dtype, int N, int C, int H, int W, int64_t sn, int64_t sc,
-        int64_t sh, float Tc, float eps, int down, int m, const double* weights, double* out) {
-  const int planes = N * C;
-  Buf<float> level[2];
-  Buf<double> sums;
-  int h = down ? H / 2 : H, w = down ? W / 2 : W;
-  for (int i = 0; i < N; ++i) out[i] = 0.0;
-
-  for (int i = 0; i < m; ++i) {
-    if (h < 3 || w < 3) return FA_E_SHAPE;
-    const int bands = (h + BAND - 1) / BAND;
-    const int64_t tasks = static_cast<int64_t>(planes) * bands;
-    const int64_t next = static_cast<int64_t>(h / 2) * (w / 2);
-    sums.resize(2 * tasks);
-    float* nxt = nullptr;
-    if (i + 1 < m) {
-      level[(i + 1) & 1].resize(2 * planes * next);
-      nxt = level[(i + 1) & 1].data();
+  float* row(int s, int y, int im) {
+    return ring[s] + static_cast<size_t>(2 * (y % ROWS) + im) * pitch[s];
+  }
+  // make row y of scale s resident, both images
+  void need(int s, int y) {
+    int& t = tag[s][y % ROWS];
+    if (t == y) return;
+    t = y;
+    if (s) {
+      need(s - 1, 2 * y);
+      need(s - 1, 2 * y + 1);
     }
-    const float* cur = level[i & 1].data();
-    const int64_t cur_sz = static_cast<int64_t>(h) * w;
-    const auto task = [&](int64_t t) {
-      const int p = static_cast<int>(t / bands), b = static_cast<int>(t % bands);
-      const int y0 = b * BAND, y1 = std::min(h, y0 + BAND);
-      float* nx = nxt ? nxt + p * next : nullptr;
-      float* ny = nxt ? nxt + (planes + p) * next : nullptr;
-      if (i == 0) {
-        const int64_t off = (p / C) * sn + (p % C) * sc;
-        FA_IQA_DISPATCH(dtype, {
-          band(static_cast<const scalar_t*>(x) + off, static_cast<const scalar_t*>(y) + off, sh,
-               down != 0, h, w, y0, y1, Tc, eps, nx, ny, &sums[2 * t]);
-        })
-      } else {
-        band(cur + p * cur_sz, cur + (planes + p) * cur_sz, w, false, h, w, y0, y1, Tc, eps, nx, ny,
-             &sums[2 * t]);
+    for (int im = 0; im < 2; ++im) {
+      float* o = row(s, y, im);
+      if (s) pool2_row<float>(row(s - 1, 2 * y, im), row(s - 1, 2 * y + 1, im), p.w[s], o);
+      else if (p.down) pool2_row<T>(src[im] + 2 * y * stride, src[im] + (2 * y + 1) * stride, p.w[0], o);
+      else load_row(src[im] + y * stride, p.w[0], 1.0f, o);
+    }
+  }
+  // the Prewitt windows whose first row is y
+  void score(int s, int y) {
+    for (int j = 0; j < 3; ++j) need(s, y + j);
+    const int n = p.w[s] - 2;
+    float *sum[2], *dif[2];                  // over the window's rows: sum, first - last
+    for (int im = 0; im < 2; ++im) {
+      sum[im] = line + static_cast<size_t>(2 * im) * pitch[0];
+      dif[im] = sum[im] + pitch[0];
+      const float *a = row(s, y, im), *b = row(s, y + 1, im), *c = row(s, y + 2, im);
+      for (int i = 0; i < n + 2; i += VL) {
+        const vf u = vf::load(a + i), v = vf::load(c + i);
+        (u + vf::load(b + i) + v).store(sum[im] + i);
+        (u - v).store(dif[im] + i);
       }
-      return FA_OK;
+    }
+    const vf T9(9.0f * p.T), e9(9.0f * p.eps);   // the taps are 1/3: (3 g)^2
+    const auto grad2 = [&](int im, int i) {
+      const vf dx = vf::load(sum[im] + i) - vf::load(sum[im] + i + 2);
+      const vf dy = vf::load(dif[im] + i) + vf::load(dif[im] + i + 1) + vf::load(dif[im] + i + 2);
+      return fmadd(dx, dx, fmadd(dy, dy, e9));
     };
-    const int rc = parallel_for(tasks, task);
-    if (rc != FA_OK) return rc;
-    for (int n = 0; n < N; ++n) {
-      double a = 0.0, b = 0.0;
-      for (int64_t t = static_cast<int64_t>(n) * C * bands, e = t + C * bands; t < e; ++t) {
-        a += sums[2 * t];
-        b += sums[2 * t + 1];
-      }
-      const double cnt = static_cast<double>(C) * (h - 2) * (w - 2);
-      const double mean = a / cnt;
-      out[n] += weights[i] * std::max(b / cnt - mean * mean, 0.0);
+    for (int i = 0; i < n; i += VL) {
+      const vf a = grad2(0, i), b = grad2(1, i);
+      const vf df = vsqrt(a) - vsqrt(b);
+      vf d = df * df / (a + b + T9);
+      if (i + VL > n) d = mask_and(first_n(n - i), d);
+      s1[s].add(d);
+      s2[s].add(d * d);
     }
-    h /= 2;
-    w /= 2;
   }
-  for (int n = 0; n < N; ++n) out[n] = std::sqrt(out[n]);
+  // Rows m0 .. m1 - 1 of the first scale; row y of scale s goes with row
+  // y << s, but waits until the rows it looks at have been pooled anyway.
+  void run(int m0, int m1, double* sums) {
+    int next[MAX_SCALES], end[MAX_SCALES];
+    for (int s = 0; s < p.m; ++s) {
+      const int64_t up = (int64_t(1) << s) - 1;
+      next[s] = static_cast<int>((m0 + up) >> s);
+      end[s] = std::min(static_cast<int>((m1 + up) >> s), p.h[s] - 2);
+    }
+    while (next[0] < end[0]) {
+      score(0, next[0]++);
+      for (int s = 1; s < p.m && next[s] < end[s] && 2 * next[s] + 3 < next[s - 1]; ++s) score(s, next[s]++);
+    }
+    for (int s = 1; s < p.m; ++s)
+      while (next[s] < end[s]) score(s, next[s]++);
+    for (int s = 0; s < p.m; ++s) {
+      sums[2 * s] = s1[s].sum();
+      sums[2 * s + 1] = s2[s].sum();
+    }
+  }
+};
+
+int run(const void* x, const void* y, int dtype, int N, int C, int64_t sn, int64_t sc, int64_t sh,
+        const Params& p, const double* weights, double* out) {
+  const int64_t planes = static_cast<int64_t>(N) * C;
+  const int step = std::max(band_rows(planes, p.h[0], 2 << std::min(p.m - 1, 3), 64), 1);
+  const int nb = (p.h[0] + step - 1) / step, per = 2 * p.m;
+  Buf<double> sums(static_cast<size_t>(planes * nb * per));
+  const auto task = [&](int64_t t) {
+    const int64_t pl = t / nb, off = (pl / C) * sn + (pl % C) * sc;
+    const int m0 = static_cast<int>(t % nb) * step, m1 = std::min(p.h[0], m0 + step);
+    FA_IQA_DISPATCH(dtype, {
+      Band<scalar_t>(p, static_cast<const scalar_t*>(x) + off, static_cast<const scalar_t*>(y) + off,
+                     sh).run(m0, m1, sums.data() + t * per);
+    })
+    return FA_OK;
+  };
+  const int rc = parallel_for(planes * nb, task);
+  if (rc != FA_OK) return rc;
+  for (int n = 0; n < N; ++n) {
+    const double* q = sums.data() + static_cast<int64_t>(n) * C * nb * per;
+    double acc = 0.0;
+    for (int s = 0; s < p.m; ++s) {
+      const double cnt = static_cast<double>(C) * (p.h[s] - 2) * (p.w[s] - 2);
+      double a = 0.0, b = 0.0;
+      for (int64_t t = 0; t < static_cast<int64_t>(C) * nb; ++t) {
+        a += q[t * per + 2 * s];
+        b += q[t * per + 2 * s + 1];
+      }
+      const double mean = a / cnt;
+      // a single sample has no deviation, whatever its square rounds to
+      acc += weights[s] * (cnt > 1.0 ? std::max(b / cnt - mean * mean, 0.0) : a - a);
+    }
+    out[n] = std::sqrt(acc);
+  }
   return FA_OK;
 }
 
@@ -133,10 +172,19 @@ FA_API int fa_iqa_cpu_ms_gmsd(const void* x, const void* y, int dtype, int N, in
                               int64_t sn, int64_t sc, int64_t sh, double Tc, double eps, int down,
                               int m, const double* weights, double* out) {
   if (!x || !y || !weights || !out) return FA_E_ARG;
-  if (N < 1 || C < 1 || m < 1) return FA_E_SHAPE;
+  if (N < 1 || C < 1 || m < 1 || m > fa::iqa::MAX_SCALES) return FA_E_SHAPE;
   if (dtype < FA_U8 || dtype > FA_F32) return FA_E_DTYPE;
-  FA_IQA_TRY(return fa::iqa::run(x, y, dtype, N, C, H, W, sn, sc, sh, (float)Tc, (float)eps, down,
-                                 m, weights, out);)
+  fa::iqa::Params p{};
+  p.down = down != 0;
+  p.m = m;
+  p.T = static_cast<float>(Tc);
+  p.eps = static_cast<float>(eps);
+  for (int s = 0, h = down ? H / 2 : H, w = down ? W / 2 : W; s < m; ++s, h /= 2, w /= 2) {
+    if (h < 3 || w < 3) return FA_E_SHAPE;
+    p.h[s] = h;
+    p.w[s] = w;
+  }
+  FA_IQA_TRY(return fa::iqa::run(x, y, dtype, N, C, sn, sc, sh, p, weights, out);)
 }
 
 }  // extern "C"

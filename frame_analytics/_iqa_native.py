@@ -100,8 +100,9 @@ def _open(kind: str, core):
         lib = _cabi._dlopen(_cabi.iqa_library(avx2=core.cpu_isa == "avx2"))
         version = lib.fa_iqa_cpu_abi_version()
         lib.fa_iqa_cpu_init.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        lib.fa_iqa_cpu_init(ctypes.cast(core.cpu.fa_cpu_pool_run, ctypes.c_void_p),
-                            core.cpu.fa_cpu_num_threads())
+        run = ctypes.cast(core.cpu.fa_cpu_pool_run, ctypes.c_void_p)
+        lib.fa_iqa_cpu_init(run, core.cpu.fa_cpu_num_threads())
+        backend._on_threads.append(lambda size: lib.fa_iqa_cpu_init(run, size))
     if version != IQA_ABI_VERSION:
         raise RuntimeError(f"fa_iqa_{kind} reports ABI version {version}, expected "
                            f"{IQA_ABI_VERSION}; delete it and let it rebuild")
@@ -127,7 +128,10 @@ def available(t: torch.Tensor) -> bool:
         return False
     if t.is_cuda:
         return _load("cuda") is not None
-    return t.is_cpu and _load("cpu") is not None
+    if not t.is_cpu or _load("cpu") is None:
+        return False
+    backend.sync_threads()
+    return True
 
 
 def usable(x: torch.Tensor, y: torch.Tensor, wdt: torch.dtype = torch.float32) -> bool:
@@ -137,6 +141,8 @@ def usable(x: torch.Tensor, y: torch.Tensor, wdt: torch.dtype = torch.float32) -
     if (x.requires_grad or y.requires_grad) and torch.is_grad_enabled():
         return False
     if x.dim() != 4 or x.shape != y.shape or x.device != y.device or x.numel() == 0:
+        return False
+    if x.is_neg() or y.is_neg():          # a lazy negation: the memory holds -x
         return False
     return available(x) and backend._plain_autograd(x, y)
 

@@ -49,9 +49,12 @@ namespace iqa {
 
 typedef int (*pool_run_fn)(int64_t, fa_task_fn, void*);
 extern pool_run_fn g_pool_run;   // core.cpp; null = run inline
-extern int g_threads;
+extern std::atomic<int> g_threads;
 
-inline int num_threads() { return g_threads > 0 ? g_threads : 1; }
+inline int num_threads() {
+  const int n = g_threads.load(std::memory_order_relaxed);
+  return n > 0 ? n : 1;
+}
 
 // f(0..n-1) across the pool, calling thread included; nested calls run inline.
 // A task that throws (bad_alloc) turns into FA_E_NOMEM, not std::terminate.

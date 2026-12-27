@@ -1,8 +1,9 @@
 """Feature Similarity Index (FSIM / FSIMc), Zhang et al. 2011.
 
-Portable PyTorch implementation built on :mod:`frame_analytics.functional`
-helpers (NCHW handling, ``data_range`` inference, luma / border-crop
-conventions, work-dtype selection, autocast guard, compile-with-fallback).
+Scoring without gradients runs in one native kernel per device
+(``csrc/iqa/fsim.cu``, ``fsim.cpp``). The PyTorch formulation in this module,
+built on :mod:`frame_analytics.functional`, is their reference and serves
+gradients, float64, ``return_map`` and installations without a compiler.
 
 Spec (preserved from ``proposals/fsim.py``):
 
@@ -21,6 +22,7 @@ Higher is better, 1.0 is identical (non-flat).
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import math
 import types
@@ -29,6 +31,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_fft, _iqa_native
 from . import functional as _fn
 
 __all__ = ["fsim", "fsimc"]
@@ -392,6 +395,83 @@ def _sim_map_gray(pc1, pc2, g1, g2):
     return spc * sg
 
 
+# --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/fsim.cu, csrc/iqa/fsim.cpp
+# --------------------------------------------------------------------------- #
+
+@functools.lru_cache(maxsize=64)
+@torch.inference_mode(False)
+def _native_tables(h: int, w: int, device):
+    """``(radial, spread, twh, tww, noise)`` for an ``h x w`` spectrum.
+
+    The filters on the quarter plane, ``radial[scale, |fy|, |fx|] / (h * w)``
+    and ``spread[k, |fy|, |fx|]`` for the eight directions ``k * 45`` degrees
+    (axes reversed on CUDA); FFT roots (CUDA); and per orientation the factor
+    that takes ``sqrt(median |a0|^2)`` to the noise threshold. Built in
+    float64.
+    """
+    cpu, f64 = torch.device("cpu"), torch.float64
+    keep = (h, w, "cpu", f64) in _planes_cache, (h, w, "cpu", f64) in _noise_cache
+    radial, _ = _planes(h, w, cpu, f64)
+    em, s2, cc = _noise_scalars(h, w, cpu, f64)
+    noise = torch.sqrt((2.0 * s2 + 4.0 * cc) / em / math.log(2.0) / 2.0) * (
+        math.sqrt(math.pi / 2.0) + _NOISE_K * math.sqrt(2.0 - math.pi / 2.0)) / _PC_NOISE_SCALE
+    hq, wq = h // 2 + 1, w // 2 + 1
+    radial = radial[:, :hq, :wq] / (h * w)
+    fy = torch.arange(hq, dtype=f64).view(-1, 1) / h
+    fx = torch.arange(wq, dtype=f64).view(1, -1) / w
+    delta = (torch.atan2(fy, fx).unsqueeze(0)
+             - torch.arange(2 * _NORIENT, dtype=f64).view(-1, 1, 1) * math.pi / _NORIENT)
+    d = torch.atan2(delta.sin(), delta.cos())
+    theta_sigma = math.pi / _NORIENT / _DTHETA_ON_SIGMA
+    spread = torch.exp(-(d * d) / (2.0 * theta_sigma * theta_sigma))
+
+    if device.type == "cuda":
+        r1 = _iqa_native.raw("cuda", "fsim_radix", "i")
+        tables = (radial.permute(2, 1, 0), spread.permute(2, 1, 0),
+                  _iqa_fft.roots(h, device, r1(h)), _iqa_fft.roots(w, device, r1(w)))
+    else:                                   # full vectors may be read past a row's end
+        tables = tuple(F.pad(t.reshape(-1), (0, 8)) for t in (radial, spread)) + (None, None)
+    for cache, had in zip((_planes_cache, _noise_cache), keep):
+        if not had:                         # 24 float64 planes nobody asked for
+            cache.pop((h, w, "cpu", f64), None)
+    return tuple(None if t is None else t.to(device=device, dtype=torch.float32).contiguous()
+                 for t in tables) + ((ctypes.c_double * _NORIENT)(*noise.tolist()),)
+
+
+@functools.lru_cache(maxsize=64)
+@torch.inference_mode(False)
+def _plan(code: int, shape: tuple, strides: tuple, device, luma, L: float, chromatic: bool):
+    n, c, h, w = shape
+    f = _downsample_factor(h, w)
+    if c == 1:
+        rows = ((1.0, 0.0, 0.0, 0.0),)
+    elif chromatic:
+        rows = tuple(r + (0.0,) for r in _YIQ)
+    else:
+        r, g, b, off = _fn.LUMA_COEFFS[luma or "bt601"]
+        rows = ((r, g, b, off * L),)
+    scale = 255.0 / L
+    k = (ctypes.c_double * 12)(*[v * scale for r in rows for v in r])
+    radial, spread, twh, tww, noise = _native_tables(-(-h // f), -(-w // f), device)
+    head = (code, *shape, *strides, f, int(chromatic))
+    if device.type == "cuda":
+        return _iqa_fft.Plan("fsim", "i iiii lll ii ii pp pppp",
+                             head + _CHUNK + (k, noise, radial, spread, twh, tww))
+    return _iqa_fft.Plan("fsim", "i iiii lll ii pp pp", head + (k, noise, radial, spread))
+
+
+def _native(x4, y4, luma, L: float, chromatic: bool):
+    """Per-image FSIM / FSIMc, ``(N,)`` float64."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    return _plan(code, shape, strides, x4.device, luma, L, chromatic)(x4, y4, shape[0])
+
+
+# Orientations and images per launch on CUDA: more would not be faster, and
+# their spectra (32 bytes per sample and orientation) are most of the scratch.
+_CHUNK = (4, 1)
+
+
 def fsim(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -420,11 +500,23 @@ def fsim(
     if not L > 0:
         raise ValueError(f"data_range must be > 0, got {data_range!r}")
     wdt = _fn._work_dtype(x4, dtype)
+    mode = None
     if luma not in (None, False):
         if chromatic:
             raise ValueError("chromatic=True is mutually exclusive with luma=...")
         if x4.shape[1] == 3:
-            x4, y4 = _fn._apply_luma(x4, y4, _fn._resolve_luma(luma), L, wdt)
+            mode = _fn._resolve_luma(luma)
+    if (not return_map and pc_mode in ("auto", "batched", "chunked")
+            and x4.shape[1] in ((3,) if chromatic else (1, 3))
+            and _iqa_native.usable(x4, y4, wdt)):
+        try:
+            per_image = _native(x4, y4, mode, L, chromatic)
+            if reduction == "none":
+                return per_image
+            return per_image.mean() if len(per_image) > 1 else per_image.view(())
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("FSIM", exc)
+    x4, y4 = _fn._apply_luma(x4, y4, mode, L, wdt)
     c = x4.shape[1]
     if c not in (1, 3):
         raise ValueError(f"expected 1 or 3 channels, got {c}")
