@@ -103,63 +103,117 @@ a module form too (`fa.SSIM(...)`), most with a `.loss()`. ↑ higher is better,
 
 Where they run:
 
-- **Native fused kernels** (C ABI, CPU and CUDA): MSE, PSNR, L1, Charbonnier,
-  Huber, SSIM, MS-SSIM, GMSD/GMS — and the video kernels behind VMAF, CAMBI
-  and XPSNR. Every one has a portable PyTorch fallback that returns the same
-  numbers.
-- **`torch.compile`d PyTorch**: everything else. That is where their speed
-  comes from, at a one-off compile cost per input shape — see the last caveat
-  under [Training](#training), and `fa.set_compile_enabled(False)` for quick
-  one-off scoring.
-- **Gradients**: every image metric. VMAF, CAMBI and XPSNR are scoring-only.
+- **Native fused kernels** (C ABI, CPU and CUDA) score all thirty-two, from
+  uint8, float16, bfloat16 and float32 input, at any frame size and with no
+  `torch.compile` step. Every one has a portable PyTorch path that
+  returns the same numbers to float rounding; it also serves float64 input,
+  difference maps, and the few parameter ranges a kernel does not cover.
+- **Gradients**: every image metric. SSIM, MS-SSIM, GMSD and the pixel losses
+  have a native backward on CUDA; the others go through autograd over the
+  PyTorch path, `torch.compile`d, at a one-off compile cost per input shape —
+  see the last caveat under [Training](#training). VMAF, CAMBI and XPSNR are
+  scoring-only.
 - **`StreamingMetrics`** (one CUDA-graph replay per frame) takes any of the 29
   image metrics; **VapourSynth** exposes all thirty-two — see the
   [feature table](#vapoursynth).
 
 ## Speed
 
-Speedup over each library, across 512²→4K and batch 1→8, RTX 3090 / 16-thread CPU:
+Every metric, one 1080p RGB uint8 pair, against version 0.10 on the same
+machine, the two timed alternately (RTX 3090; i7-13700K, 16 threads). *Extra
+MiB* is the peak above the input, 0.10's in brackets. The last four rows are
+8 frames per call, VMAF, CAMBI and XPSNR on the luma plane alone.
 
-| | SSIM | MS-SSIM | GMSD | PSNR / MSE |
-|---|---|---|---|---|
-| pytorch-msssim | 16–22× | 7.5–14× | — | — |
-| kornia | 18–32× | — | — | 2.0–8.5× |
-| torchmetrics | 24–28× | — | — | 4.9–14× |
-| piq | 25–30× | 6.7–20× | 40–50× | 12–37× |
-| scikit-image (CPU) | 21–29× | — | — | 170–920× |
-| OpenCV recipe (CPU) | 6.0–7.6× | — | — | 0.7–7.3× (`cv2.PSNR`) |
-| [fused-ssim](https://github.com/rahul-goel/fused-ssim) (CUDA) | 1.2–1.9× | — | — | — |
-| torch built-ins (L1 / Huber) | — | — | — | 2.4–100× |
+| 1080p RGB uint8 | CUDA ms | vs 0.10 | extra MiB (0.10) | CPU ms | vs 0.10 | extra MiB (0.10) |
+|---|---:|---:|---:|---:|---:|---:|
+| `psnr` | 0.031 | 1.1× | 0 (0) | 0.025 | 1.5× | 0 (0) |
+| `mse` | 0.030 | 1.1× | 0 (0) | 0.022 | 1.8× | 0 (0) |
+| `l1` | 0.031 | 1.1× | 0 (0) | 0.025 | 5.0× | 0 (0) |
+| `charbonnier` | 0.033 | 1.2× | 0 (0) | 0.140 | 2.2× | 0 (0) |
+| `huber` | 0.032 | 1.1× | 0 (0) | 0.035 | 7.8× | 0 (0) |
+| `ssim` | 0.090 | 1.8× | 0 (0) | 1.25 | 1.6× | 0 (0) |
+| `ms_ssim` | 0.168 | 2.0× | 8.2 (15) | 1.68 | 2.1× | 4.3 (16) |
+| `gmsd` | 0.047 | 1.2× | 0 (0) | 0.093 | 2.3× | 0 (0) |
+| `gms` | 0.047 | 1.2× | 0 (0) | 0.116 | 2.0× | 0 (0) |
+| `ms_gmsd` | 0.052 | 17× | 3.0 (24) | 0.396 | 15× | 0 (26) |
+| `vifp` | 0.297 | 13× | 16 (284) | 3.16 | 11× | 16 (280) |
+| `iw_ssim` | 0.639 | 19× | 24 (632) | 6.52 | 18× | 24 (808) |
+| `dss` | 0.055 | 15× | 2.8 (56) | 0.299 | 45× | 2.6 (102) |
+| `nlpd` | 0.144 | 23× | 15 (204) | 1.19 | 52× | 9.3 (511) |
+| `mdsi` | 0.037 | 7.9× | 0.5 (57) | 0.103 | 74× | 0 (72) |
+| `haarpsi` | 0.047 | 13× | 0 (96) | 0.284 | 49× | 0 (105) |
+| `adm_like` | 0.045 | 17× | 0.8 (132) | 0.238 | 37× | 0 (92) |
+| `psnr_hvs` | 0.035 | 11× | 0 (104) | 0.170 | 35× | 0 (118) |
+| `psnr_hvs_m` | 0.041 | 15× | 0 (104) | 0.414 | 20× | 0 (122) |
+| `ciede2000` | 0.066 | 8.9× | 0 (120) | 1.36 | 38× | 0 (119) |
+| `scielab` | 0.210 | 12× | 0 (153) | 3.51 | 20× | 0 (260) |
+| `flip` | 0.209 | 11× | 0 (184) | 3.88 | 22× | 0 (306) |
+| `lpips` | 1.75 | 4.3× | 110 (227) | 19.6 | 9.5× | 0 (286) |
+| `ssimulacra2` | 0.212 | 13× | 16 (286) | 3.13 | 19× | 16 (522) |
+| `butteraugli` | 0.772 | 9.4× | 80 (415) | 14.5 | 21× | 0 (699) |
+| `cvvdp` | 0.259 | 21× | 16 (163) | 4.27 | 15× | 16 (281) |
+| `fsim` | 0.176 | 9.2× | 28 (93) | 1.82 | 13× | 26 (151) |
+| `fsimc` | 0.180 | 14× | 30 (125) | 1.90 | 17× | 29 (152) |
+| `srsim` | 0.060 | 9.8× | 1.4 (80) | 0.249 | 32× | 3.0 (97) |
+| `srsimc` | 0.064 | 18× | 3.4 (100) | 0.277 | 42× | 3.9 (111) |
+| `vsi` | 0.073 | 10× | 6.5 (96) | 0.433 | 31× | 7.1 (141) |
+| `vmaf` ×8 | 1.50 | 2.7× | 96 (416) | 19.4 | 1.8× | 19 (71) |
+| `cambi` ×8 | 0.332 | 8.8× | 74 (319) | 1.08 | 17× | 0 (123) |
+| `xpsnr` ×8 | 0.254 | 24× | 0.1 (645) | 0.555 | 20× | 0.2 (33) |
+| `cvvdp(fps=24)` ×8 | 3.08 | 13× | 152 (988) | 57.9 | 18× | 82 (1324) |
 
-Selected absolute numbers, RTX 3090, ms/call (lower is better):
+The rows near 1× were native already, and on the GPU they cost what it takes to
+read two frames. float32 input is 4× the bytes, so there the fastest metrics
+meet the same limit and gain less: all sizes and dtypes are in
+[`bench/NATIVE_KERNELS.md`](bench/NATIVE_KERNELS.md), and
+`python bench/perf10x.py --ref <other checkout>` repeats the comparison.
 
-| CUDA, uint8 in | 512² | 1080p | 1080p ×8 | 4K ×8 |
+Speedup over other libraries, RGB, 512² → 1080p ×8 (4K ×8 on CUDA where the
+library fits), `python bench/bench_versus.py`:
+
+| | SSIM | MS-SSIM | GMSD | PSNR | L1 |
+|---|---|---|---|---|---|
+| pytorch-msssim, CUDA | 27–56× | 24–42× | — | — | — |
+| kornia, CUDA | 39–64× | — | — | 3.7–8.2× | — |
+| torchmetrics, CUDA | 39–80× | — | — | 6.1–12× | — |
+| piq, CUDA | 42–75× | 28–59× | 20–90× | 11–29× | — |
+| torch `F.l1_loss`, CUDA | — | — | — | — | 3.6–18× |
+| pytorch-msssim, CPU | 85–95× | 48–87× | — | — | — |
+| kornia, CPU | 31–41× | — | — | 3.0–50× | — |
+| torchmetrics, CPU | 77–94× | — | — | 5.3–79× | — |
+| piq, CPU | 65–83× | 57–83× | 39–89× | 16–174× | — |
+| scikit-image, CPU | — | — | — | 36–346× | — |
+| `cv2.PSNR`, CPU | — | — | — | 0.7–7.3× | — |
+| torch `F.l1_loss`, CPU | — | — | — | — | 40–240× |
+
+The absolute numbers behind it, ms/call:
+
+| CUDA, RGB uint8 in | 512² | 1080p | 1080p ×8 | 4K ×8 |
 |---|---:|---:|---:|---:|
-| SSIM | 0.024 | 0.085 | 0.651 | 2.642 |
-| PSNR | 0.020 | 0.028 | 0.045 | 0.151 |
-| MS-SSIM | 0.331 | 0.512 | 3.088 | — |
-| GMSD | 0.023 | 0.055 | 0.313 | — |
-| L1 | 0.021 | 0.026 | 0.115 | — |
+| SSIM | 0.020 | 0.075 | 0.577 | 2.28 |
+| PSNR | 0.012 | 0.021 | 0.115 | 0.436 |
+| MS-SSIM | 0.051 | 0.150 | 1.08 | 4.11 |
+| GMSD | 0.017 | 0.032 | 0.185 | 0.665 |
+| L1 | 0.010 | 0.020 | 0.114 | 0.437 |
 
-SSIM sustains 25.6 Gpixel/s (~11 700 fps at 1080p). PSNR at 4K ×8 hits 880 GB/s
-— 94% of the card's theoretical bandwidth, the ceiling for anything that must
-read both frames.
+PSNR at 4K ×8 reads its frames at 912 GB/s — 97% of the card's theoretical
+bandwidth, the ceiling for anything that must read both. These are calls issued
+back to back; the table above waits for each result, which adds about 10 µs.
 
 | CPU, uint8 in, ms/call | 512² | 1080p | 1080p ×8 | 4K ×8 |
 |---|---:|---:|---:|---:|
-| **PSNR**, 1 channel | **0.008** | **0.015** | **0.102** | **1.41** |
-| `cv2.PSNR`, per frame | 0.006 | 0.049 | 0.740 | 4.24 |
-| kornia | 0.046 | 0.114 | 3.29 | 14.4 |
-| torchmetrics | 0.081 | 0.195 | 5.52 | 22.7 |
-| scikit-image | 1.43 | 11.7 | 93.5 | 381 |
+| **PSNR**, 1 channel | **0.008** | **0.017** | **0.089** | **1.31** |
+| `cv2.PSNR`, per frame | 0.006 | 0.053 | 0.647 | 3.02 |
+| kornia | 0.025 | 0.184 | 4.43 | 16.7 |
+| torchmetrics | 0.044 | 0.313 | 7.01 | 26.8 |
+| scikit-image | 0.297 | 5.75 | 29.9 | 187 |
 | | | | | |
-| **L1**, RGB | **0.011** | **0.039** | **1.03** | — |
-| `F.l1_loss` | 0.193 | 3.05 | 30.1 | — |
+| **L1**, RGB | **0.007** | **0.023** | **0.810** | — |
+| `F.l1_loss` | 0.842 | 5.48 | 32.3 | — |
 
-Streaming 1080p RGB via CUDA graphs, host uint8 in, python float out: **931 fps**
-(2 941 fps for resident tensors).
-
-Full per-size CPU and CUDA tables: `python bench/bench.py`.
+Streaming 1080p RGB via CUDA graphs, host uint8 in, python float out (MSE, PSNR
+and SSIM together): **1 330 fps** — the upload is most of it; the same three on
+resident tensors run at 10 400 fps.
 
 ### Where it doesn't win
 
@@ -167,11 +221,17 @@ Full per-size CPU and CUDA tables: `python bench/bench.py`.
   0.008. Not the kernel — that runs the same 262 144 pixels in 3.8 µs, less than
   `cv2.PSNR` takes for the whole call — but the ~4 µs of Python in front of it,
   which is a fixed cost and so only visible when there is nothing else to pay
-  for. One frame bigger, or one channel wider, and it inverts: 3.3× at 1080p,
+  for. One frame bigger, or one channel wider, and it inverts: 3.2× at 1080p,
   7.3× at 1080p ×8.
 - **Without the compiled extension** the portable PyTorch fallback is only ~1.1×
   faster than `pytorch-msssim` and uses *more* memory. The speed claims are
   claims about the kernels; the fallback exists to be correct, not to win.
+
+- **LPIPS, VMAF, SSIM and MS-SSIM on CUDA** gained 2–4× over 0.10, not 10×. LPIPS
+  is bound by the memory traffic of its AlexNet; VMAF must add its float32 sums
+  in libvmaf's order without FMA to stay bit-identical; the other two already
+  ran in one or a few native kernels.
+- **Training** is as fast as it was: the new kernels only score.
 
 ## Memory
 
@@ -180,65 +240,65 @@ call. Nothing here is the frames themselves — those you already have:
 
 | CUDA, forward | 1080p | 1080p ×8 | 4K ×8 |
 |---|---:|---:|---:|
-| **SSIM** | **0.02** | **0.19** | **0.75** |
+| **SSIM** | **0.04** | **0.35** | **0.70** |
 | pytorch-msssim | 288 | 2253 | 9048 |
 | piq | 336 | 2633 | 10568 |
 | kornia | 360 | 2850 | 11397 |
 | torchmetrics | 550 | 4388 | 17509 |
 | | | | |
-| **MS-SSIM** | **15.5** | **120** | **476** |
+| **MS-SSIM**, uint8 in | **8.2** | **64.5** | **254** |
+| **MS-SSIM**, fp32 in | 14.9 | 119 | 476 |
 | pytorch-msssim | 288 | 2253 | 9048 |
 | piq | 336 | 2633 | 10568 |
 | | | | |
-| **GMSD** | **0.02** | **0.19** | **0.75** |
-| piq | 72 | 760 | 3040 |
+| **GMSD** | **0.05** | **0.38** | **0.70** |
+| piq | 80 | 768 | 3048 |
 | | | | |
-| **PSNR / MSE / L1 / Charbonnier** | **0.007** | **0.007** | **0.007** |
+| **PSNR / MSE / L1 / Charbonnier** | **0.006** | **0.006** | **0.006** |
 | torchmetrics, kornia, `F.l1_loss` | 48 | 380 | 1520 |
 
 A fused kernel has nowhere to put an intermediate. What is left for SSIM and
 GMSD is the per-block partial sums — sized by the tile grid, so 4K ×8 costs
-0.75 MiB where the alternatives cost 9–17 GiB — and for the pixel metrics, the
+0.7 MiB where the alternatives cost 9–17 GiB — and for the pixel metrics, the
 output scalar. The libraries above are not doing anything wrong; five or six
 frame-shaped temporaries is what the textbook formulation asks for, and 2253
 MiB at 1080p ×8 is almost exactly 6× the 380 MiB input.
 
-MS-SSIM is the one metric that must materialise something: the four
-downsampled copies of both frames. That geometric series sums to a third of a
-frame each, and nothing full-resolution survives — 120 MiB at 1080p ×8, where
-the frame pair itself is 380.
+MS-SSIM must materialise something: the downsampled copies of both frames. From
+float input that geometric series sums to a third of a frame each — 119 MiB at
+1080p ×8, where the frame pair itself is 380 — and about half of that from
+uint8. The perceptual metrics that need scratch are in the table under
+[Speed](#speed): most now take between nothing and 30 MiB per 1080p pair where
+they took 50–630; LPIPS (110) and Butteraugli (80) take the most.
 
 The CPU story is the same one. There is no `max_memory_allocated` for host
 memory, so these are peak process footprints, each measured in its own
 interpreter — how much more memory the OS had to hand over, which is the
-number that decides whether the box swaps:
+number that decides whether the box swaps (ours: `bench/perf10x.py`, which
+returns freed memory to the OS first; the others: `bench/bench_memory.py`):
 
 | CPU, forward | 1080p | 1080p ×8 |
 |---|---:|---:|
-| **SSIM** | **2.0** | **2.4** |
-| pytorch-msssim | 433 | 2796 |
-| piq | 446 | 3256 |
-| kornia | 457 | 3305 |
-| torchmetrics | 915 | 7026 |
+| **SSIM** | **<0.1** | **<0.1** |
+| pytorch-msssim | 399 | 2697 |
+| piq | 376 | 2893 |
+| kornia | 239 | 1900 |
+| torchmetrics | 807 | 6446 |
 | | | |
-| **MS-SSIM**, uint8 in | **8.9** | **10.6** |
-| **MS-SSIM**, fp32 in | 16.8 | 127 |
-| pytorch-msssim | 462 | 2898 |
-| piq | 471 | 3256 |
+| **MS-SSIM** | **5.0** | **31** |
+| pytorch-msssim | 361 | 2696 |
+| piq | 377 | 2893 |
 | | | |
-| **GMSD** | **0.11** | **0.69** |
-| piq | 84 | 793 |
+| **GMSD** | **<0.1** | **<0.1** |
+| piq | 96 | 759 |
 | | | |
 | **PSNR / MSE / L1** | **<0.01** | **<0.01** |
 | kornia (PSNR) | 3.0 | 190 |
 | torchmetrics, `F.l1_loss` | 27–28 | 380 |
 
-The pixel metrics reduce two buffers to a scalar and allocate nothing at all.
-SSIM's 2 MiB does not move when the pixel count goes up 8×, so it is fixed
-working set rather than anything per-pixel. MS-SSIM is cheaper from uint8 than
-from float because the cast is fused into the first pooling step: fed uint8 it
-never materialises a full-resolution float copy of either frame, and only the
-pyramid survives.
+The pixel metrics reduce two buffers to a scalar and allocate nothing at all;
+SSIM and GMSD work in a few rows per thread, and MS-SSIM needs its pyramid. A
+process that has scored something holds on to about 6 MiB more than before.
 
 | CUDA, loss step (fwd + bwd, fp32) | 1080p | 1080p ×8 | 4K ×8 |
 |---|---:|---:|---:|
@@ -250,8 +310,8 @@ pyramid survives.
 | pytorch-msssim | 480 | 3763 | 15098 |
 | piq | 456 | 3579 | 14350 |
 | | | | |
-| **GMSD** | 78 | **616** | **2465** |
-| piq | 72 | 760 | 3040 |
+| **GMSD** | **77** | **616** | **2465** |
+| piq | 79 | 768 | 3048 |
 | | | | |
 | **L1** | **24** | **190** | **760** |
 | `F.l1_loss` | 96 | 760 | 3040 |
@@ -262,11 +322,9 @@ pays. For `fa.l1` it is the *entire* figure: the backward writes the gradient
 and allocates nothing else. SSIM costs three more planes on top of it and
 MS-SSIM four, at every size — the fused backward recomputes the local moments
 instead of saving them, while the autograd implementations keep the forward's
-activations, which is where the 15 GiB comes from. GMSD on a single 1080p
-frame is the one row that loses, by 6 MiB.
+activations, which is where the 15 GiB comes from.
 
-`StreamingMetrics` at 1080p RGB holds **18 MiB** — the two device frames plus
-the CUDA graph's private pool — and allocates **nothing** per frame, whether
+`StreamingMetrics` at 1080p RGB holds **12 MiB** — the two device frames — and allocates **nothing** per frame, whether
 it is scoring one metric or nine.
 
 Without the compiled extension the portable path allocates like the rest of
@@ -284,7 +342,7 @@ paper (`python tests/validate.py`).
 
 | implementation | SSIM abs. error |
 |---|---:|
-| **frame_analytics** (CUDA / CPU / portable) | **2.4e-09 / 3.1e-09 / 6.9e-09** |
+| **frame_analytics** (CUDA / CPU / portable) | **2.8e-09 / 5.1e-09 / 1.4e-08** |
 | pytorch-msssim | 1.0e-07 |
 | fused-ssim (`padding="valid"`) | 3.3e-06 |
 | kornia | 2.1e-05 |
@@ -314,13 +372,13 @@ Worst abs. error vs float64 reference, over CPU and CUDA, native and portable:
 
 | metric | error |
 |---|---:|
-| MS-SSIM | 3.7e-08 |
-| GMSD | 2.8e-09 |
+| MS-SSIM | 2.7e-08 |
+| GMSD | 3.4e-09 |
 | L1, Huber (uint8) | 8.9e-16 — exact, integer accumulator |
 | MSE, PSNR (uint8, float64) | exact |
 | MSE, PSNR (float16/32, CUDA) | 2.4e-08 relative — 1.0e-07 dB |
-| Charbonnier | 1.3e-07 |
-| LPIPS | 2.1e-08 (float32) / 3.1e-10 (float64) |
+| Charbonnier | 4.2e-08 |
+| LPIPS | 1.2e-08 (float32) / 3.1e-10 (float64) |
 
 GMSD's similarity map is float32, so deviations below ~1e-7 measure rounding,
 not the images (`gmsd(x, x)` is exactly 0 from the native kernels, ≈ 3e-08
@@ -376,7 +434,7 @@ The `alex` trunk is the one the literature reports and the only one bundled.
 VGG is deliberately absent — 56 MiB for the training-loss variant. Point
 `FA_LPIPS_WEIGHTS` at a blob of the same layout to supply your own.
 
-### It is also more accurate than the alternatives, which is why it is faster
+### Accuracy and speed
 
 `torch.backends.cudnn.allow_tf32` defaults to **True**, so on Ampere and later
 every LPIPS implementation that leaves it alone runs its convolutions with a
@@ -384,7 +442,7 @@ every LPIPS implementation that leaves it alone runs its convolutions with a
 
 | | worst abs. error |
 |---|---:|
-| **frame_analytics** | **1.5e-08** |
+| **frame_analytics** | **1.2e-08** |
 | frame_analytics, `allow_tf32=True` | 1.5e-05 |
 | `lpips` (the reference package) | 1.5e-05 |
 | torchmetrics | 1.5e-05 |
@@ -394,26 +452,29 @@ off by default; `allow_tf32=True` is there if you measure that you need it. It
 concerns the PyTorch path (gradients, maps, GPUs before Ampere): scores come from
 native kernels that hold float32 accuracy and ignore it.
 
-On this card you do not: RTX 3090, ms/call, fp32 in, and the `tf32` column is
-our own with the default flipped.
+RTX 3090, ms/call, fp32 in. Scores come from our own convolution kernels; the
+second row is the PyTorch path that serves gradients and maps. That row and the
+packages were timed earlier, for 0.10, on the same card:
 
 | forward | 1×256² | 1×512² | 1×1080p | 8×256² | 8×512² |
 |---|---:|---:|---:|---:|---:|
-| **frame_analytics** | **1.31** | **1.50** | **10.4** | **2.40** | **8.34** |
-| frame_analytics (tf32) | 1.39 | 2.82 | 16.2 | 4.54 | 15.0 |
+| **frame_analytics** | **0.20** | **0.46** | **1.9** | **0.68** | **2.3** |
+| frame_analytics, PyTorch path | 1.31 | 1.50 | 10.4 | 2.40 | 8.34 |
 | `lpips` package | 1.91 | 3.25 | 15.8 | 4.84 | 16.2 |
 | torchmetrics | 2.58 | 4.10 | 17.2 | 5.77 | 17.6 |
 | piq (VGG trunk — a different metric) | 6.32 | 21.6 | 146 | 37.1 | 138 |
 
-**1.5–2.2× faster than the reference package while being 1000× closer to the
-reference forward.** The convolutions are the same cuDNN calls everyone makes;
-the win is the tail — unit-normalise, square the difference, apply the channel
-weights, reduce — fused into one region per layer instead of ~10 separate
-elementwise kernels. That is also where the memory goes:
+**7–10× faster than the reference package while being 1000× closer to the
+reference forward.** The convolutions are FFT and Winograd tiles rather than
+direct, on tensor cores with each operand split in two so that float32 accuracy
+survives, and the tail — unit-normalise, square the difference, apply the
+channel weights, reduce — is folded into them with the ReLUs and the pools, so
+no activation is stored that the next layer does not read. On the CPU a 1080p
+pair takes 20 ms on 16 threads, 9.5× less than 0.10.
 
 | peak MiB above the input pair | 1×512² | 1×1080p | 8×256² | 8×512² |
 |---|---:|---:|---:|---:|
-| **frame_analytics** | **35.5** | **249** | **62.4** | **245** |
+| **frame_analytics** | **28** | **110** | **52** | **124** |
 | `lpips` package, torchmetrics | 65.1 | 520 | 127 | 514 |
 | piq (VGG trunk) | 430 | 3403 | 860 | 3440 |
 
@@ -455,21 +516,18 @@ RTX 3090, uint8 sRGB in, ms/call:
 
 | CUDA | 512² | 720p | 1080p | 1080p ×4 | 4K |
 |---|---:|---:|---:|---:|---:|
-| **frame_analytics** | **3.14** | **3.23** | **4.66** | **16.85** | **15.61** |
-| without `torch.compile` | 7.65 | 8.97 | 14.55 | 47.11 | 46.77 |
-| Mpixel/s | 84 | 285 | 445 | 492 | 531 |
+| **frame_analytics** | **0.074** | **0.130** | **0.213** | **0.702** | **0.695** |
+| Mpixel/s | 3540 | 7090 | 9740 | 11800 | 11900 |
 
-215 fps at 1080p, 64 fps at 4K. There is no other GPU implementation to put in
+4 700 fps at 1080p, 1 440 at 4K. There is no other GPU implementation to put in
 this table: what exists is libjxl's C++ tool, the Rust port behind
 `ssimulacra2_rs`, and vship's CUDA/HIP kernels, none of which take a torch
 tensor. For scale, the Rust port scores its own 1448×1080 test pair in **322 ms**
-on this machine's CPU (single-threaded, the crate's default), against **4.7 ms**
-here on the GPU and 219 ms on 16 CPU threads.
+on this machine's CPU (single-threaded, the crate's default).
 
 | CPU, 16 threads | 512² | 720p | 1080p |
 |---|---:|---:|---:|
-| **frame_analytics** | **32.9** | **104** | **219** |
-| without `torch.compile` | 33.8 | 137 | 344 |
+| **frame_analytics** | **0.47** | **1.5** | **3.1** |
 | `ssimulacra2` (the PyPI numpy/scipy package) | 226 | — | 1814 |
 
 The numpy package is not computing quite the same metric — it blurs with
@@ -477,22 +535,17 @@ scipy's mirrored-border Gaussian rather than libjxl's zero-padded recursive
 filter, which is worth ~0.3 of a score point — so read that row as scale, not
 as a head-to-head.
 
-Memory is the weak spot, and honestly so: **452 MiB above the input pair at
-1080p**, against SSIM's 0.02. The metric wants five blurred moment planes per
-scale over three channels, and the portable path materialises the 15-plane
-pack and its blurred copy. That is what a fused kernel would remove, and there
-isn't one yet: on CUDA float32 the blur is a single native pass and the rest is
-`torch.compile`d, so there is no `backend_hint` either.
+Memory is **16 MiB above the input pair at 1080p** on either device; 0.10 took
+286 on CUDA and 522 on the CPU. The only planes the kernels store are the
+linear-light pyramid from half size down; XYB, the blurs, the error maps and the
+norms happen in passing.
 
-`dtype=torch.float64` costs 5.1× (23.6 ms at 1080p) and buys ~2e-4 of a score
-point; it exists for the accuracy gate, not for reporting.
-
-One sharp edge worth knowing: a pyramid puts six shapes through the same
-compiled functions, so scoring **one resolution per process** is the fast path.
-Six cache entries per resolution against Dynamo's recompile limit of 8 means a
-process that scores a second resolution finishes it in eager — still correct,
-~2.5× slower, and it says so in a warning. Video scoring, one resolution for
-the length of the run, is the case this is tuned for.
+`dtype=torch.float64` runs in PyTorch (about 24 ms at 1080p on CUDA) and buys
+~2e-4 of a score point; it exists for the accuracy gate, not for reporting.
+Gradients use the PyTorch path too. That one is `torch.compile`d and fastest at
+**one resolution per process**: six pyramid shapes against Dynamo's recompile
+limit of 8 means a second resolution finishes in eager — still correct, ~2.5×
+slower, and it says so in a warning. Scoring has no such limit.
 
 Full tables: `python bench/bench_ssimulacra2.py`.
 
@@ -547,22 +600,20 @@ RTX 3090, one uint8 pair, ms/call:
 
 | CUDA | 512² | 720p | 1080p | 4K | peak memory, 1080p |
 |---|---:|---:|---:|---:|---:|
-| **`butteraugli`** | **1.2** | **3.7** | **8.8** | **35.3** | 415 MiB |
-| without `torch.compile` | 5.4 | — | 42.5 | 158 | 572 MiB |
-| **`cvvdp`**, images | **5.1** | **5.1** | **6.2** | **16.2** | 163 MiB |
-| without `torch.compile` | 5.8 | — | 13.6 | 50.2 | 292 MiB |
-| `pycvvdp` 0.5.8 | 10.3 | 14.3 | 21.3 | 59.6 | 397 MiB |
+| **`butteraugli`** | **0.20** | **0.43** | **0.78** | **2.8** | 80 MiB |
+| **`cvvdp`**, images | **0.11** | **0.16** | **0.26** | **0.76** | 16 MiB |
+| `pycvvdp` 0.5.8 (timed with 0.9) | 10.3 | 14.3 | 21.3 | 59.6 | 397 MiB |
 
-On 30-frame clips `cvvdp` is about 2× faster per frame than `pycvvdp` at 512² and
-6× at 1080p, timed alternately on a GPU that was also busy with other work.
+An 8-frame 1080p clip takes `cvvdp` 3.1 ms on CUDA with 152 MiB, and 58 ms on 16
+CPU threads.
 
-On the CPU, Butteraugli is not a speed-up: 375 ms at 1080p on 16 threads, where
-libjxl's hand-vectorised C++ takes about 405 ms on one. `cvvdp` takes 76 ms.
+On the CPU, 1080p on 16 threads, `butteraugli` takes 14.5 ms and `cvvdp` 4.3;
+libjxl's hand-vectorised C++ Butteraugli takes about 405 ms on one thread.
 
-As with the other compiled metrics, the first call at a new resolution takes
-15–25 s to compile; inputs under about 60,000 pixels skip that and run eagerly.
-A clip's temporal filters keep the last ~250 ms of both videos on the device,
-0.85 GB at 1080p60. `python bench/bench_perceptual_vdp.py` regenerates the table.
+Scores compile nothing. Gradients and difference maps still go through
+`torch.compile`: 15–25 s for the first call at a new resolution, while inputs
+under about 60,000 pixels skip that and run eagerly. `python
+bench/bench_perceptual_vdp.py` times both metrics.
 
 ## Training
 
@@ -625,14 +676,13 @@ Caveats:
   penalties, HVPs, `torch.func.hessian`) raises rather than silently returning
   zeros. For a second derivative use `backend_hint="torch"` with
   `fa.set_compile_enabled(False)`.
-- Several of the perceptual metrics (VIFp, IW-SSIM, NLPD, FSIM, MDSI,
-  HaarPSI, FLIP, S-CIELAB, ...) run as `torch.compile`d regions, which is
-  where much of their speed comes from. The price is paid once per input
-  shape: the first VIFp/IW-SSIM call in a fresh process takes ~25-75 s on an
-  RTX 3090 (forward + backward). Inductor's on-disk cache makes later
-  processes far cheaper. For one-off scoring of a few images, call
-  `fa.set_compile_enabled(False)` first: the eager path gives the same
-  numbers to float rounding, immediately.
+- The gradients of the perceptual metrics (VIFp, IW-SSIM, NLPD, FSIM, MDSI,
+  HaarPSI, FLIP, S-CIELAB, ...) run as `torch.compile`d regions; their native
+  kernels only score. The price is paid once per input shape: the first
+  VIFp/IW-SSIM loss step in a fresh process takes ~25-75 s on an RTX 3090.
+  Inductor's on-disk cache makes later processes far cheaper. For a few
+  gradients only, call `fa.set_compile_enabled(False)` first: the eager path
+  gives the same numbers to float rounding, immediately.
 
 ## Reporting conventions
 
@@ -796,7 +846,7 @@ The feature extraction runs in native kernels — the `fa_video_cpu` /
 `fa_video_cuda` libraries CAMBI and XPSNR use, built without fast-math or
 FMA contraction — one call per chunk of frames, multi-threaded (torch's
 thread count) on the CPU. Wheels ship them prebuilt; a source install
-compiles them once on first use (~4 s for the CPU library, ~8 s with the
+compiles them once on first use (~13 s for the CPU library, ~25 s for the
 CUDA one) and caches them under `FA_BUILD_DIR`. There is no `torch.compile`
 and no per-frame-size compilation. Without a native library (`FA_NATIVE=0`,
 or no compiler and no prebuilt binary) a plain PyTorch path computes the
@@ -904,30 +954,30 @@ computation, listed for scale.
 
 | | 1080p fps | 2160p fps |
 |---|---:|---:|
-| **frame_analytics CUDA**, 8 frames per call | **1980** | **470** |
-| frame_analytics CUDA, 1 frame per call (`VMAF.update`) | 790 | |
-| **frame_analytics CPU**, 16 threads † | **233** | **55** |
-| frame_analytics CPU, 1 frame per call † | 217 | |
+| **frame_analytics CUDA**, 8 frames per call | **3820** | **1100** |
+| frame_analytics CUDA, 1 frame per call (`VMAF.update`) | 1480 | |
+| **frame_analytics CPU**, 16 threads | **394** | **73** |
+| frame_analytics CPU, 1 frame per call | 313 | |
 | `vmaf` CLI, float model, 24 threads † | 66 | 12.3 |
 | ffmpeg `libvmaf`, float model, 24 threads † | 46 | |
 | `vmaf` CLI, *integer* model (default), 24 threads † | 147 | |
+| *0.10: CUDA, 8 frames per call* | *1980* | *470* |
+| *0.10: CPU, 16 threads †* | *233* | *55* |
 | *0.9 (`torch.compile` path): CUDA, 8 frames per call* | *586* | *143* |
 | *0.9: CPU, 16 threads †* | *30* | |
 
-† measured while another session's build loaded the CPU (load average 4–8);
-ours and the CLI alternated within one run, medians of 3, so the ratios hold
-better than the absolute numbers: **3.5× the 24-thread CLI at 1080p and 4.5×
-at 2160p on the CPU, 30–38× on CUDA** (3.4× / 3.3× the 0.9 CUDA path). torch's
-default 16 threads beat 24 on this hybrid CPU (193 fps at 24: E-core
-stragglers). On CUDA, 2160p runs in chunks of two frames (to bound memory), each
-pooled on the host: ADM's `powf` has to be the C library's.
+† measured for 0.10, while another session's build loaded the CPU (load average
+4–8). Our own rows are new and ran on a mostly idle machine, so compare them
+with those only roughly. Alternated with 0.10 on a quiet machine, 8 frames of
+1080p take 1.50 ms instead of 4.05 on CUDA (2.7×) and 19.4 instead of 34.7 on
+the CPU (1.8×). torch's default 16 threads beat 24 on this hybrid CPU.
 
 First-call latency, 8 frames of 1080p in a new process:
 
 | | fresh caches | warm caches | another frame size |
 |---|---:|---:|---:|
-| **now, CPU** | 4.1 s (library build, once) | 0.05 s | no extra cost |
-| **now, CUDA** | 8.3 s (both libraries, once) | 0.07 s | no extra cost |
+| **now, CPU** | 13 s (library build, once) | under 0.2 s | no extra cost |
+| **now, CUDA** | 25 s (library build, once) | under 0.2 s | no extra cost |
 | 0.9, CPU (`torch.compile`) | 48.5 s | 13.2 s | recompiles |
 | 0.9, CUDA (`torch.compile`) | 41 s | 13.6 s | +39 s per size |
 
@@ -1003,34 +1053,29 @@ over a textured horizon), RTX 3090 / 24-thread CPU, frames per second:
 
 | fps, 8 frames per call | CAMBI 1080p | CAMBI 4K | XPSNR 1080p | XPSNR 4K |
 |---|---:|---:|---:|---:|
-| **frame_analytics, CUDA** | **1 540–2 700** | **420–765** | **1 140–1 155** | **300–313** |
-| frame_analytics, CPU, 24 threads ¹ | 195–363 | 46–81 | 228 | 64 |
-| frame_analytics, CPU, 1 thread ¹ | 72–98 | 21–25 | 270 | 76 |
+| **frame_analytics, CUDA** | **23 900** | **5 900** | **22 100** | **9 200** |
+| **frame_analytics, CPU**, 16 threads | **2 290** | **1 100** | **5 520** | **1 130** |
+| frame_analytics, CPU, 1 thread | 1 210 | 288 | 1 810 | 181 |
 | libvmaf 3.2.0 `vmaf --threads 24` ¹ | 283–362 | 58–88 | — | — |
 | libvmaf `--threads 1` ¹ | 79–127 | 27–29 | — | — |
 | ffmpeg n9.1 `-lavfi xpsnr` (single-threaded filter) ¹ | — | — | 166–241 | 39–63 |
 
-¹ CPU figures were taken while another workload (an Android emulator plus
-Gradle/C++ builds) shared the machine, so absolute numbers move a lot between
-runs; each range spans separate runs, and within a run ours and the reference
-tool were timed interleaved. The ratios are the stable part: CAMBI on the CPU
-runs at 0.7–1.0× libvmaf's speed at 24 threads and 0.8–0.9× single-threaded
-(it is libvmaf's algorithm, so parity is the expectation), XPSNR at 1.3–1.6×
-ffmpeg single-threaded. XPSNR's per-call work at 1080p is small enough that 24
-oversubscribed threads lose to fewer (613 fps at 8 threads in the same session).
-The two CUDA runs differ because the card is shared too.
+¹ measured for 0.10, while another workload shared the machine; each range spans
+separate runs. The tools also read their y4m, a small part of their time.
 
-Against the tools, the GPU path is ~5–9× libvmaf's 24-thread CAMBI and ~5–8×
-ffmpeg's XPSNR.
+The CUDA rows are medians of 200 calls (`--rounds 200`): with the default five
+the 1080p figures came out 5× lower, most likely because the card was still
+raising its clocks. CAMBI's speed
+depends on the content, since only pixels in smooth areas get a c-value.
 
-The CUDA path is one preprocessing kernel, two for the mask and two per scale;
-the c-value kernel gives each thread one output column with a private
-histogram column in shared memory (no atomics, no barriers), and holds a
-96-level window of it, making extra passes for the rare blocks whose level
-range is wider. The CPU kernel is libvmaf's sliding-histogram algorithm on
-L2-sized column tiles, parallel over frames, tiles and row bands. Without
-either, a portable torch path computes the same numbers, far more slowly
-(box-filtered indicator planes per grey level).
+On CUDA, CAMBI is one pass per scale (conversion, spatial mask and mode filter
+together), one launch for the c-values of every scale and frame, and a radix
+selection for the pooled maximum. libvmaf slides one histogram per image column;
+here a warp slides 32 of them, and updates them by popcounts of bit masks. The
+CPU kernel is libvmaf's algorithm with whole runs of equal pixels entering and
+leaving the histograms at once. XPSNR is a single launch per plane without any
+intermediate. Without either library, a portable torch path computes the same
+numbers, far more slowly.
 
 ## Install
 
@@ -1046,8 +1091,9 @@ frame_analytics` says so and points at
 what you want, `pip install frame-analytics[torch]` pulls it explicitly.
 
 No `torchvision`, and nothing is fetched at first call: the LPIPS weights are
-inside the wheel. It is 9.7 MiB, of which 8.8 is those weights and 0.8 is the
-kernels.
+inside the wheel. It is 64 MiB (0.10: 9.7), of which about 9 is those weights
+and the rest the kernels, most of it the CUDA image library, built for five GPU
+generations. Installed it takes about 150 MiB.
 
 The kernels arrive **precompiled**, one wheel per platform and no version
 matrix — the same wheel works on every Python and every torch build.
@@ -1063,7 +1109,8 @@ library, `KERNEL32.dll`; on Linux, glibc. An NVIDIA driver at runtime is the
 only external requirement, and only for the CUDA half.
 
 Install on a platform with no wheel and the sources — which ship too — compile
-on first call (~1 min, cached thereafter). No compiler at all and every native
+on first call (about a minute for the CUDA image library, less for the others;
+cached thereafter). No compiler at all and every native
 kernel still has a portable PyTorch fallback returning the same numbers.
 `fa.backend_status()` reports which tier is live and where its binary came from;
 `backend_hint="torch"` / `"native"` forces either. On Windows the MSVC build
@@ -1081,6 +1128,9 @@ From a checkout:
 pip install -e .
 python tests/validate.py           # accuracy gate
 python bench/bench.py              # speed + accuracy tables
+python bench/bench_versus.py cuda  # PSNR, L1, SSIM, MS-SSIM, GMSD vs other libraries
+python bench/perf10x.py --metrics all --device cpu  # every metric: ms, memory, first call
+python bench/check10x.py --metrics all --device cpu  # native kernels against float64
 python bench/bench_training.py     # MS-SSIM / GMSD / pixel losses
 python bench/bench_memory.py       # peak memory, forward and loss step
 python bench/bench_fused_ssim.py   # head-to-head vs fused-ssim
@@ -1219,9 +1269,6 @@ frame on ten metrics is still one replay. LPIPS is
 capturable because the trunk is loaded and moved to the device during the
 pre-capture warm-up, leaving kernels and nothing else inside the captured
 region.
-
-When `iw_ssim` is selected, scoring uses eager CUDA operations because its
-eigenvalue calculation cannot be captured safely; `graph_captured` is `False`.
 
 ## License
 
