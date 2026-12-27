@@ -9,9 +9,11 @@
 //
 // Compiled without -ffast-math (see _cabi.py): sums do not vectorise by
 // themselves, so reduce into a vf (or a VSum) and take hsum at the end.
-// -ffp-contract=fast is on, so `a*b - c*d` may round its two products
-// differently: where identical images must give an exact result, write the
-// expression so that both images go through the same code (or use a - b forms).
+// -ffp-contract=fast is on in the Linux AVX2 build, so `a*b - c*d` may round its
+// two products differently: where identical images must give an exact result,
+// write the expression so that both images go through the same code (or use a - b
+// forms). The portable (SSE/NEON) and macOS builds have it off, and fuse only
+// what fmadd()/fnmadd() say: compilers for ARM fuse the two images unalike.
 
 #ifndef FRAME_ANALYTICS_IQA_CPU_H
 #define FRAME_ANALYTICS_IQA_CPU_H
@@ -222,8 +224,13 @@ FA_VOP(operator/, a.v[l] / b.v[l])
 FA_VOP(vmin, a.v[l] < b.v[l] ? a.v[l] : b.v[l])
 FA_VOP(vmax, a.v[l] > b.v[l] ? a.v[l] : b.v[l])
 #undef FA_VOP
+#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA) || defined(__FMA__)
+FA_INLINE vf fmadd(vf a, vf b, vf c) { vf r; FA_LANES(r.v[l] = __builtin_fmaf(a.v[l], b.v[l], c.v[l])) return r; }
+FA_INLINE vf fnmadd(vf a, vf b, vf c) { vf r; FA_LANES(r.v[l] = __builtin_fmaf(-a.v[l], b.v[l], c.v[l])) return r; }
+#else
 FA_INLINE vf fmadd(vf a, vf b, vf c) { vf r; FA_LANES(r.v[l] = a.v[l] * b.v[l] + c.v[l]) return r; }
 FA_INLINE vf fnmadd(vf a, vf b, vf c) { vf r; FA_LANES(r.v[l] = c.v[l] - a.v[l] * b.v[l]) return r; }
+#endif
 FA_INLINE vf vsqrt(vf a) { vf r; FA_LANES(r.v[l] = std::sqrt(a.v[l])) return r; }
 FA_INLINE vf vabs(vf a) { vf r; FA_LANES(r.v[l] = std::fabs(a.v[l])) return r; }
 FA_INLINE vf vfloor(vf a) { vf r; FA_LANES(r.v[l] = std::floor(a.v[l])) return r; }

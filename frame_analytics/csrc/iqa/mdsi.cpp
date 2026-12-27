@@ -247,7 +247,10 @@ void similarity_row(const float* lx, const float* ly, int pitch, const Params& P
     // ab^2 / A + af^2 / B - bf^2 / F: in one division, unless the product of the
     // denominators leaves float32 (samples a thousand times the data range)
     const vf A = a2 + b2 + c1, B = a2 + f2 + c2, F = b2 + f2 + c2, den = A * B * F;
-    vf gs = fmadd(ab * ab, B * F, (af * af * F - bf * bf * B) * A) / den;
+    // af^2 F - bf^2 B = ab (F (af + bf) - bf^2 (a + b)): zero for equal
+    // gradients however the compiler contracts the products
+    const vf d = fnmadd(bf * bf, a + b, F * (af + bf));
+    vf gs = ab * fmadd(ab, B * F, d * A) / den;
     const vf safe = mask_and(den > vf(1e-30f), den < vf(1e30f));
     if (movemask(safe) != 0xFF) gs = select(safe, gs, ab * ab / A + (af * af / B - bf * bf / F));
     const vf dc = vf::load(v + c);

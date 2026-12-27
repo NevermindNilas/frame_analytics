@@ -703,7 +703,9 @@ def _iqa_cpu_commands(avx2: bool):
         for a in (["x86_64"] if avx2 else os.environ.get("FA_MACOS_ARCHS", "").split()):
             arch += ["-arch", a]
     cc = [cxx, "-c", "-O3", "-std=c++17", "-fPIC", "-pthread", "-fvisibility=hidden",
-          "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=fast", "-DNDEBUG"]
+          "-fno-math-errno", "-fno-trapping-math", "-DNDEBUG",
+          # see iqa_cpu.h: elsewhere only fmadd() may fuse
+          "-ffp-contract=" + ("fast" if avx2 and sys.platform != "darwin" else "off")]
     if avx2:
         cc += ["-mavx2", "-mfma"]
     if sys.platform == "darwin":

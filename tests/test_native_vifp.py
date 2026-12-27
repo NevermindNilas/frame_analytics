@@ -117,7 +117,8 @@ def test_batch_crop_luma_and_reduction(device):
     kw = dict(data_range=255.0)
     each = fa.vifp(x, y, reduction="none", **kw)
     single = torch.stack([fa.vifp(x[i:i + 1], y[i:i + 1], **kw) for i in range(3)])
-    assert torch.allclose(each, single, rtol=0, atol=1e-12)
+    # one thread cuts a batch and a single image into different tiles
+    assert torch.allclose(each, single, rtol=0, atol=1e-9)
     mean = fa.vifp(x, y, **kw)
     assert mean.shape == () and abs(float(mean) - float(each.mean())) < 1e-12
     assert fa.vifp(x[:1], y[:1], **kw).shape == ()
