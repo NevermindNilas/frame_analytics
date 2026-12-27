@@ -33,6 +33,11 @@ buffer); here that sample is 0. And 16-bit input with samples >= 32768:
 ffmpeg 9.1's numbers then differ, consistent with it reading the samples
 as signed 16-bit; here they are read as the unsigned values they are.
 
+The per-block integer statistics come from the native kernels
+(``csrc/fa_video_xpsnr_{cpu,cuda}.h``: one pass over the planes, nothing stored
+but the block sums), or, without them, from a portable PyTorch path with the
+same numbers.
+
 API: ``xpsnr(ref, dist)`` with ``ref``/``dist`` either one tensor ``(N, C, H,
 W)`` -- ``C`` planes at one resolution (Y or Y/U/V 4:4:4) -- or a sequence of
 per-plane tensors ``(N, 1, h, w)`` / ``(N, h, w)`` for subsampled chroma. ``N``
@@ -43,6 +48,7 @@ from the ones before it. ``ref`` is the original, which drives the weighting.
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Dict, List, Optional, Sequence, Union
 
 import numpy as np
@@ -66,12 +72,37 @@ class XPSNRState:
         self.reset()
 
     def reset(self) -> None:
-        self.m1: Optional[torch.Tensor] = None
-        self.m2: Optional[torch.Tensor] = None
+        self.m1: Optional[torch.Tensor] = None      # the previous frame, (1, h, w)
+        self.m2: Optional[torch.Tensor] = None      # the one before it
+        self._own: List[torch.Tensor] = []          # history buffers made here
+        self._spare: Optional[torch.Tensor] = None
         self.num_frames = 0
         self.sum_wdist: List[float] = []
         self.sum_xpsnr: List[float] = []
         self.geometry = None
+
+    def _push(self, o: torch.Tensor, order: int) -> None:
+        """Keep the last frame(s) of the luma clip ``o`` as the history of the
+        next call: copies, since a streaming caller reuses its buffers."""
+        def keep(frame):
+            buf, self._spare = self._spare, None
+            if (buf is None or buf.shape != frame.shape or buf.dtype != frame.dtype
+                    or buf.device != frame.device
+                    or buf.is_inference() != torch.is_inference_mode_enabled()):
+                buf = frame.clone(memory_format=torch.contiguous_format)
+                self._own.append(buf)
+                return buf
+            return buf.copy_(frame)
+
+        m1 = keep(o[-1:])
+        if order == 2:
+            self.m2 = keep(o[-2:-1]) if o.shape[0] >= 2 else self.m1
+        self.m1 = m1
+        # the buffer that just dropped out of the history takes the next frame
+        used = [t for t in self._own if t is self.m1 or t is self.m2]
+        free = [t for t in self._own if t is not self.m1 and t is not self.m2]
+        self._spare = free[-1] if free else None
+        self._own = used + free[-1:]
 
     def pooled(self) -> Dict[str, float]:
         """``{"xpsnr_y": ..., "xpsnr_u": ..., "xpsnr_v": ..., "xpsnr_min": ...}``
@@ -141,50 +172,6 @@ def _to_int(p: torch.Tensor, bd: int) -> torch.Tensor:
     if p.is_floating_point():
         p = torch.round(p.to(torch.float64) * mx)
     return p.to(torch.int32)
-
-
-def _cpu_lib():
-    from . import _video_native
-    return _video_native.load_cpu()
-
-
-def _video_native_check(code: int, what: str) -> None:
-    """Status codes as the other video kernels map them (MemoryError for
-    an allocation failure)."""
-    from . import _video_native
-    _video_native._check(code, what)
-
-
-def _native_block_stats(lib, rp, dp, m1, m2, b, ds, order, temporal, bd):
-    """sa, ta, [sse per plane] as numpy int64 ``(N, blocks)`` from the C++ kernel."""
-    n, h, w = rp[0].shape
-    store, code = (torch.uint8, 0) if bd <= 8 else (torch.int16, 1)
-
-    def st(t):
-        return t.to(store).contiguous()
-
-    o = st(rp[0])
-    seq = torch.cat([st(m2), st(m1), o], 0) if temporal else torch.cat([o[:1], o[:1], o], 0)
-    nblk = ((w + b - 1) // b) * ((h + b - 1) // b)
-    sa = torch.empty((n, nblk), dtype=torch.int64)
-    ta = torch.empty((n, nblk), dtype=torch.int64)
-    sse0 = torch.empty((n, nblk), dtype=torch.int64)
-    r0 = st(dp[0])
-    code_ = lib.fav_cpu_xpsnr_luma(seq.data_ptr(), r0.data_ptr(), code, n, h, w, b, int(ds),
-                                   order, int(bool(temporal)), sa.data_ptr(), ta.data_ptr(),
-                                   sse0.data_ptr())
-    _video_native_check(code_, "fav_cpu_xpsnr_luma")
-    sse = [sse0.numpy()]
-    for c in range(1, len(rp)):
-        hc, wc = rp[c].shape[1:]
-        bx, by = (b * wc) // w, (b * hc) // h
-        oc, rc = st(rp[c]), st(dp[c])
-        out = torch.empty((n, ((wc + bx - 1) // bx) * ((hc + by - 1) // by)), dtype=torch.int64)
-        code_ = lib.fav_cpu_xpsnr_sse(oc.data_ptr(), rc.data_ptr(), code, n, hc, wc, bx, by,
-                                      out.data_ptr())
-        _video_native_check(code_, "fav_cpu_xpsnr_sse")
-        sse.append(out.numpy())
-    return sa.numpy(), ta.numpy(), sse
 
 
 def _resolve_bd(p: torch.Tensor, bit_depth: Optional[int]) -> int:
@@ -337,10 +324,84 @@ def _wsse64(v: np.ndarray, avg_act: float) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------- #
+# portable path (torch block statistics, numpy finish)
+# --------------------------------------------------------------------------- #
+
+def _wsse_torch(rp, dp, st: XPSNRState, b: int, order: int, temporal: bool, bd: int,
+                avg_act: float) -> np.ndarray:
+    """Each frame's weighted SSE per plane, ``(N, planes)`` uint64; the same
+    numbers as :func:`_video_native.xpsnr_wsse`. Advances ``st``'s history."""
+    n, h, w = rp[0].shape
+    mx = (1 << bd) - 1
+    rp = [_to_int(p, bd) for p in rp]
+    dp = [_to_int(p, bd) for p in dp]
+    for p in rp + dp:
+        if p.dtype == torch.uint8 and bd >= 8:
+            continue
+        lo, hi = torch.aminmax(p)
+        if int(lo) < 0 or int(hi) > mx:
+            raise ValueError(f"samples outside [0, {mx}] for bit_depth={bd}")
+    if b < 4:
+        sums = [((x.to(torch.int64) - y.to(torch.int64)) ** 2).sum(dim=(1, 2)).cpu().numpy()
+                for x, y in zip(rp, dp)]
+        return np.stack(sums, 1).astype(np.uint64)
+
+    ds = w * h > 2048 * 1152
+    o = rp[0].to(torch.int32)
+    if temporal:
+        def hist(m):
+            if m is None:
+                return torch.zeros((1, h, w), dtype=torch.int32, device=o.device)
+            return _to_int(m, bd).to(device=o.device, dtype=torch.int32)
+        m1, m2 = hist(st.m1), hist(st.m2)
+        prev1 = torch.cat([m1, o[:-1]], 0)
+        prev2 = torch.cat([m2, m1, o[:-2]], 0)[:n] if order == 2 else prev1
+        sa, ta = _luma_block_stats(o, prev1, prev2, b, ds, order)
+    else:
+        sa, ta = _luma_block_stats(o, o, o, b, ds, 1)
+        ta = torch.zeros_like(ta)
+    sse = [_sse_blocks(o, dp[0].to(torch.int32), b, b)]
+    for c in range(1, len(rp)):
+        hc, wc = rp[c].shape[1:]
+        sse.append(_sse_blocks(rp[c].to(torch.int32), dp[c].to(torch.int32),
+                               (b * hc) // h, (b * wc) // w))
+    sa = sa.cpu().numpy().reshape(n, -1)
+    ta = ta.cpu().numpy().reshape(n, -1)
+    sse = [s.cpu().numpy().reshape(n, -1) for s in sse]
+    if temporal:
+        st._push(o, order)
+
+    small, area, narrow, full = _block_geometry(h, w, b, 2 if ds else 1)
+    small, area, narrow, full = (a.reshape(-1) for a in (small, area, narrow, full))
+    if ds:
+        sa = np.where(narrow[None], 0, sa)
+    # small blocks have area 0; their weight is overwritten with 1 below
+    area = np.where(small, 1.0, area)
+    ms = sa.astype(np.float64) / area[None] + ta.astype(np.float64) / full[None]
+    floor = float(1 << (bd - 6))
+    ms = np.where(ms < floor, floor, ms)
+    ms = ms * ms
+    wts = 1.0 / np.sqrt(ms)
+    wts = np.where(small[None], 1.0, wts)
+    if w * h <= 640 * 480:
+        wts = np.ascontiguousarray(wts)
+        _smooth(wts, h, w, b)
+    out = [_wsse64(_seq_sum(sse[0].astype(np.float64) * wts), avg_act)]
+    for c in range(1, len(rp)):
+        k = sse[c].shape[1]
+        if k > wts.shape[1]:
+            raise ValueError("chroma block grid larger than luma's; ffmpeg reads "
+                             "past its weight buffer here")
+        out.append(_wsse64(_seq_sum(sse[c].astype(np.float64) * wts[:, :k]), avg_act))
+    return np.stack(out, 1)
+
+
+# --------------------------------------------------------------------------- #
 # public API
 # --------------------------------------------------------------------------- #
 
-#: Frames per internal chunk = this many pixels / frame size (8 frames of 1080p).
+#: Frames per internal chunk of the portable path = this many pixels / frame
+#: size (8 frames of 1080p). The native kernels need no memory per frame.
 _CHUNK_PIXELS = 8 * 1920 * 1080
 
 
@@ -377,8 +438,9 @@ def xpsnr(
     state
         :class:`XPSNRState` to continue a stream across calls (updated in place).
     backend
-        ``"auto"`` uses the C++ block-statistics kernel for CPU tensors when it
-        builds; ``"torch"`` forces the portable path (same numbers).
+        ``"auto"`` uses the native block-statistics kernels (CPU and CUDA) when
+        they build; ``"torch"`` forces the portable path (same numbers),
+        ``"native"`` raises instead of falling back to it.
     return_pooled
         Also return ffmpeg's end-of-run averages over these frames (and any
         earlier ones in ``state``): ``xpsnr_<p>_avg`` and ``xpsnr_min``.
@@ -403,27 +465,9 @@ def xpsnr(
     n, h, w = rp[0].shape
     if n == 0:
         raise ValueError("no frames")
-    step = max(1, _CHUNK_PIXELS // (h * w))
-    if n > step:
-        # a long clip in chunks of ~8 1080p frames, the history carried in
-        # the state: bounded memory, the numbers of one pass
-        st = state if state is not None else XPSNRState()
-        kw = dict(bit_depth=bd, fps=fps, temporal=temporal, state=st, backend=backend)
-        parts = [xpsnr([p[i:i + step] for p in rp], [p[i:i + step] for p in dp],
-                       return_pooled=return_pooled and i + step >= n, **kw)
-                 for i in range(0, n, step)]
-        out = {k: torch.cat([q[k] for q in parts]) for k in parts[0]}
-        out.update({k: v for k, v in parts[-1].items() if k not in parts[0]})
-        return out
-    rp = [_to_int(p, bd) for p in rp]
-    dp = [_to_int(p, bd) for p in dp]
+    if backend not in ("auto", "native", "torch"):
+        raise ValueError(f"backend must be 'auto', 'native' or 'torch', got {backend!r}")
     mx = (1 << bd) - 1
-    for p in rp + dp:
-        if p.dtype == torch.uint8 and bd >= 8:
-            continue
-        lo, hi = torch.aminmax(p)
-        if int(lo) < 0 or int(hi) > mx:
-            raise ValueError(f"samples outside [0, {mx}] for bit_depth={bd}")
     maxerr = mx * mx
     order = 2 if (fps is not None and int(fps) >= 32) else 1
 
@@ -431,92 +475,52 @@ def xpsnr(
     geom = ([tuple(p.shape[1:]) for p in rp], maxerr)
     if st.geometry is not None and st.geometry != geom:
         raise ValueError("XPSNRState was used with a different geometry; reset() it")
-    if st.geometry is None:
-        st.geometry = geom
-        st.sum_wdist = [0.0] * len(rp)
-        st.sum_xpsnr = [0.0] * len(rp)
 
     r = float(w * h) / (3840.0 * 2160.0)
     b = max(1, 4 * int(32.0 * math.sqrt(r) + 0.5))
     avg_act = math.sqrt(16.0 * float(1 << (2 * bd - 9)) / math.sqrt(max(0.00001, r)))
 
-    o = rp[0]
+    wsse = None
     with torch.no_grad():
-        if b >= 4:
-            ds = w * h > 2048 * 1152
-            b_val = 2 if ds else 1
-            z = torch.zeros((1, h, w), dtype=torch.int32, device=o.device)
-            m1 = st.m1 if st.m1 is not None else z
-            m2 = st.m2 if st.m2 is not None else z
-            if backend not in ("auto", "native", "torch"):
-                raise ValueError(f"backend must be 'auto', 'native' or 'torch', got {backend!r}")
-            lib = _cpu_lib() if (o.device.type == "cpu" and backend != "torch") else None
-            if lib is None and backend == "native" and o.device.type == "cpu":
-                raise RuntimeError("fa_video_cpu kernels unavailable")
-            if lib is not None:
-                sa, ta, sse = _native_block_stats(lib, rp, dp, m1, m2, b, ds, order,
-                                                  temporal, bd)
-            else:
-                o32 = o.to(torch.int32)
-                rp32 = [p.to(torch.int32) for p in rp]
-                dp32 = [p.to(torch.int32) for p in dp]
-                if temporal:
-                    prev1 = torch.cat([m1, o32[:-1]], 0)
-                    prev2 = torch.cat([m2, m1, o32[:-2]], 0)[:n] if order == 2 else prev1
-                    sa, ta = _luma_block_stats(o32, prev1, prev2, b, ds, order)
-                else:
-                    sa, ta = _luma_block_stats(o32, o32, o32, b, ds, 1)
-                    ta = torch.zeros_like(ta)
-                sse = [_sse_blocks(rp32[0], dp32[0], b, b)]
-                for c in range(1, len(rp)):
-                    hc, wc = rp[c].shape[1:]
-                    bx, by = (b * wc) // w, (b * hc) // h
-                    sse.append(_sse_blocks(rp32[c], dp32[c], by, bx))
-                sa = sa.cpu().numpy().reshape(n, -1)
-                ta = ta.cpu().numpy().reshape(n, -1)
-                sse = [s.cpu().numpy().reshape(n, -1) for s in sse]
-            if temporal:
-                # copies: for int32 input .to() would return a view of the
-                # caller's buffer, which a streaming caller reuses
-                st.m1 = o[-1:].to(torch.int32, copy=True)
-                if order == 2:
-                    st.m2 = o[-2:-1].to(torch.int32, copy=True) if n >= 2 else m1
-
-            small, area, narrow, full = _block_geometry(h, w, b, b_val)
-            small, area, narrow, full = (a.reshape(-1) for a in (small, area, narrow, full))
-            if ds:
-                sa = np.where(narrow[None], 0, sa)
-            # small blocks have area 0; their weight is overwritten with 1 below
-            area = np.where(small, 1.0, area)
-            ms = sa.astype(np.float64) / area[None] + ta.astype(np.float64) / full[None]
-            floor = float(1 << (bd - 6))
-            ms = np.where(ms < floor, floor, ms)
-            ms = ms * ms
-            wts = 1.0 / np.sqrt(ms)
-            wts = np.where(small[None], 1.0, wts)
-            if w * h <= 640 * 480:
-                wts = np.ascontiguousarray(wts)
-                _smooth(wts, h, w, b)
-            wsse = [_wsse64(_seq_sum(sse[0].astype(np.float64) * wts), avg_act)]
-            for c in range(1, len(rp)):
-                k = sse[c].shape[1]
-                if k > wts.shape[1]:
-                    raise ValueError("chroma block grid larger than luma's; ffmpeg reads "
-                                     "past its weight buffer here")
-                wsse.append(_wsse64(_seq_sum(sse[c].astype(np.float64) * wts[:, :k]),
-                                    avg_act))
+        if backend != "torch":
+            from . import _cabi, _video_native
+            try:
+                wsse = _video_native.xpsnr_wsse(
+                    rp, dp, st.m1, st.m2, b, w * h > 2048 * 1152, order if temporal else 0, bd,
+                    avg_act, strict=(backend == "native"))
+            except _cabi.KernelError as exc:
+                if backend == "native":
+                    raise
+                warnings.warn(f"native XPSNR kernel declined this call ({exc}); using the "
+                              "torch path", RuntimeWarning, stacklevel=2)
+        if wsse is not None:
+            if temporal and b >= 4 and state is not None:
+                st._push(rp[0], order)
         else:
-            wsse = []
-            for c in range(len(rp)):
-                d = rp[c].to(torch.int64) - dp[c].to(torch.int64)
-                wsse.append((d * d).sum(dim=(1, 2)).cpu().numpy().astype(np.uint64))
+            step = max(1, _CHUNK_PIXELS // (h * w))
+            if n > step:
+                # a long clip in chunks of ~8 1080p frames, the history carried
+                # in the state: bounded memory, the numbers of one pass
+                kw = dict(bit_depth=bd, fps=fps, temporal=temporal, state=st, backend="torch")
+                parts = [xpsnr([p[i:i + step] for p in rp], [p[i:i + step] for p in dp],
+                               return_pooled=return_pooled and i + step >= n, **kw)
+                         for i in range(0, n, step)]
+                out = {k: torch.cat([q[k] for q in parts]) for k in parts[0]}
+                out.update({k: v for k, v in parts[-1].items() if k not in parts[0]})
+                return out
+            wsse = _wsse_torch(rp, dp, st, b, order, temporal, bd, avg_act)
+
+    if st.geometry is None:
+        st.geometry = geom
+        st.sum_wdist = [0.0] * len(rp)
+        st.sum_xpsnr = [0.0] * len(rp)
 
     out: Dict[str, torch.Tensor] = {}
     for c in range(len(rp)):
         hc, wc = rp[c].shape[1:]
         vals = []
         for i in range(n):
-            sq = math.sqrt(float(wsse[c][i]))
+            sq = math.sqrt(float(wsse[i, c]))
             v = _avg_xpsnr(sq, math.inf, wc, hc, maxerr, 1)
             st.sum_wdist[c] += sq
             st.sum_xpsnr[c] += v

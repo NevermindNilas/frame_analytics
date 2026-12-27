@@ -68,6 +68,9 @@ Implementation
 The feature extraction runs in the ``fa_video_cpu`` / ``fa_video_cuda``
 native kernels (shared with CAMBI and XPSNR; prebuilt in wheels, otherwise
 compiled once and cached) -- one call per chunk of frames, no ``torch.compile``.
+They filter, score and add up a band of rows at a time, so no per-pixel map
+is kept: 8 frames of 1080p need about 50 MiB on CUDA and next to nothing on
+the CPU beyond the images of the next scale.
 Without them (``FA_NATIVE=0``, no compiler, no prebuilt binary) a plain
 torch path computes the same features, slowly, with an exact ``1/d`` where
 libvmaf multiplies by ``rcp_s`` (``adm*`` within ~2e-7 of libvmaf).
@@ -83,6 +86,7 @@ a measurement.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import pathlib
@@ -240,9 +244,9 @@ def _check_int(t4: torch.Tensor, bit_depth: Optional[int]):
 
 def _to_luma(t: torch.Tensor, *, bit_depth: Optional[int], yuv: bool, luma,
              data_range: Optional[float]) -> torch.Tensor:
-    """Any accepted input -> ``(N, 1, H, W)``: integer code values (tagged with
-    their bit depth, converted by the kernels themselves) or float32 libvmaf
-    units (``Y - 128``)."""
+    """Any accepted input -> ``(N, 1, H, W)`` integer or float32 samples, tagged
+    with what turns them into libvmaf's units (:func:`_scale_of`); the kernels
+    do that themselves, on the fly."""
     t4 = _F._as_nchw(t)
     if t4.shape[0] == 0:
         raise ValueError("VMAF needs at least one frame, got N=0")
@@ -281,44 +285,36 @@ def _to_luma(t: torch.Tensor, *, bit_depth: Optional[int], yuv: bool, luma,
     if bit_depth is not None:
         if bit_depth not in (8, 10, 12, 16):
             raise ValueError(f"bit_depth must be 8, 10, 12 or 16, got {bit_depth}")
-        return _code_to_units(t4, bit_depth)
+        return _raw(t4.to(torch.float32), 0.5 ** (bit_depth - 8))
     L = 1.0 if data_range is None else float(data_range)
     if not L > 0:
         raise ValueError(f"data_range must be > 0, got {data_range!r}")
-    y = t4.to(torch.float32)
-    if L != 255.0:
-        y = y * (255.0 / L)
-    return y - 128.0
+    return _raw(t4.to(torch.float32), 255.0 / L)
 
 
-def _raw(t: torch.Tensor, bit_depth: int) -> torch.Tensor:
-    """Integer code values, left as they are: the native kernels convert them
-    on the fly (``picture_copy``), the torch path through :func:`_units`. The
-    bit depth rides along on a fresh tensor object."""
-    if t.dtype not in (torch.uint8, torch.int16, torch.int32, _UINT16):
+def _raw(t: torch.Tensor, scale: Union[int, float]) -> torch.Tensor:
+    """Samples left as they are; ``scale`` rides along on a fresh tensor object."""
+    if t.dtype not in (torch.uint8, torch.int16, torch.int32, torch.float32, _UINT16):
         t = t.to(torch.int32)
     t = t.detach()
-    t._fa_bd = int(bit_depth)
+    t._fa_scale = scale
     return t
 
 
-def _bit_depth_of(t: torch.Tensor) -> Optional[int]:
-    return None if t.dtype.is_floating_point else getattr(t, "_fa_bd", 8)
+def _scale_of(t: torch.Tensor) -> Union[int, float, None]:
+    """The bit depth of integer code values, the factor to 8-bit code values
+    of float samples, or ``None``: floats in libvmaf's units (``Y - 128``)."""
+    return getattr(t, "_fa_scale", None if t.dtype.is_floating_point else 8)
 
 
-def _code_to_units(t: torch.Tensor, bit_depth: int) -> torch.Tensor:
-    """``picture_copy``: ``(float)code / 2**(bpc-8) - 128`` (exact: a power
-    of two)."""
-    y = t.to(torch.float32)
-    if bit_depth != 8:
-        y = y / float(1 << (bit_depth - 8))
-    return y - 128.0
-
-
-def _units(t: torch.Tensor, bit_depth: Optional[int]) -> torch.Tensor:
-    if t.dtype.is_floating_point:
+def _units(t: torch.Tensor, scale: Union[int, float, None]) -> torch.Tensor:
+    """``picture_copy``: ``(float)code / 2**(bpc-8) - 128`` in float32 (the
+    division is exact: a power of two)."""
+    if scale is None:
         return t
-    return _code_to_units(t, bit_depth or 8)
+    mul = scale if t.dtype.is_floating_point else 0.5 ** (scale - 8)
+    y = t.to(torch.float32)
+    return (y if mul == 1.0 else y * mul) - 128.0
 
 
 def _prep_pair(ref, dist, bit_depth, yuv, luma, data_range):
@@ -329,7 +325,7 @@ def _prep_pair(ref, dist, bit_depth, yuv, luma, data_range):
     kw = dict(bit_depth=bit_depth, yuv=yuv, luma=luma, data_range=data_range)
     r, d = _to_luma(ref, **kw), _to_luma(dist, **kw)
     if r.dtype != d.dtype:      # e.g. uint8 ref with an int16 dist
-        r, d = _units(r, _bit_depth_of(r)), _units(d, _bit_depth_of(d))
+        r, d = _units(r, _scale_of(r)), _units(d, _scale_of(d))
     return r, d
 
 
@@ -392,7 +388,7 @@ def _native_layout(r: torch.Tensor, d: Optional[torch.Tensor]):
     return r, d
 
 
-def _native_acc(r: torch.Tensor, d: Optional[torch.Tensor], bd: Optional[int], flags: int,
+def _native_acc(r: torch.Tensor, d: Optional[torch.Tensor], scale, flags: int,
                 vif_egl: float, adm_egl: float, prev_blur: Optional[torch.Tensor]):
     """Raw accumulators of one chunk from the native kernels, or ``None``."""
     dev = r.device
@@ -407,7 +403,12 @@ def _native_acc(r: torch.Tensor, d: Optional[torch.Tensor], bd: Optional[int], f
     if prev_blur is not None:
         prev_blur = prev_blur.to(device=dev, dtype=torch.float32).contiguous()
     code = _DTYPE_CODE[r.dtype]
-    div = 1.0 if code == 4 else float(1 << ((bd or 8) - 8))
+    if code < 4:
+        div = float(1 << (scale - 8))
+    elif scale is None:
+        div = 1.0
+    else:
+        code, div = 5, float(scale)     # a factor
     if not _USE_RCP:
         flags |= _FLAG_DIVIDE
     params = _native_params(vif_egl)
@@ -865,36 +866,34 @@ def _powf(x: np.ndarray, y: float) -> np.ndarray:
     return out
 
 
-def _adm_finish(acc: torch.Tensor, full_h: int, full_w: int,
-                noise_weight: float = 0.03125):
-    """``(adm2 (N,), scales (N, 4))`` float64 from the accumulators, per
-    ``compute_adm``. (A few dozen numbers per frame, pooled on the host.)"""
-    third = float(_f32(1.0 / 3.0))
-    dev = acc.device
-    a32 = acc.to(torch.float32).cpu().numpy()            # (N, 4, 6)
-    # float accumulators -> powf(accum, 1/3) + noise, summed h + v + d
-    p = _powf(a32, third)
-    nums, dens = [], []
+@functools.lru_cache(maxsize=64)
+def _adm_noise(full_h: int, full_w: int, noise_weight: float) -> np.ndarray:
+    """``powf(area * noise_weight, 1/3)`` of the scored region per scale."""
+    area = []
     h, w = full_h, full_w
-    for s in range(4):
+    for _ in range(4):
         h, w = (h + 1) // 2, (w + 1) // 2
         top, bottom = _region(h)
         left, right = _region(w)
-        noise = _powf(np.asarray([(right - left) * (bottom - top) * noise_weight],
-                                 dtype=np.float32), third)[0]
-        q = torch.from_numpy(p[:, s] + noise)                    # float32
-        nums.append(q[:, 0] + q[:, 1] + q[:, 2])
-        dens.append(q[:, 3] + q[:, 4] + q[:, 5])
-    nums = torch.stack(nums, dim=1).to(torch.float64)
-    dens = torch.stack(dens, dim=1).to(torch.float64)
-    scales = nums / dens
-    num = nums.sum(dim=1)
-    den = dens.sum(dim=1)
+        area.append((right - left) * (bottom - top) * noise_weight)
+    return _powf(np.asarray(area, dtype=np.float32), float(_f32(1.0 / 3.0)))
+
+
+def _adm_finish(acc: torch.Tensor, full_h: int, full_w: int,
+                noise_weight: float = 0.03125):
+    """``(adm2 (N,), scales (N, 4))`` float64 from the accumulators, per
+    ``compute_adm``; all on the host."""
+    # float accumulators -> powf(accum, 1/3) + noise, summed h + v + d
+    q = _powf(acc.to(torch.float32).numpy(), float(_f32(1.0 / 3.0)))       # (N, 4, 6)
+    q = q + _adm_noise(full_h, full_w, noise_weight)[:, None]              # float32
+    q = torch.from_numpy(q).unbind(dim=2)
+    nums = (q[0] + q[1] + q[2]).to(torch.float64)
+    dens = (q[3] + q[4] + q[5]).to(torch.float64)
     limit = 1e-10 * (full_w * full_h) / (1920.0 * 1080.0)
-    num = torch.where(num < limit, torch.zeros_like(num), num)
-    den = torch.where(den < limit, torch.zeros_like(den), den)
-    adm2 = torch.where(den == 0.0, torch.ones_like(num), num / den)
-    return adm2.to(dev), scales.to(dev)
+    num, den = nums.sum(dim=1), dens.sum(dim=1)
+    num = torch.where(num < limit, 0.0, num)
+    den = torch.where(den < limit, 0.0, den)
+    return torch.where(den == 0.0, 1.0, num / den), nums / dens
 
 
 # --------------------------------------------------------------------------- #
@@ -1035,7 +1034,7 @@ class VmafModel:
         if self.norm == "linear_rescale":
             x = sl * x + ic
         d = x.unsqueeze(1) - sv.unsqueeze(0)            # (N, nSV, F)
-        k = torch.exp(-self.gamma * (d * d).sum(dim=2))
+        k = _exp(-self.gamma * (d * d).sum(dim=2))
         pred = (k * coef).sum(dim=1) - self.rho
         if self.norm == "linear_rescale":
             pred = (pred - self.intercept) / self.slope
@@ -1066,6 +1065,15 @@ class VmafModel:
         if str(st.get("out_gte_in", "false")).lower() == "true":
             y = torch.where(y < y_in, y_in, y)
         return y
+
+
+def _exp(x: torch.Tensor) -> torch.Tensor:
+    """``torch.exp``. On the CPU, MKL opens a parallel region from about 100
+    values on, whose threads then spin for milliseconds -- into the next
+    frame's kernels. Shorter pieces stay on this thread, same bits."""
+    if x.device.type != "cpu" or x.numel() > 4096:
+        return torch.exp(x)
+    return torch.cat([torch.exp(p) for p in x.reshape(-1).split(96)]).view(x.shape)
 
 
 def _piecewise_linear(x: torch.Tensor, knots) -> torch.Tensor:
@@ -1178,25 +1186,36 @@ def _accumulate(r, d, bd, *, parts, vif_egl=100.0, adm_egl=100.0, prev_blur=None
 def _features_chunk(r, d, bd, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
                     parts=("adm", "motion", "vif"), exact=True):
     h, w = r.shape[-2:]
+    dev = r.device
     acc = _accumulate(r, d, bd, parts=parts, vif_egl=vif_egl, adm_egl=adm_egl,
                       prev_blur=prev_blur, exact=exact)
-    out: Dict[str, torch.Tensor] = {}
+    # a few dozen numbers per frame: one trip to the host (powf has to happen
+    # there), one back
+    if "raw" in acc:
+        raw = acc["raw"].cpu()
+        n = r.shape[0]
+        vif, adm, sad = raw[:, :8].view(n, 4, 2), raw[:, 8:32].view(n, 4, 6), raw[:, 32]
+    else:
+        vif, adm, sad = (acc[k].cpu() if k in acc else None for k in ("vif", "adm", "sad"))
+    names, cols = [], []
     if "adm" in parts:
-        adm2, ascales = _adm_finish(acc["adm"], h, w)
-        out["adm2"] = adm2
-        for s in range(4):
-            out[f"adm_scale{s}"] = ascales[:, s]
+        adm2, scales = _adm_finish(adm, h, w)
+        names += ["adm2"] + [f"adm_scale{s}" for s in range(4)]
+        cols += [adm2, *scales.unbind(1)]
     if "motion" in parts:
-        m = _sad_finish(acc["sad"], h, w)
+        m = _sad_finish(sad, h, w)
         if prev_blur is None:
             m[0] = 0.0          # the first frame of a clip
-        out["motion"] = m
-        out["motion2"] = _motion2(m)
-        out["_blur_last"] = acc["blur_last"]
+        names += ["motion", "motion2"]
+        cols += [m, _motion2(m)]
     if "vif" in parts:
-        v = _vif_finish(acc["vif"])
-        for s in range(4):
-            out[f"vif_scale{s}"] = v[:, s]
+        names += [f"vif_scale{s}" for s in range(4)]
+        cols += _vif_finish(vif).unbind(1)
+    if dev.type != "cpu":
+        cols = torch.stack(cols).to(dev).unbind(0)
+    out: Dict[str, torch.Tensor] = dict(zip(names, cols))
+    if "motion" in parts:
+        out["_blur_last"] = acc["blur_last"]
     return out
 
 
@@ -1212,7 +1231,7 @@ def _features(r, d, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
     if parts is None:
         parts = ("adm", "motion", "vif") if want_motion else ("adm", "vif")
     want_motion = "motion" in parts
-    bd = _bit_depth_of(r)
+    bd = _scale_of(r)
     n, _, h, w = r.shape
     step = max(1, _CHUNK_PIXELS // (h * w))
     if n <= step:
@@ -1412,14 +1431,14 @@ def _score_with_neighbours(ref, dist, prev_ref=None, next_ref=None, *,
     r, d = _prep_pair(ref, dist, **kw)
     out = _features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, exact=exact,
                     parts=("adm", "vif"))
-    bd = _bit_depth_of(r)
+    bd = _scale_of(r)
     seq = [r]
     if prev_ref is not None:
         seq.insert(0, _to_luma(prev_ref, **kw))
     if next_ref is not None:
         seq.append(_to_luma(next_ref, **kw))
-    if any(s.dtype != r.dtype for s in seq):
-        seq = [_units(s, _bit_depth_of(s)) for s in seq]
+    if any(s.dtype != r.dtype or _scale_of(s) != bd for s in seq):
+        seq = [_units(s, _scale_of(s)) for s in seq]
         bd = None
     h, w = r.shape[-2:]
     acc = _accumulate(torch.cat(seq, dim=0), None, bd, parts=("motion",), exact=exact)
