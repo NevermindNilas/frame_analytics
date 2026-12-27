@@ -101,10 +101,10 @@ class PSNR(nn.Module):
 
 
 class SSIM(nn.Module):
-    """SSIM as a module. Differentiable through the portable PyTorch path.
+    """SSIM as a module, differentiable.
 
-    Note the native kernels are inference-only; when ``x.requires_grad`` the
-    dispatcher automatically falls back to the autograd-capable path.
+    On CUDA, float32, float16 and bfloat16 input has a native backward; other
+    input falls back to autograd over the portable PyTorch path.
     """
 
     def __init__(self, data_range: Optional[float] = None, win_size: int = 11,

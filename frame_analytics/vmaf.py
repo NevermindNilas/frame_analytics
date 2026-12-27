@@ -62,7 +62,7 @@ and on CUDA. (On non-x86 hosts libvmaf divides, and so do the kernels.) ADM
 is pooled with the C library's ``powf``, as libvmaf pools it. The score
 is a float64 sum of ``exp``: the C library's for CUDA frames, torch's on the
 CPU, so the two devices' scores can differ by ~1e-11. Measured
-against ``libvmaf.so`` 3.2: README ("VMAF") and
+against ``libvmaf.so`` 3.2: docs/video.md ("VMAF") and
 ``bench/validate_vmaf.py``.
 
 Implementation

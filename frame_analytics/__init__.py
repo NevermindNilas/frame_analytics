@@ -1,4 +1,4 @@
-"""frame_analytics -- fast MSE / PSNR / SSIM for PyTorch (CPU + CUDA).
+"""frame_analytics -- 32 image and video quality metrics for PyTorch (CPU + CUDA).
 
 >>> import torch, frame_analytics as fa
 >>> a = torch.randint(0, 256, (8, 3, 1080, 1920), dtype=torch.uint8, device="cuda")
@@ -104,7 +104,7 @@ from .srsim import srsim, srsimc  # noqa: F401
 from .vifp import vifp  # noqa: F401
 from .vsi import sdsp_saliency, vsi  # noqa: F401
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
     "mse",

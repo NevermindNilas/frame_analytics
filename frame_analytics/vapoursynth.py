@@ -47,7 +47,7 @@ id    feature        frame properties
 ====  =============  ==============================================
 
 Ids 0–4 follow libvmaf's own numbering; everything from 5 up is an
-extension (ids 5–12 predate this release, 13–26 are new here), and every
+extension, and every
 feature can also be named as a string --
 ``Metric(ref, dist, ["psnr", "ssim"])`` -- which is the readable form.
 

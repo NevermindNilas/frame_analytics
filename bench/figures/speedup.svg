@@ -1,0 +1,348 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1300" height="980" font-family="Inter" font-size="13"><rect width="100%" height="100%" fill="#ffffff"/>
+<text x="24.0" y="38.0" fill="#191919" text-anchor="start" font-size="22" font-weight="600">frame_analytics 0.11: how much faster than 0.10</text>
+<text x="24.0" y="62.0" fill="#666666" text-anchor="start" font-size="14" font-weight="400">Speedup on 1080p 8-bit input, RTX 3090 and i7-13700K (16 threads). Bars show the speedup, on the same scale in both panels.</text>
+<rect x="190" y="88" width="12" height="12" rx="2" fill="#257de0"/>
+<text x="210.0" y="99.0" fill="#191919" text-anchor="start" font-size="15" font-weight="600">CUDA</text>
+<text x="620.0" y="124.0" fill="#666666" text-anchor="end" font-size="12" font-weight="400">FPS before</text>
+<text x="690.0" y="124.0" fill="#191919" text-anchor="end" font-size="12" font-weight="600">FPS now</text>
+<line x1="190.0" x2="190.0" y1="130" y2="906" stroke="#c2c2c2"/>
+<text x="190.0" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">0×</text>
+<line x1="277.5" x2="277.5" y1="130" y2="906" stroke="#e7e7e7"/>
+<text x="277.5" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">20×</text>
+<line x1="365.0" x2="365.0" y1="130" y2="906" stroke="#e7e7e7"/>
+<text x="365.0" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">40×</text>
+<line x1="452.5" x2="452.5" y1="130" y2="906" stroke="#e7e7e7"/>
+<text x="452.5" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">60×</text>
+<line x1="540.0" x2="540.0" y1="130" y2="906" stroke="#e7e7e7"/>
+<text x="540.0" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">80×</text>
+<path d="M190,139H289.9q4.0,0 4.0,4.0V151.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,161H286.8q4.0,0 4.0,4.0V173.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,183H278.9q4.0,0 4.0,4.0V195.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,205H267.5q4.0,0 4.0,4.0V217.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,227H263.9q4.0,0 4.0,4.0V239.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,249H262.5q4.0,0 4.0,4.0V261.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,271H262.3q4.0,0 4.0,4.0V283.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,293H253.4q4.0,0 4.0,4.0V305.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,315H252.5q4.0,0 4.0,4.0V327.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,337H248.1q4.0,0 4.0,4.0V349.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,359H244.4q4.0,0 4.0,4.0V371.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,381H243.2q4.0,0 4.0,4.0V393.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,403H242.1q4.0,0 4.0,4.0V415.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,425H241.6q4.0,0 4.0,4.0V437.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,447H240.6q4.0,0 4.0,4.0V459.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,469H235.1q4.0,0 4.0,4.0V481.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,491H232.0q4.0,0 4.0,4.0V503.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,513H230.8q4.0,0 4.0,4.0V525.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,535H228.7q4.0,0 4.0,4.0V547.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,557H227.0q4.0,0 4.0,4.0V569.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,579H226.3q4.0,0 4.0,4.0V591.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,601H225.1q4.0,0 4.0,4.0V613.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,623H224.4q4.0,0 4.0,4.0V635.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,645H220.6q4.0,0 4.0,4.0V657.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,667H204.9q4.0,0 4.0,4.0V679.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,689H197.8q4.0,0 4.0,4.0V701.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,711H194.9q4.0,0 4.0,4.0V723.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,733H194.1q4.0,0 4.0,4.0V745.0q0,4.0 -4.0,4.0H190z" fill="#257de0"/>
+<path d="M190,755H192.6q2.6,0 2.6,2.6V768.4q0,2.6 -2.6,2.6H190z" fill="#257de0"/>
+<path d="M190,777H192.6q2.6,0 2.6,2.6V790.4q0,2.6 -2.6,2.6H190z" fill="#257de0"/>
+<path d="M190,799H192.6q2.6,0 2.6,2.6V812.4q0,2.6 -2.6,2.6H190z" fill="#257de0"/>
+<path d="M190,821H192.5q2.5,0 2.5,2.5V834.5q0,2.5 -2.5,2.5H190z" fill="#257de0"/>
+<path d="M190,843H192.5q2.5,0 2.5,2.5V856.5q0,2.5 -2.5,2.5H190z" fill="#257de0"/>
+<path d="M190,865H192.5q2.5,0 2.5,2.5V878.5q0,2.5 -2.5,2.5H190z" fill="#257de0"/>
+<path d="M190,887H192.5q2.5,0 2.5,2.5V900.5q0,2.5 -2.5,2.5H190z" fill="#257de0"/>
+<text x="299.9" y="151.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">24×</text>
+<text x="620.0" y="151.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,330</text>
+<text x="690.0" y="151.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">31,500</text>
+<text x="296.8" y="173.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">23×</text>
+<text x="620.0" y="173.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">300</text>
+<text x="690.0" y="173.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">6,940</text>
+<text x="288.9" y="195.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">21×</text>
+<text x="620.0" y="195.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">182</text>
+<text x="690.0" y="195.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">3,860</text>
+<text x="277.5" y="217.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">19×</text>
+<text x="620.0" y="217.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">84</text>
+<text x="690.0" y="217.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">1,570</text>
+<text x="273.9" y="239.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">18×</text>
+<text x="620.0" y="239.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">875</text>
+<text x="690.0" y="239.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">15,600</text>
+<text x="272.5" y="261.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">17×</text>
+<text x="620.0" y="261.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,270</text>
+<text x="690.0" y="261.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">22,200</text>
+<text x="272.3" y="283.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">17×</text>
+<text x="620.0" y="283.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,110</text>
+<text x="690.0" y="283.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">19,300</text>
+<text x="263.4" y="305.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">15×</text>
+<text x="620.0" y="305.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,170</text>
+<text x="690.0" y="305.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">18,100</text>
+<text x="262.5" y="327.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">15×</text>
+<text x="620.0" y="327.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,590</text>
+<text x="690.0" y="327.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">24,100</text>
+<text x="258.1" y="349.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">14×</text>
+<text x="620.0" y="349.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">392</text>
+<text x="690.0" y="349.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">5,560</text>
+<text x="254.4" y="371.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">13×</text>
+<text x="620.0" y="371.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,610</text>
+<text x="690.0" y="371.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">21,500</text>
+<text x="253.2" y="393.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">13×</text>
+<text x="620.0" y="393.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">361</text>
+<text x="690.0" y="393.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">4,720</text>
+<text x="252.1" y="415.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">13×</text>
+<text x="620.0" y="415.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">203</text>
+<text x="690.0" y="415.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">2,600</text>
+<text x="251.6" y="437.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">13×</text>
+<text x="620.0" y="437.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">265</text>
+<text x="690.0" y="437.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">3,370</text>
+<text x="250.6" y="459.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">12×</text>
+<text x="620.0" y="459.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">381</text>
+<text x="690.0" y="459.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">4,760</text>
+<text x="245.1" y="481.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">11×</text>
+<text x="620.0" y="481.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">2,520</text>
+<text x="690.0" y="481.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">28,300</text>
+<text x="242.0" y="503.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">11×</text>
+<text x="620.0" y="503.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">455</text>
+<text x="690.0" y="503.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">4,780</text>
+<text x="240.8" y="525.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">10×</text>
+<text x="620.0" y="525.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,340</text>
+<text x="690.0" y="525.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">13,700</text>
+<text x="238.7" y="547.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">9.8×</text>
+<text x="620.0" y="547.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,700</text>
+<text x="690.0" y="547.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">16,600</text>
+<text x="237.0" y="569.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">9.4×</text>
+<text x="620.0" y="569.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">138</text>
+<text x="690.0" y="569.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">1,290</text>
+<text x="236.3" y="591.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">9.2×</text>
+<text x="620.0" y="591.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">616</text>
+<text x="690.0" y="591.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">5,680</text>
+<text x="235.1" y="613.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">8.9×</text>
+<text x="620.0" y="613.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,700</text>
+<text x="690.0" y="613.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">15,200</text>
+<text x="234.4" y="635.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">8.8×</text>
+<text x="620.0" y="635.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">2,750</text>
+<text x="690.0" y="635.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">24,100</text>
+<text x="230.6" y="657.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">7.9×</text>
+<text x="620.0" y="657.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">3,390</text>
+<text x="690.0" y="657.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">26,900</text>
+<text x="214.9" y="679.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">4.3×</text>
+<text x="620.0" y="679.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">133</text>
+<text x="690.0" y="679.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">573</text>
+<text x="207.8" y="701.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">2.7×</text>
+<text x="620.0" y="701.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">1,980</text>
+<text x="690.0" y="701.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">5,340</text>
+<text x="204.9" y="723.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">2.0×</text>
+<text x="620.0" y="723.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">2,930</text>
+<text x="690.0" y="723.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">5,950</text>
+<text x="204.1" y="745.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.8×</text>
+<text x="620.0" y="745.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">6,010</text>
+<text x="690.0" y="745.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">11,100</text>
+<text x="201.3" y="767.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.2×</text>
+<text x="620.0" y="767.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">17,800</text>
+<text x="690.0" y="767.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">21,500</text>
+<text x="201.3" y="789.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.2×</text>
+<text x="620.0" y="789.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">17,800</text>
+<text x="690.0" y="789.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">21,500</text>
+<text x="201.2" y="811.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.2×</text>
+<text x="620.0" y="811.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">25,600</text>
+<text x="690.0" y="811.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">30,500</text>
+<text x="201.0" y="833.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.1×</text>
+<text x="620.0" y="833.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">28,800</text>
+<text x="690.0" y="833.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">32,800</text>
+<text x="201.0" y="855.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.1×</text>
+<text x="620.0" y="855.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">27,500</text>
+<text x="690.0" y="855.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">31,400</text>
+<text x="201.0" y="877.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.1×</text>
+<text x="620.0" y="877.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">28,100</text>
+<text x="690.0" y="877.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">31,900</text>
+<text x="201.0" y="899.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.1×</text>
+<text x="620.0" y="899.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">28,200</text>
+<text x="690.0" y="899.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">31,900</text>
+<rect x="760" y="88" width="12" height="12" rx="2" fill="#f47230"/>
+<text x="780.0" y="99.0" fill="#191919" text-anchor="start" font-size="15" font-weight="600">CPU</text>
+<text x="1190.0" y="124.0" fill="#666666" text-anchor="end" font-size="12" font-weight="400">FPS before</text>
+<text x="1260.0" y="124.0" fill="#191919" text-anchor="end" font-size="12" font-weight="600">FPS now</text>
+<line x1="760.0" x2="760.0" y1="130" y2="906" stroke="#c2c2c2"/>
+<text x="760.0" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">0×</text>
+<line x1="847.5" x2="847.5" y1="130" y2="906" stroke="#e7e7e7"/>
+<text x="847.5" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">20×</text>
+<line x1="935.0" x2="935.0" y1="130" y2="906" stroke="#e7e7e7"/>
+<text x="935.0" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">40×</text>
+<line x1="1022.5" x2="1022.5" y1="130" y2="906" stroke="#e7e7e7"/>
+<text x="1022.5" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">60×</text>
+<line x1="1110.0" x2="1110.0" y1="130" y2="906" stroke="#e7e7e7"/>
+<text x="1110.0" y="924.0" fill="#666666" text-anchor="middle" font-size="12" font-weight="400">80×</text>
+<path d="M760,139H844.0q4.0,0 4.0,4.0V151.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,161H983.2q4.0,0 4.0,4.0V173.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,183H820.8q4.0,0 4.0,4.0V195.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,205H834.9q4.0,0 4.0,4.0V217.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,227H941.5q4.0,0 4.0,4.0V239.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,249H916.2q4.0,0 4.0,4.0V261.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,271H822.6q4.0,0 4.0,4.0V283.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,293H952.8q4.0,0 4.0,4.0V305.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,315H843.8q4.0,0 4.0,4.0V327.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,337H831.6q4.0,0 4.0,4.0V349.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,359H972.1q4.0,0 4.0,4.0V371.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,381H838.6q4.0,0 4.0,4.0V393.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,403H832.9q4.0,0 4.0,4.0V415.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,425H805.3q4.0,0 4.0,4.0V437.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,447H841.8q4.0,0 4.0,4.0V459.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,469H908.0q4.0,0 4.0,4.0V481.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,491H850.2q4.0,0 4.0,4.0V503.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,513H893.4q4.0,0 4.0,4.0V525.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,535H894.9q4.0,0 4.0,4.0V547.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,557H849.1q4.0,0 4.0,4.0V569.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,579H811.0q4.0,0 4.0,4.0V591.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,601H923.4q4.0,0 4.0,4.0V613.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,623H830.4q4.0,0 4.0,4.0V635.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,645H1080.3q4.0,0 4.0,4.0V657.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,667H797.4q4.0,0 4.0,4.0V679.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,689H763.9q3.9,0 3.9,3.9V701.1q0,3.9 -3.9,3.9H760z" fill="#f47230"/>
+<path d="M760,711H765.4q4.0,0 4.0,4.0V723.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,733H763.5q3.5,0 3.5,3.5V745.5q0,3.5 -3.5,3.5H760z" fill="#f47230"/>
+<path d="M760,755H766.2q4.0,0 4.0,4.0V767.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,777H764.9q4.0,0 4.0,4.0V789.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,799H765.4q4.0,0 4.0,4.0V811.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,821H764.0q4.0,0 4.0,4.0V833.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,843H790.2q4.0,0 4.0,4.0V855.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<path d="M760,865H763.3q3.3,0 3.3,3.3V877.7q0,3.3 -3.3,3.3H760z" fill="#f47230"/>
+<path d="M760,887H777.9q4.0,0 4.0,4.0V899.0q0,4.0 -4.0,4.0H760z" fill="#f47230"/>
+<text x="854.0" y="151.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">20×</text>
+<text x="1190.0" y="151.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">716</text>
+<text x="1260.0" y="151.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">14,400</text>
+<text x="993.2" y="173.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">52×</text>
+<text x="1190.0" y="173.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">16</text>
+<text x="1260.0" y="173.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">840</text>
+<text x="830.8" y="195.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">15×</text>
+<text x="1190.0" y="195.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">16</text>
+<text x="1260.0" y="195.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">234</text>
+<text x="844.9" y="217.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">18×</text>
+<text x="1190.0" y="217.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">8.5</text>
+<text x="1260.0" y="217.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">153</text>
+<text x="951.5" y="239.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">42×</text>
+<text x="1190.0" y="239.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">81</text>
+<text x="1260.0" y="239.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">3,610</text>
+<text x="926.2" y="261.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">37×</text>
+<text x="1190.0" y="261.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">115</text>
+<text x="1260.0" y="261.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">4,200</text>
+<text x="832.6" y="283.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">15×</text>
+<text x="1190.0" y="283.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">166</text>
+<text x="1260.0" y="283.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">2,520</text>
+<text x="962.8" y="305.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">45×</text>
+<text x="1190.0" y="305.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">71</text>
+<text x="1260.0" y="305.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">3,340</text>
+<text x="853.8" y="327.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">20×</text>
+<text x="1190.0" y="327.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">120</text>
+<text x="1260.0" y="327.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">2,410</text>
+<text x="841.6" y="349.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">17×</text>
+<text x="1190.0" y="349.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">28</text>
+<text x="1260.0" y="349.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">526</text>
+<text x="982.1" y="371.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">49×</text>
+<text x="1190.0" y="371.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">71</text>
+<text x="1260.0" y="371.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">3,520</text>
+<text x="848.6" y="393.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">19×</text>
+<text x="1190.0" y="393.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">17</text>
+<text x="1260.0" y="393.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">319</text>
+<text x="842.9" y="415.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">18×</text>
+<text x="1190.0" y="415.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">7.9</text>
+<text x="1260.0" y="415.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">138</text>
+<text x="815.3" y="437.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">11×</text>
+<text x="1190.0" y="437.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">28</text>
+<text x="1260.0" y="437.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">317</text>
+<text x="851.8" y="459.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">20×</text>
+<text x="1190.0" y="459.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">15</text>
+<text x="1260.0" y="459.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">285</text>
+<text x="918.0" y="481.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">35×</text>
+<text x="1190.0" y="481.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">169</text>
+<text x="1260.0" y="481.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">5,870</text>
+<text x="860.2" y="503.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">22×</text>
+<text x="1190.0" y="503.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">12</text>
+<text x="1260.0" y="503.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">258</text>
+<text x="903.4" y="525.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">31×</text>
+<text x="1190.0" y="525.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">72</text>
+<text x="1260.0" y="525.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">2,310</text>
+<text x="904.9" y="547.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">32×</text>
+<text x="1190.0" y="547.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">126</text>
+<text x="1260.0" y="547.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">4,010</text>
+<text x="859.1" y="569.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">21×</text>
+<text x="1190.0" y="569.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">3.2</text>
+<text x="1260.0" y="569.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">69</text>
+<text x="821.0" y="591.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">13×</text>
+<text x="1190.0" y="591.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">41</text>
+<text x="1260.0" y="591.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">551</text>
+<text x="933.4" y="613.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">38×</text>
+<text x="1190.0" y="613.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">19</text>
+<text x="1260.0" y="613.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">737</text>
+<text x="840.4" y="635.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">17×</text>
+<text x="1190.0" y="635.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">381</text>
+<text x="1260.0" y="635.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">7,380</text>
+<text x="1090.3" y="657.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">74×</text>
+<text x="1190.0" y="657.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">131</text>
+<text x="1260.0" y="657.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">9,690</text>
+<text x="807.4" y="679.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">9.5×</text>
+<text x="1190.0" y="679.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">5.4</text>
+<text x="1260.0" y="679.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">51</text>
+<text x="773.8" y="701.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.8×</text>
+<text x="1190.0" y="701.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">230</text>
+<text x="1260.0" y="701.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">412</text>
+<text x="775.4" y="723.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">2.1×</text>
+<text x="1190.0" y="723.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">272</text>
+<text x="1260.0" y="723.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">594</text>
+<text x="772.9" y="745.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.6×</text>
+<text x="1190.0" y="745.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">499</text>
+<text x="1260.0" y="745.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">801</text>
+<text x="776.2" y="767.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">2.3×</text>
+<text x="1190.0" y="767.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">4,370</text>
+<text x="1260.0" y="767.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">10,700</text>
+<text x="774.9" y="789.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">2.0×</text>
+<text x="1190.0" y="789.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">4,210</text>
+<text x="1260.0" y="789.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">8,600</text>
+<text x="775.4" y="811.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">2.2×</text>
+<text x="1190.0" y="811.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">3,320</text>
+<text x="1260.0" y="811.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">7,160</text>
+<text x="773.9" y="833.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.8×</text>
+<text x="1190.0" y="833.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">25,600</text>
+<text x="1260.0" y="833.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">46,200</text>
+<text x="800.2" y="855.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">7.8×</text>
+<text x="1190.0" y="855.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">3,650</text>
+<text x="1260.0" y="855.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">28,500</text>
+<text x="772.7" y="877.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">1.5×</text>
+<text x="1190.0" y="877.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">26,500</text>
+<text x="1260.0" y="877.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">40,500</text>
+<text x="787.9" y="899.5" fill="#191919" text-anchor="start" font-size="12" font-weight="400">5.0×</text>
+<text x="1190.0" y="899.5" fill="#666666" text-anchor="end" font-size="12" font-weight="400">7,800</text>
+<text x="1260.0" y="899.5" fill="#191919" text-anchor="end" font-size="12" font-weight="600">40,100</text>
+<text x="180.0" y="151.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">XPSNR ¹</text>
+<text x="180.0" y="173.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">NLPD</text>
+<text x="180.0" y="195.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">ColorVideoVDP</text>
+<text x="180.0" y="217.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">IW-SSIM</text>
+<text x="180.0" y="239.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">SR-SIMc</text>
+<text x="180.0" y="261.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">ADM-like</text>
+<text x="180.0" y="283.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">MS-GMSD</text>
+<text x="180.0" y="305.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">DSS</text>
+<text x="180.0" y="327.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">PSNR-HVS-M</text>
+<text x="180.0" y="349.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">FSIMc</text>
+<text x="180.0" y="371.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">HaarPSI</text>
+<text x="180.0" y="393.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">SSIMULACRA 2</text>
+<text x="180.0" y="415.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">ColorVideoVDP clip ¹</text>
+<text x="180.0" y="437.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">VIFp</text>
+<text x="180.0" y="459.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">S-CIELAB</text>
+<text x="180.0" y="481.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">PSNR-HVS</text>
+<text x="180.0" y="503.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">FLIP</text>
+<text x="180.0" y="525.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">VSI</text>
+<text x="180.0" y="547.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">SR-SIM</text>
+<text x="180.0" y="569.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">Butteraugli</text>
+<text x="180.0" y="591.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">FSIM</text>
+<text x="180.0" y="613.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">CIEDE2000</text>
+<text x="180.0" y="635.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">CAMBI ¹</text>
+<text x="180.0" y="657.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">MDSI</text>
+<text x="180.0" y="679.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">LPIPS</text>
+<text x="180.0" y="701.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">VMAF ¹</text>
+<text x="180.0" y="723.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">MS-SSIM</text>
+<text x="180.0" y="745.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">SSIM</text>
+<text x="180.0" y="767.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">GMSD</text>
+<text x="180.0" y="789.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">GMS</text>
+<text x="180.0" y="811.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">Charbonnier</text>
+<text x="180.0" y="833.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">MSE</text>
+<text x="180.0" y="855.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">Huber</text>
+<text x="180.0" y="877.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">PSNR</text>
+<text x="180.0" y="899.5" fill="#191919" text-anchor="end" font-size="13" font-weight="400">L1</text>
+<text x="24.0" y="962.0" fill="#666666" text-anchor="start" font-size="12" font-weight="400">Sorted by CUDA speedup. FPS: frames scored per second, already decoded and in memory. ¹ 8 frames per call; all others one RGB pair per call. VMAF, CAMBI and XPSNR: luma only.</text>
+</svg>

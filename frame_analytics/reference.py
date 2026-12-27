@@ -307,8 +307,7 @@ def gmsd_reference(
 ) -> float:
     """Gradient magnitude similarity deviation (Xue et al. 2014). Lower = better.
 
-    Two deliberate deviations from the released MATLAB, both documented in the
-    package README:
+    Two deliberate deviations from the released MATLAB:
 
     * the 2x downsample is a clean non-overlapping 2x2 mean (``avg_pool2d``)
       rather than MATLAB's ``conv2(...,'same')`` + odd-index subsample, which
