@@ -242,9 +242,11 @@ def _plan(code: int, shape: tuple, strides: tuple, device, luma, L: float, downs
             _sr_gauss(device, torch.float32))
     if device.type == "cuda":
         r1 = _iqa_native.raw("cuda", "srsim_radix", "iii")
-        return _iqa_fft.Plan("srsim", "i iiii lll iiii p ddd p pp",
+        return _iqa_fft.Plan("srsim", "i iiii lll iiii p ddd p pppp",
                              args + (_iqa_fft.roots(hs, device, r1(hs, ws, 0)),
-                                     _iqa_fft.roots(ws, device, r1(hs, ws, 1))))
+                                     _iqa_fft.roots(ws, device, r1(hs, ws, 1)),
+                                     _iqa_fft.roots(hs, device, dtype=torch.float64),
+                                     _iqa_fft.roots(ws, device, dtype=torch.float64)))
     return _iqa_fft.Plan("srsim", "i iiii lll iiii p ddd p", args)
 
 
