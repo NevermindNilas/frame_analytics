@@ -9,7 +9,7 @@ after the calls and did not hold before the first: scratch the kernels keep
 between calls, the libraries' own pages, and torch.compile where it is used.
 
     python bench/perf10x.py --device cuda --metrics nlpd,vifp
-    python bench/perf10x.py --ref ~/.cache/fa10x/base --device cpu --metrics all
+    python bench/perf10x.py --ref ../frame_analytics-0.10 --device cpu --metrics all
 
 Wrap CUDA runs in the shared GPU lock and CPU timings in the CPU bench lock.
 """
@@ -172,7 +172,7 @@ class Arm:
         env["PYTHONPATH"] = str(tree)
         # one library cache per tree: in a shared one each arm rebuilds the
         # other's libraries on every run
-        own = env.get("FA_BUILD_DIR") or str(Path.home() / ".cache/fa10x/build")
+        own = env.get("FA_BUILD_DIR") or str(Path.home() / ".cache/frame_analytics_bench/build")
         env["FA_BUILD_DIR"] = (env.get("FA_REF_BUILD_DIR") or own + "-ref") if ref else own
         self.p = subprocess.Popen(
             [sys.executable, str(HERE), "--worker", str(tree), *map(str, cfg)],

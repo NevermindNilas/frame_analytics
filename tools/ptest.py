@@ -20,7 +20,7 @@ if "-j" in args:
 args = args or ["tests"]
 t0 = time.time()
 env = dict(os.environ)
-env.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.expanduser("~/.cache/fa10x/inductor"))
+env.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.expanduser("~/.cache/frame_analytics_bench/inductor"))
 threads = str(max(1, (os.cpu_count() or 1) // n))
 for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     env[k] = threads
