@@ -11,7 +11,8 @@ cudaMemcpyHostToDevice in hipMemcpyHtoDAsync (src/HIP/util/preprocessor.hpp).
 
 With many threads Python holds vship's SSIMULACRA 2 back (800 against 1,190 frames a
 second at 1080p): for its best throughput run its own test/speedtest.cpp with -g 8
-to 16. With one thread the two agree. The ColorVideoVDP clip is one ordered stream.
+to 16. With one thread the two agree. The ColorVideoVDP clip is one ordered stream;
+that test passes 0 fps, which scores single images, so set 24 there.
 """
 import ctypes as C, statistics as st, sys, threading, time
 import torch

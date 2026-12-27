@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="716" viewBox="0 0 1240 716" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="1240" height="716" fill="#fcfcfb"/>
+<text x="32.0" y="42.0" font-size="22" fill="#0b0b0b" font-weight="600" text-anchor="start">frame_analytics 0.11 against vship: faster, less VRAM, more RAM</text>
+<text x="32.0" y="66.0" font-size="14" fill="#52514e" font-weight="400" text-anchor="start">The three metrics both have, on an RTX 3090. Bold marks the better one.</text>
+<rect x="32" y="86" width="12" height="12" rx="2" fill="#2a78d6"/>
+<text x="50.0" y="97.0" font-size="14" fill="#0b0b0b" font-weight="400" text-anchor="start">frame_analytics 0.11</text>
+<rect x="222" y="86" width="12" height="12" rx="2" fill="#eb6834"/>
+<text x="240.0" y="97.0" font-size="14" fill="#0b0b0b" font-weight="400" text-anchor="start">vship 5.1.2</text>
+<text x="178.0" y="136.0" font-size="16" fill="#0b0b0b" font-weight="600" text-anchor="start">Speed</text>
+<text x="178.0" y="155.0" font-size="12" fill="#52514e" font-weight="400" text-anchor="start">frames per second, higher is better</text>
+<text x="32.0" y="190.0" font-size="16" fill="#0b0b0b" font-weight="600" text-anchor="start">1080p</text>
+<text x="166.0" y="226.0" font-size="14" fill="#0b0b0b" font-weight="400" text-anchor="end">SSIMULACRA 2</text>
+<path d="M178,200h216.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-216.0z" fill="#2a78d6"/>
+<text x="405.0" y="215.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">1,920 fps</text>
+<path d="M178,222h132.2a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-132.2z" fill="#eb6834"/>
+<text x="321.2" y="237.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">1,190 fps</text>
+<text x="166.0" y="292.0" font-size="14" fill="#0b0b0b" font-weight="400" text-anchor="end">Butteraugli</text>
+<path d="M178,266h152.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-152.0z" fill="#2a78d6"/>
+<text x="341.0" y="281.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">1,360 fps</text>
+<path d="M178,288h17.7a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-17.7z" fill="#eb6834"/>
+<text x="206.7" y="303.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">189 fps</text>
+<text x="166.0" y="358.0" font-size="14" fill="#0b0b0b" font-weight="400" text-anchor="end">ColorVideoVDP clip</text>
+<path d="M178,332h96.3a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-96.3z" fill="#2a78d6"/>
+<text x="285.3" y="347.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">874 fps</text>
+<path d="M178,354h31.4a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-31.4z" fill="#eb6834"/>
+<text x="220.4" y="369.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">309 fps</text>
+<line x1="178" x2="178" y1="194" y2="380" stroke="#c3c2b7"/>
+<text x="32.0" y="430.0" font-size="16" fill="#0b0b0b" font-weight="600" text-anchor="start">4K</text>
+<text x="166.0" y="466.0" font-size="14" fill="#0b0b0b" font-weight="400" text-anchor="end">SSIMULACRA 2</text>
+<path d="M178,440h216.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-216.0z" fill="#2a78d6"/>
+<text x="405.0" y="455.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">482 fps</text>
+<path d="M178,462h105.1a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-105.1z" fill="#eb6834"/>
+<text x="294.1" y="477.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">239 fps</text>
+<text x="166.0" y="532.0" font-size="14" fill="#0b0b0b" font-weight="400" text-anchor="end">Butteraugli</text>
+<path d="M178,506h158.5a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-158.5z" fill="#2a78d6"/>
+<text x="347.5" y="521.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">356 fps</text>
+<path d="M178,528h16.5a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-16.5z" fill="#eb6834"/>
+<text x="205.5" y="543.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">45 fps</text>
+<text x="166.0" y="598.0" font-size="14" fill="#0b0b0b" font-weight="400" text-anchor="end">ColorVideoVDP clip</text>
+<path d="M178,572h107.4a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-107.4z" fill="#2a78d6"/>
+<text x="296.4" y="587.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">244 fps</text>
+<path d="M178,594h18.8a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-18.8z" fill="#eb6834"/>
+<text x="207.8" y="609.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">50 fps</text>
+<line x1="178" x2="178" y1="434" y2="620" stroke="#c3c2b7"/>
+<text x="534.0" y="136.0" font-size="16" fill="#0b0b0b" font-weight="600" text-anchor="start">VRAM</text>
+<text x="534.0" y="155.0" font-size="12" fill="#52514e" font-weight="400" text-anchor="start">whole process, lower is better</text>
+<path d="M534,200h42.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-42.0z" fill="#2a78d6"/>
+<text x="587.0" y="215.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">336 MiB</text>
+<path d="M534,222h216.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-216.0z" fill="#eb6834"/>
+<text x="761.0" y="237.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">1,610 MiB</text>
+<path d="M534,266h72.3a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-72.3z" fill="#2a78d6"/>
+<text x="617.3" y="281.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">558 MiB</text>
+<path d="M534,288h141.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-141.0z" fill="#eb6834"/>
+<text x="686.0" y="303.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">1,060 MiB</text>
+<path d="M534,332h67.4a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-67.4z" fill="#2a78d6"/>
+<text x="612.4" y="347.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">522 MiB</text>
+<path d="M534,354h108.2a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-108.2z" fill="#eb6834"/>
+<text x="653.2" y="369.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">820 MiB</text>
+<line x1="534" x2="534" y1="194" y2="380" stroke="#c3c2b7"/>
+<path d="M534,440h20.9a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-20.9z" fill="#2a78d6"/>
+<text x="565.9" y="455.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">504 MiB</text>
+<path d="M534,462h144.9a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-144.9z" fill="#eb6834"/>
+<text x="689.9" y="477.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">3,010 MiB</text>
+<path d="M534,506h46.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-46.0z" fill="#2a78d6"/>
+<text x="591.0" y="521.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">1,010 MiB</text>
+<path d="M534,528h216.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-216.0z" fill="#eb6834"/>
+<text x="761.0" y="543.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">4,450 MiB</text>
+<path d="M534,572h39.4a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-39.4z" fill="#2a78d6"/>
+<text x="584.4" y="587.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">878 MiB</text>
+<path d="M534,594h131.6a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-131.6z" fill="#eb6834"/>
+<text x="676.6" y="609.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">2,740 MiB</text>
+<line x1="534" x2="534" y1="434" y2="620" stroke="#c3c2b7"/>
+<text x="890.0" y="136.0" font-size="16" fill="#0b0b0b" font-weight="600" text-anchor="start">RAM</text>
+<text x="890.0" y="155.0" font-size="12" fill="#52514e" font-weight="400" text-anchor="start">whole process, lower is better</text>
+<path d="M890,200h182.4a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-182.4z" fill="#2a78d6"/>
+<text x="1083.4" y="215.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">904 MiB</text>
+<path d="M890,222h46.5a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-46.5z" fill="#eb6834"/>
+<text x="947.5" y="237.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">245 MiB</text>
+<path d="M890,266h182.8a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-182.8z" fill="#2a78d6"/>
+<text x="1083.8" y="281.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">906 MiB</text>
+<path d="M890,288h46.7a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-46.7z" fill="#eb6834"/>
+<text x="947.7" y="303.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">246 MiB</text>
+<path d="M890,332h216.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-216.0z" fill="#2a78d6"/>
+<text x="1117.0" y="347.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">1,070 MiB</text>
+<path d="M890,354h46.7a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-46.7z" fill="#eb6834"/>
+<text x="947.7" y="369.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">246 MiB</text>
+<line x1="890" x2="890" y1="194" y2="380" stroke="#c3c2b7"/>
+<path d="M890,440h170.6a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-170.6z" fill="#2a78d6"/>
+<text x="1071.6" y="455.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">972 MiB</text>
+<path d="M890,462h46.5a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-46.5z" fill="#eb6834"/>
+<text x="947.5" y="477.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">281 MiB</text>
+<path d="M890,506h170.2a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-170.2z" fill="#2a78d6"/>
+<text x="1071.2" y="521.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">970 MiB</text>
+<path d="M890,528h46.6a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-46.6z" fill="#eb6834"/>
+<text x="947.6" y="543.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">282 MiB</text>
+<path d="M890,572h216.0a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-216.0z" fill="#2a78d6"/>
+<text x="1117.0" y="587.0" font-size="13" fill="#0b0b0b" font-weight="400" text-anchor="start">1,220 MiB</text>
+<path d="M890,594h46.1a4,4 0 0 1 4,4v12a4,4 0 0 1 -4,4h-46.1z" fill="#eb6834"/>
+<text x="947.1" y="609.0" font-size="13" fill="#0b0b0b" font-weight="600" text-anchor="start">279 MiB</text>
+<line x1="890" x2="890" y1="434" y2="620" stroke="#c3c2b7"/>
+<text x="32.0" y="666.0" font-size="12" fill="#52514e" font-weight="400" text-anchor="start">uint8 RGB frames in host memory, upload included, each library at the thread count that suits it best. Every panel has its own scale.</text>
+<text x="32.0" y="684.0" font-size="12" fill="#52514e" font-weight="400" text-anchor="start">About 875 MiB of our RAM is Python and PyTorch, before anything is scored; vship was run from a small C++ program, its own speed test.</text>
+</svg>

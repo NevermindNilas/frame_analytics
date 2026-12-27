@@ -96,11 +96,12 @@ C++ speed test:
 |---|---:|---:|---:|---:|---:|---:|
 | SSIMULACRA 2 | **1,920** | 1,190 | 1.6× | **482** | 239 | 2.0× |
 | Butteraugli | **1,360** | 189 | 7.2× | **356** | 45 | 7.9× |
-| ColorVideoVDP, clip | **874** | 337 | 2.6× | **244** | 53 | 4.6× |
+| ColorVideoVDP, clip | **874** | 309 | 2.8× | **244** | 50 | 4.9× |
 
 With one caller each and the frames already on the GPU, as a decoder or a model leaves
-them, the lead is 4–10×. One caller of vship takes 2 to 4.5 times our GPU memory. vship
-also runs on AMD and Intel GPUs, which we don't. `bench/bench_vship.py` has the
+them, the lead is 4–10×. At these speeds vship's process takes 1.6 to 6 times our VRAM,
+and ours takes 3.7 to 4.4 times its RAM: 0.9–1.2 GiB, most of it PyTorch. vship also
+runs on AMD and Intel GPUs, which we don't. `bench/bench_vship.py` has the
 comparison.
 
 ## Every metric
