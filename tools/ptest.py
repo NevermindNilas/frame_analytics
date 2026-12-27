@@ -9,7 +9,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 args = sys.argv[1:]
 n = 6
@@ -32,10 +34,14 @@ if not ids:
     sys.exit(2)
 opts = [a for a in args if a.startswith("-") and a not in ("-k", "-m")]
 shards = [ids[i::n] for i in range(n) if ids[i::n]]
+tmp = tempfile.TemporaryDirectory()        # the ids go through files: Windows limits a command line
+lists = [Path(tmp.name) / f"{i}.txt" for i in range(len(shards))]
+for f, s in zip(lists, shards):
+    f.write_text("\n".join(s), encoding="utf-8")
 procs = [subprocess.Popen([sys.executable, "-m", "pytest", "-q", "--no-header", "-p",
-                           "no:cacheprovider", *opts, *s],
+                           "no:cacheprovider", *opts, f"@{f}"],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-         for s in shards]
+         for f in lists]
 tot: dict = {}
 bad = bool(col.returncode)
 for p in procs:
@@ -46,7 +52,7 @@ for p in procs:
     if p.returncode:
         bad = True
         k = out.find("= FAILURES")
-        print(out[k if k >= 0 else 0:][-5000:])
+        print(out[k if k >= 0 else 0:][-12000:])
 ran = sum(tot.values())
 print(f"{', '.join(f'{v} {k}' for k, v in tot.items())} of {len(ids)} collected, "
       f"{len(shards)} shards x {threads} threads, {time.time() - t0:.0f}s")

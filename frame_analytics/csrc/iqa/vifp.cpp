@@ -147,7 +147,7 @@ void strip(const T* px, const T* py, int64_t stride, int H, int W, int c0, int c
   float* dring = mom + 5 * SW;
   const vertical_fn* vt = vertical_table<KW>(std::make_index_sequence<KW>());
   const auto tap = [](int j) { return vf(vif_tap<KW>(j)); };
-  const auto dtap = [](int j) { return vf(vif_tap<KD>(j)); };
+  const auto dtap = [&](int j) { return vf(vif_tap<KD>(j)); };   // [&]: MSVC wants KD captured
 
   const int cols = std::min(c1, W - HALO) - c0;      // moment positions; may be <= 0
   const int dcols = nx ? std::min((c1 + 1) / 2, Wn) - c0 / 2 : 0;
