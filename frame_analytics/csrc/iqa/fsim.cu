@@ -25,6 +25,7 @@ constexpr float COS_PI_LAMBDA = 0.99556196460308f;
 // Which values of a map the bracket of its median comes from: `across` in every
 // row, `step` apart. n: how many, 0 if the map is small.
 struct Sample { int step, across, n; };
+struct Noise { double k[NO]; };              // threshold = k * sqrt(median)
 
 struct Dims {
   int pairs, h, w, hw;       // hw = w / 2 + 1 stored frequencies per row
@@ -321,8 +322,7 @@ __device__ __forceinline__ void bracket_task(const float* __restrict__ sample, i
 // counters: ticket, brackets done; zero before
 __global__ void __launch_bounds__(SEL_T, 4)
 select_kernel(const float* __restrict__ fine, const float* __restrict__ sample, int sampled, Dims d,
-              const double4 noise, int* counters,
-              Bracket* br, float* __restrict__ lists, float* __restrict__ thresh) {
+              Noise noise, int* counters, Bracket* br, float* __restrict__ lists, float* __restrict__ thresh) {
   __shared__ Digits dig;
   __shared__ int count, first, flag;
   const int tid = threadIdx.x, n = static_cast<int>(d.px()), maps = 2 * d.pairs * NO;
@@ -393,9 +393,8 @@ select_kernel(const float* __restrict__ fine, const float* __restrict__ sample, 
   }
   if (tid == 0) {
     if (k2 == k1) mid.y = mid.x;
-    const int o = map % NO;
-    const double k = o == 0 ? noise.x : o == 1 ? noise.y : o == 2 ? noise.z : noise.w;
-    thresh[map] = static_cast<float>(k * sqrt(0.5 * (static_cast<double>(mid.x) + static_cast<double>(mid.y))));
+    const double median = 0.5 * (static_cast<double>(mid.x) + static_cast<double>(mid.y));
+    thresh[map] = static_cast<float>(noise.k[map % NO] * sqrt(median));
   }
 }
 
@@ -602,8 +601,7 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
   Bracket* br = reinterpret_cast<Bracket*>(base + o_br);
   const int64_t parts = div_up(static_cast<int>(px), SEL_T * SEL_G);
   select_kernel<<<(1 + parts) * I * NO, SEL_T, 0, st>>>(
-      fp(o_fine), fp(o_sample), sm.n, d, make_double4(noise[0], noise[1], noise[2], noise[3]), zero + N, br,
-      fp(o_list), fp(o_thr));
+      fp(o_fine), fp(o_sample), sm.n, d, Noise{{noise[0], noise[1], noise[2], noise[3]}}, zero + N, br, fp(o_list), fp(o_thr));
   FA_LAUNCH_CHECK();
   float* part = fp(o_part);
   if (chroma)

@@ -84,7 +84,7 @@ def test_identity_and_flat(calls, device, fn):
 
 # The noise threshold needs exact medians: ties, few distinct values, and maps
 # whose values lie far apart must not mislead the selection.
-@pytest.mark.parametrize("kind", ["two_level", "one_dot", "half_flat"])
+@pytest.mark.parametrize("kind", ["two_level", "one_dot", "half_flat", "aliased"])
 def test_medians(calls, device, kind):
     g = torch.Generator().manual_seed(3)
     x = torch.zeros(1, 1, 200, 190)
@@ -92,6 +92,9 @@ def test_medians(calls, device, kind):
         x[..., ::2, :] = 1.0
     elif kind == "one_dot":
         x[..., 100, 95] = 1.0
+    elif kind == "aliased":            # along the lines the CUDA kernel samples: its bracket misses
+        at = (torch.arange(190) - 7 * torch.arange(200).view(-1, 1)) % 5
+        x[0, 0] = torch.tensor([0.0, 1.0, 0.1, 0.0, 0.6])[at] * torch.linspace(0, 1, 200).view(-1, 1) ** 2
     else:
         x[..., :120] = torch.rand((200, 120), generator=g)
     y = (x + 0.02 * torch.rand(x.shape, generator=g)).clamp(0, 1)
