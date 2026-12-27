@@ -32,7 +32,9 @@ a CPU-only platform wheel -- the only option on macOS.
 
 import importlib.util
 import os
+import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 from setuptools import Distribution, setup
@@ -64,6 +66,36 @@ def _truthy(name: str) -> bool:
 BUILD_EXT = _truthy("FA_BUILD_EXT")
 
 
+# Every compiler call below is independent of the others, so they run at the
+# same time: one after another, a released wheel spent minutes on one core.
+_pool = ThreadPoolExecutor(max(1, os.cpu_count() or 1))
+_compiles: list = []
+
+
+def _compile(cabi, cmd) -> None:
+    """Start one compiler call; `_finish_compiles` reports how it went."""
+    if any(str(c).startswith("-gencode") for c in cmd):
+        # nvcc builds one architecture after the other unless told otherwise
+        cmd = [cmd[0], "--threads", str(os.cpu_count() or 1)] + cmd[1:]
+    _compiles.append(_pool.submit(cabi._run_build, cmd, LIBDIR))
+
+
+def _finish_compiles() -> None:
+    """Wait for every started compile, then raise the first error, if any."""
+    wait(_compiles)
+    for job in _compiles:
+        job.result()
+    _compiles.clear()
+
+
+def _objdir(stem: str) -> Path:
+    # cl names the .obj after the source, and the baseline and AVX2 builds
+    # share one: side by side, each needs a directory of its own
+    path = LIBDIR / "obj" / stem
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def _build_libraries() -> None:
     cabi = _load_cabi()
     cabi.ensure_host_compiler()
@@ -84,9 +116,9 @@ def _build_libraries() -> None:
 
     for stem, avx2 in targets:
         out = LIBDIR / cabi.library_filename(stem)
-        cmd = cabi.cpu_compile_command(CSRC / "fa_cpu.cpp", out, avx2, LIBDIR)
+        cmd = cabi.cpu_compile_command(CSRC / "fa_cpu.cpp", out, avx2, _objdir(stem))
         print(f"building {out.name}", flush=True)
-        cabi._run_build(cmd, LIBDIR)
+        _compile(cabi, cmd)
 
     if sys.platform == "darwin" or _truthy("FA_SKIP_CUDA"):
         return
@@ -99,13 +131,7 @@ def _build_libraries() -> None:
         )
     cmd = cabi.cuda_compile_command(CSRC / "fa_cuda.cu", out, archs)
     print(f"building {out.name}", flush=True)
-    cabi._run_build(cmd, LIBDIR)
-
-    # cl leaves .obj/.lib/.exp next to the dll; nothing but the dll belongs in
-    # the wheel
-    for junk in list(LIBDIR.glob("*.obj")) + list(LIBDIR.glob("*.exp")) + \
-            list(LIBDIR.glob("*.lib")):
-        junk.unlink()
+    _compile(cabi, cmd)
 
 
 class build_py(_build_py):
@@ -176,17 +202,20 @@ def _build_libraries() -> None:  # noqa: F811 -- extends the definition above
         targets.append(("fa_video_cpu_avx2", True))
     for stem, avx2 in targets:
         out = LIBDIR / cabi.library_filename(stem)
-        cmd = cabi.cpu_compile_command(CSRC / "fa_video_cpu.cpp", out, avx2, LIBDIR)
+        cmd = cabi.cpu_compile_command(CSRC / "fa_video_cpu.cpp", out, avx2, _objdir(stem))
         cmd = ["-ffp-contract=off" if c == "-ffast-math" else c for c in cmd]
         cmd = ["/fp:precise" if c == "/fp:fast" else c for c in cmd]
         print(f"building {out.name}", flush=True)
-        cabi._run_build(cmd, LIBDIR)
+        _compile(cabi, cmd)
     if sys.platform != "darwin" and not _truthy("FA_SKIP_CUDA"):
         out = LIBDIR / cabi.library_filename("fa_video_cuda")
         cmd = cabi.cuda_compile_command(CSRC / "fa_video_cuda.cu", out, cabi.cuda_arch_flags())
         cmd = [cmd[0], "-fmad=false"] + cmd[1:]
         print(f"building {out.name}", flush=True)
-        cabi._run_build(cmd, LIBDIR)
+        _compile(cabi, cmd)
+    _finish_compiles()
+    # cl leaves .obj/.lib/.exp behind; nothing but the dll belongs in the wheel
+    shutil.rmtree(LIBDIR / "obj", ignore_errors=True)
     for junk in list(LIBDIR.glob("*.obj")) + list(LIBDIR.glob("*.exp")) + \
             list(LIBDIR.glob("*.lib")):
         junk.unlink()
