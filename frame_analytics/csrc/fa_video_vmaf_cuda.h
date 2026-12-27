@@ -35,6 +35,7 @@
 #include "fa_abi.h"
 
 #include <cuda_runtime.h>
+#include <math.h>
 #include <stdint.h>
 
 #include <algorithm>
@@ -1757,6 +1758,74 @@ FA_API int fav_cuda_vmaf(const void* ref, const void* dist, int dtype, int n, in
   }
   const cudaError_t e = cudaGetLastError();
   return e == cudaSuccess ? FA_OK : -(int)e;
+}
+
+// The features from the sums fav_cuda_vmaf left (copied to the host): 11 rows of n doubles, adm2,
+// adm_scale0..3, motion, motion2, vif_scale0..3, of which only those `flags` asks for are written.
+// As libvmaf's compute_adm / compute_motion / compute_vif: float sums, the C library's powf.
+// first: frame 0 begins a clip and has no motion.
+FA_API void fav_cuda_vmaf_finish(const double* raw, int n, int h, int w, int flags, int first,
+                                 double* out) {
+  const float third = (float)(1.0 / 3.0);
+  float noise[4];
+  for (int l = 0, lh = h, lw = w; l < 4; l++) {
+    lh = (lh + 1) / 2;
+    lw = (lw + 1) / 2;
+    const double area = (double)(lw - 2 * vmc::adm_border(lw)) * (lh - 2 * vmc::adm_border(lh));
+    noise[l] = powf((float)(area * 0.03125), third);
+  }
+  const double limit = 1e-10 * ((double)w * h) / (1920.0 * 1080.0);
+  for (int f = 0; f < n; f++) {
+    const double* p = raw + (size_t)f * vmc::kOut;
+    double* o = out + f;
+    if (flags & 2) {
+      double num = 0.0, den = 0.0;
+      for (int l = 0; l < 4; l++) {
+        float q[6];
+        for (int k = 0; k < 6; k++) q[k] = powf((float)p[8 + 6 * l + k], third) + noise[l];
+        const float a = q[0] + q[1], b = q[3] + q[4];
+        const double nu = (double)(a + q[2]), de = (double)(b + q[5]);
+        num += nu;
+        den += de;
+        o[(size_t)(1 + l) * n] = nu / de;
+      }
+      if (num < limit) num = 0.0;
+      if (den < limit) den = 0.0;
+      o[0] = den == 0.0 ? 1.0 : num / den;
+    }
+    if (flags & 4)
+      o[(size_t)5 * n] = first && !f ? 0.0 : (double)((float)p[32] / (float)((double)w * h));
+    if (flags & 1)
+      for (int s = 0; s < 4; s++)
+        o[(size_t)(7 + s) * n] = (double)(float)p[2 * s] / (double)(float)p[2 * s + 1];
+  }
+  if (flags & 4) {
+    const double* m = out + (size_t)5 * n;
+    for (int f = 0; f < n; f++) {
+      double v = m[f];
+      if (f + 1 < n && !(v <= m[f + 1]) && v == v) v = m[f + 1];  // a NaN stays one
+      out[(size_t)6 * n + f] = v;
+    }
+  }
+}
+
+// libsvm's svm_predict for an RBF nu-SVR, per column of x: feature i is slope[i] * x[row[i]] +
+// icpt[i]; sv (nsv, nf)
+FA_API void fav_cuda_vmaf_svr(const double* x, int n, const int* row, const double* slope,
+                              const double* icpt, int nf, const double* sv, const double* coef,
+                              int nsv, double gamma, double rho, double* out) {
+  for (int f = 0; f < n; f++) {
+    double sum = 0.0;
+    for (int s = 0; s < nsv; s++) {
+      double q = 0.0;
+      for (int i = 0; i < nf; i++) {
+        const double d = slope[i] * x[(size_t)row[i] * n + f] + icpt[i] - sv[(size_t)s * nf + i];
+        q += d * d;
+      }
+      sum += coef[s] * exp(-gamma * q);
+    }
+    out[f] = sum - rho;
+  }
 }
 
 }  // extern "C"

@@ -227,3 +227,40 @@ def test_neighbours_of_mixed_dtypes(dev):
         f = vm._score_with_neighbours(r[1:2], q[1:2], r[:1], r[2:3], **kw)
         assert float(f["motion"]) == float(whole["motion"][1])
         assert float(f["motion2"]) == float(whole["motion2"][1])
+
+
+@needs_cuda
+@pytest.mark.parametrize("parts", [("adm", "motion", "vif"), ("adm",), ("motion",), ("vif",)])
+def test_native_finish_is_the_portable_one(parts):
+    rng = np.random.default_rng(5)
+    n, h, w = 9, 133, 210
+    raw = np.exp(rng.uniform(-12, 16, (n, 33)))
+    raw[2, 8:32] = 0.0                      # ADM below its limit
+    raw[4, 8:14] = np.nan
+    raw[5, 32] = np.nan
+    raw[6, :8] = 0.0
+    want = np.zeros((11, n))
+    if "adm" in parts:
+        adm2, scales = vm._adm_finish(raw[:, 8:32].reshape(n, 4, 6), h, w)
+        want[0], want[1:5] = adm2, scales.T
+    if "motion" in parts:
+        m = vm._sad_finish(raw[:, 32], h, w)
+        m[0] = 0.0
+        want[5], want[6] = m, vm._motion2(m)
+    if "vif" in parts:
+        want[7:] = vm._vif_finish(raw[:, :8].reshape(n, 4, 2)).T
+    got = vn.vmaf_finish(torch.from_numpy(raw), n, h, w, [p in parts for p in vm._ROWS], True)
+    np.testing.assert_array_equal(got.numpy(), want)
+
+
+@needs_cuda
+@pytest.mark.parametrize("name", fa.available_vmaf_models())
+def test_native_svm(name):
+    m = vm.load_vmaf_model(name)
+    table = torch.rand((11, 40), dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+    feats = dict(zip(vm.VMAF_FEATURE_NAMES, table))
+    for kw in ({}, dict(enable_transform=True), dict(disable_clip=True)):
+        a, b = m._predict_table(table, torch.device("cuda"), **kw), m.predict(feats, **kw)
+        torch.testing.assert_close(a, b, rtol=0, atol=1e-10)
+    # what the CPU's frames get: the very same as from the dict
+    assert torch.equal(m._predict_table(table, torch.device("cpu")), m.predict(feats))
