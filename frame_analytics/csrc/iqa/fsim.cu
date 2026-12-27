@@ -64,44 +64,58 @@ __global__ void spectra_kernel(const float* __restrict__ planes, int P, Dims d, 
 // Filter tables cover the quarter plane |fy|, |fx| (|fy| fastest): radial has
 // one value per scale, spread one per direction k * 45 degrees, from which
 // every orientation of every quadrant is a relabelling.
-// L: 8 lines (both columns at once) or 4, if shared memory is short.
+// The luma is real, so column -fx is the conjugate of the transform of the same
+// samples under the filter turned upside down.
+// L: 8 lines (both columns at once) or 4, if shared memory is short. ahead: for
+// how many orientations it holds the direction factors.
 template <class FFT, int L>
 __global__ void __launch_bounds__(FFT::max_threads(L), FFT::min_blocks(L))
 columns_kernel(const float2* __restrict__ spec, Dims d, FftPlan ph, const float2* __restrict__ tw,
                const float* __restrict__ radial, const float* __restrict__ spread, int im0, int o0,
-               int no, int cells, float2* __restrict__ Z) {
+               int no, int cells, int ahead, float2* __restrict__ Z) {
   extern __shared__ float2 smem[];
-  const int h = d.h, w = d.w, hq = h / 2 + 1;
+  const int h = d.h, w = d.w, hq = h / 2 + 1, tid = threadIdx.x;
   const int fx = blockIdx.x, im = blockIdx.y;
   float2 *X = smem, *S = X + h, *S2 = S + static_cast<int64_t>(L) * h;
   float* rad = reinterpret_cast<float*>(S + static_cast<int64_t>(L) * cells);
-  float* spr = rad + hq * NS;
-  for (int i = threadIdx.x; i < hq * NS; i += blockDim.x) rad[i] = radial[static_cast<int64_t>(fx) * hq * NS + i];
-  for (int i = threadIdx.x; i < hq * 8; i += blockDim.x) spr[i] = spread[static_cast<int64_t>(fx) * hq * 8 + i];
+  float* dir = rad + hq * NS;                // [orientation][+-fx][fy]
+  for (int i = tid; i < hq * NS; i += blockDim.x) rad[i] = radial[static_cast<int64_t>(fx) * hq * NS + i];
+  const float* sp = spread + static_cast<int64_t>(fx) * hq * 8;
+  const auto directions = [&](int first) {
+    for (int i = tid; i < h; i += blockDim.x) {
+      const int ay = 2 * i > h ? h - i : i;
+      for (int j = 0; j < 2 * ahead; ++j) {
+        const int o = first + (j >> 1), g = j & 1;
+        const bool neg_x = g || 2 * fx == w;
+        const bool neg_y = g ? 2 * i <= h : 2 * i >= h + (h & 1);        // the Nyquist frequency is one
+        // direction index of orientation o seen from this quadrant; fy = 0 counts as "up"
+        const int k = i == 0 ? (neg_x ? 4 - o : o) : neg_x ? (neg_y ? 4 - o : o + 4) : (neg_y ? o : (8 - o) & 7);
+        dir[j * h + i] = sp[ay * 8 + k];
+      }
+    }
+  };
+  directions(o0);
   const float2* src = spec + (static_cast<int64_t>(im0 + im) * d.hw + fx) * h;
   FFT::template run<false, 1>(ph, tw, S, S2, [&](int, int i) { return src[i]; }, KeepInShared{});
-  for (int i = threadIdx.x; i < h; i += blockDim.x) X[i] = S[i];
+  for (int i = tid; i < h; i += blockDim.x) X[i] = S[i];
   __syncthreads();
   const bool twin = fx != 0 && 2 * fx != w;  // -fx is another column
-  for (int o = o0; o < o0 + no; ++o) {
+  for (int j = 0; j < no; ++j) {
+    if (j && j % ahead == 0) {
+      directions(o0 + j);
+      __syncthreads();
+    }
     for (int g0 = 0; g0 < (twin ? 2 : 1); g0 += L / 4) {
-      float2* out = Z + (static_cast<int64_t>(im) * no + (o - o0)) * d.px() * NS;
+      float2* out = Z + (static_cast<int64_t>(im) * no + j) * d.px() * NS;
       const auto load = [&](int l, int i) {
-        const int s = l & 3, g = twin ? g0 + (l >> 2) : 0;
-        const bool neg_y = 2 * i >= h + (h & 1);        // i >= (h + 1) / 2
-        const bool neg_x = g || 2 * fx == w;
-        const int ay = 2 * i > h ? h - i : i;
-        // direction index of orientation o seen from this quadrant
-        const int k = neg_x ? (neg_y ? 4 - o : o + 4) : (neg_y ? o : (8 - o) & 7);
-        const int k0 = i == 0 ? (neg_x ? 4 - o : o) : k; // fy = 0 counts as "up"
-        const float a = rad[ay * NS + s] * spr[ay * 8 + k0];
-        const float2 v = X[g ? (i ? h - i : 0) : i];
-        return float2{a * v.x, g ? -a * v.y : a * v.y};
+        const float a = rad[min(i, h - i) * NS + (l & 3)] * dir[(2 * (j % ahead) + g0 + (l >> 2)) * h + i];
+        const float2 v = X[i];
+        return float2{a * v.x, a * v.y};
       };
       const auto store = [&](int l, int i, float2 v) {
         const int g = g0 + (l >> 2);
         if (g && !twin) return;
-        out[(static_cast<int64_t>(i) * w + (g ? w - fx : fx)) * NS + (l & 3)] = v;
+        out[(static_cast<int64_t>(i) * w + (g ? w - fx : fx)) * NS + (l & 3)] = {v.x, g ? -v.y : v.y};
       };
       FFT::template run<true, L>(ph, tw, S, S2, load, store);
       __syncthreads();
@@ -113,32 +127,60 @@ columns_kernel(const float2* __restrict__ spec, Dims d, FftPlan ph, const float2
 // rows: inverse along x, then the phase energy
 // --------------------------------------------------------------------------
 
-// More threads than the FFT has butterflies: they share the phase energy, half
-// of the arithmetic here.
-template <class FFT> constexpr int rows_threads() { const int t = 2 * FFT::max_threads(NS); return t < 1024 ? t : 1024; }
+// Histogram of a sample of the finest scale's power, which brackets its median:
+// 64 bins to an octave of 2^-40 ... 2^24, the outer ones take the rest.
+constexpr int BINS = 4096, BIN_SHIFT = 17, BIN_FIRST = (127 - 40) << 6;
+__device__ __forceinline__ int bin_of(float q) {
+  return min(max(static_cast<int>(__float_as_uint(q) >> BIN_SHIFT) - BIN_FIRST, 0), BINS - 1);
+}
+__device__ __forceinline__ float bin_low(int b) { return __uint_as_float(b ? (BIN_FIRST + b) << BIN_SHIFT : 0); }
+__device__ __forceinline__ float bin_high(int b) {
+  return __uint_as_float(b < BINS - 1 ? ((BIN_FIRST + b + 1) << BIN_SHIFT) - 1 : 0x7f800000);
+}
 
+// More threads than the FFT has butterflies: they share the phase energy, half
+// of the arithmetic here. Four blocks of 128 threads and 128 registers fill a
+// multiprocessor.
+template <class FFT> constexpr int rows_threads() {
+  static_assert(!FFT::FIXED || FFT::max_threads(NS) <= 128, "");
+  return FFT::FIXED ? 128 : 1024;
+}
+
+// Drop what the L2 cache holds of [p, p + bytes) without writing it back to
+// memory. Nobody else may use the 128-byte lines that lie wholly inside.
+__device__ __forceinline__ void discard_lines(const void* p, int64_t bytes) {
+#if __CUDA_ARCH__ >= 800 && (__CUDACC_VER_MAJOR__ > 11 || __CUDACC_VER_MINOR__ >= 4)
+  const uintptr_t a = reinterpret_cast<uintptr_t>(p), end = (a + bytes) & ~static_cast<uintptr_t>(127);
+  for (uintptr_t q = ((a + 127) & ~static_cast<uintptr_t>(127)) + 128 * threadIdx.x; q < end; q += 128 * blockDim.x)
+    asm volatile("discard.global.L2 [%0], 128;" :: "l"(q));
+#endif
+}
+
+// The orientations go backwards: the last one written is still in the cache.
 template <class FFT>
 __global__ void __launch_bounds__(rows_threads<FFT>())
 rows_kernel(const float2* __restrict__ Z, Dims d, FftPlan pw, const float2* __restrict__ tw, int im0,
             int o0, int no, float* __restrict__ energy, float* __restrict__ amp,
-            float* __restrict__ fine, Sample sm, float* __restrict__ sample) {
+            float* __restrict__ fine, Sample sm, unsigned int* __restrict__ hist) {
   extern __shared__ float2 smem[];
   const int w = d.w, y = blockIdx.x, im = blockIdx.y, tid = threadIdx.x;
   float* amps = reinterpret_cast<float*>(smem);     // amplitude so far
-  float2 *S = smem + (w + 1) / 2, *S2 = S + NS * w;
+  float2 *S = smem + (w + 3) / 4 * 2, *S2 = S + NS * w;       // S: 16-byte aligned
   const int64_t row = static_cast<int64_t>(y) * w, at = static_cast<int64_t>(im0 + im) * d.px() + row;
-  for (int o = o0; o < o0 + no; ++o) {
-    const float2* in = Z + ((static_cast<int64_t>(im) * no + (o - o0)) * d.px() + row) * NS;
+  for (int j = no - 1; j >= 0; --j) {
+    const int o = o0 + j;
+    const float2* in = Z + ((static_cast<int64_t>(im) * no + j) * d.px() + row) * NS;
     FFT::template run<true, NS>(pw, tw, S, S2, [&](int l, int i) { return in[i * NS + l]; },
                                 KeepInShared{});
+    discard_lines(in, static_cast<int64_t>(w) * NS * 8);
     const int64_t plane = static_cast<int64_t>(im0 + im) * NO + o;
     for (int i = tid; i < w; i += blockDim.x) {
-      float2 r[NS];
+      const float4 lo = reinterpret_cast<const float4*>(S + i * NS)[0], hi = reinterpret_cast<const float4*>(S + i * NS)[1];
+      const float2 r[NS] = {{lo.x, lo.y}, {lo.z, lo.w}, {hi.x, hi.y}, {hi.z, hi.w}};
       float2 sum = {0.0f, 0.0f};
       float an = 0.0f, q0 = 0.0f;
 #pragma unroll
       for (int s = 0; s < NS; ++s) {
-        r[s] = S[i * NS + s];
         sum = sum + r[s];
         const float q = r[s].x * r[s].x + r[s].y * r[s].y;
         if (s == 0) q0 = q;
@@ -151,9 +193,9 @@ rows_kernel(const float2* __restrict__ Z, Dims d, FftPlan pw, const float2* __re
 #pragma unroll
       for (int s = 0; s < NS; ++s) cross += fabsf(r[s].x * mo - r[s].y * me);
       energy[plane * d.px() + row + i] = m2 * inv - cross;
-      if (o > o0) an += amps[i];
-      else if (o > 0) an += amp[at + i];
-      if (o + 1 < o0 + no) amps[i] = an;
+      if (j < no - 1) an += amps[i];
+      else if (o0 > 0) an += amp[at + i];
+      if (j > 0) amps[i] = an;
       else amp[at + i] = an;
       fine[plane * d.px() + row + i] = q0;
     }
@@ -161,7 +203,7 @@ rows_kernel(const float2* __restrict__ Z, Dims d, FftPlan pw, const float2* __re
       for (int k = tid; k < sm.across; k += blockDim.x) {
         const int i = y * 7 % sm.step + k * sm.step;
         const float2 r = S[(i < w ? i : i - w) * NS];
-        sample[plane * sm.n + y * sm.across + k] = r.x * r.x + r.y * r.y;
+        atomicAdd(hist + plane * BINS + bin_of(r.x * r.x + r.y * r.y), 1u);
       }
     __syncthreads();
   }
@@ -170,26 +212,25 @@ rows_kernel(const float2* __restrict__ Z, Dims d, FftPlan pw, const float2* __re
 // --------------------------------------------------------------------------
 // select: exact medians
 //
-// A stratified sample brackets the median between two of its order statistics;
-// one pass over the map counts what lies below the bracket and collects what
-// lies in it, and the block that finishes the map picks the middle two there.
-// The count proves the answer. Should the bracket miss or overflow the list,
-// the finisher selects from the whole map, digit by digit. The first tickets
-// (see draw_ticket) do the sampling, while the others fetch their part.
+// The histogram the rows left of a sample brackets the median between two of its
+// order statistics; one pass over the map counts what lies below the bracket and
+// collects what lies in it, and the block that finishes the map picks the middle
+// two there. The count proves the answer. Should the bracket miss or overflow
+// the list, that block selects from the whole map, digit by digit.
 // --------------------------------------------------------------------------
 
-struct Bracket {              // one per map
-  float lo, hi;
-  int below, in, blocks, pad; // counters, zero before `select`
+constexpr int DIGITS = 2048;
+struct Found {                // one per map
+  int below, in, blocks;      // counters, zero before
+  float lo, hi;               // the bracket
 };
 
-constexpr int DIGITS = 2048;
-
-// Rank r (0-based) within hist[0 .. DIGITS): bin -> res[0], entries before it
-// -> res[1]. blockDim.x <= DIGITS, a multiple of 32.
-__device__ __forceinline__ void find_rank(const unsigned int* hist, unsigned int r,
-                                          unsigned int* warp_sum, unsigned int* res) {
-  const int tid = threadIdx.x, per = DIGITS / blockDim.x, wid = tid >> 5, lane = tid & 31;
+// Ranks r <= t (0-based) within hist[0 .. N): bins -> res[0], res[1], entries
+// before that of r -> res[2]. blockDim.x: a power of two, 32 ... N.
+template <int N>
+__device__ __forceinline__ void find_ranks(const unsigned int* hist, unsigned int r, unsigned int t,
+                                           unsigned int* warp_sum, unsigned int* res) {
+  const int tid = threadIdx.x, per = N / blockDim.x, wid = tid >> 5, lane = tid & 31;
   unsigned int own = 0;
   for (int i = 0; i < per; ++i) own += hist[tid * per + i];
   unsigned int inc = own;
@@ -199,21 +240,24 @@ __device__ __forceinline__ void find_rank(const unsigned int* hist, unsigned int
     if (lane >= off) inc += v;
   }
   if (lane == 31) warp_sum[wid] = inc;
-  if (tid == 0) res[0] = res[1] = 0;
+  if (tid == 0) res[0] = res[1] = res[2] = 0;
   __syncthreads();
   for (int i = 0; i < wid; ++i) inc += warp_sum[i];
-  unsigned int before = inc - own;
-  if (r >= before && r < inc) {
+  const auto locate = [&](unsigned int rank, unsigned int& bin, unsigned int* sum) {
+    unsigned int before = inc - own;
+    if (rank < before || rank >= inc) return;
     int b = tid * per;
-    while (r >= before + hist[b]) before += hist[b++];
-    res[0] = b;
-    res[1] = before;
-  }
+    while (rank >= before + hist[b]) before += hist[b++];
+    bin = b;
+    if (sum) *sum = before;
+  };
+  locate(r, res[0], res + 2);
+  if (t != r) locate(t, res[1], nullptr);
   __syncthreads();
 }
 
 struct Digits {               // shared scratch of a selection
-  unsigned int hist[DIGITS], warp[32], res[2];
+  unsigned int hist[BINS], warp[32], res[3];
   float2 least[32];
 };
 
@@ -279,10 +323,10 @@ __device__ __forceinline__ float2 select_rank(const Values& values, unsigned int
   unsigned int lo = __float_as_uint(flo), hi = __float_as_uint(fhi), below = 0;
   for (;;) {
     const int shift = digit_histogram(values, lo, hi, s);
-    find_rank(s.hist, r - below, s.warp, s.res);
+    find_ranks<DIGITS>(s.hist, r - below, r - below, s.warp, s.res);
     lo += s.res[0] << shift;
     hi = lo + ((1u << shift) - 1u);
-    below += s.res[1];
+    below += s.res[2];
     if (shift == 0) break;
   }
   const float at = __uint_as_float(lo);
@@ -294,56 +338,63 @@ __device__ __forceinline__ float2 select_rank(const Values& values, unsigned int
 
 constexpr int SAMPLE = KEPT * SEL_T, SPREAD = 181;    // +-4 standard deviations of the sample median's rank
 
+// n words another block has just written, into shared memory: one request to the
+// L2 cache a word, not one from every warp of every block waiting for them.
+__device__ __forceinline__ void fetch_shared(float* smem, const float* p, int n) {
+  if (threadIdx.x < n) smem[threadIdx.x] = const_cast<const volatile float*>(p)[threadIdx.x];
+  __syncthreads();
+}
+
 // Capacity of the candidate list of a map of px samples.
-// The bracket holds 2 * SPREAD / SAMPLE = 4.4% of it, give or take.
-__host__ __device__ __forceinline__ int list_cap(int64_t px) {
+__host__ __device__ __forceinline__ int list_cap(int64_t px) {     // (the bracket holds some 6%)
   return static_cast<int>(px < KEPT * SEL_T ? px : KEPT * SEL_T + px / 12);
 }
 
-__device__ __forceinline__ void bracket_task(const float* __restrict__ sample, int m, Bracket* __restrict__ br,
-                                             Digits& dig) {
-  float lo = 0.0f, hi = __int_as_float(0x7f800000);
-  if (m > 0) {                                 // else the list takes the whole map
-    Kept k;
-    keep(k, m, [&](int i) { return sample[i]; });
-    float2 mm = {hi, 0.0f};
-    k.each([&](float v) { mm = {fminf(mm.x, v), fmaxf(mm.y, v)}; });
-    mm = min_max(mm, dig.least);
-    const unsigned int first = __float_as_uint(mm.x);
-    const int shift = digit_histogram(k, first, __float_as_uint(mm.y), dig);
-    find_rank(dig.hist, max(m / 2 - SPREAD, 0), dig.warp, dig.res);
-    lo = __uint_as_float(first + (dig.res[0] << shift));
-    find_rank(dig.hist, min(m / 2 + SPREAD, m - 1), dig.warp, dig.res);
-    hi = __uint_as_float(first + ((dig.res[0] + 1u) << shift) - 1u);
+struct Finish {
+  int* counters;             // ticket, brackets done; per pair: thresholds done, tiles done. Zero before
+  Found* found;
+  const unsigned int* hist;
+  float *lists, *thresh;
+  volatile float* partial;
+  double* out;
+  Noise noise;
+};
+
+__device__ __forceinline__ void bracket_task(int map, int sampled, const Finish& f, Digits& dig) {
+  constexpr int PER = BINS / SEL_T;
+  float lo = 0.0f, hi = __int_as_float(0x7f800000);          // of a small map: the list takes it all
+  if (sampled) {
+    unsigned int bins[PER];
+#pragma unroll
+    for (int g = 0; g < PER; ++g) bins[g] = f.hist[static_cast<int64_t>(map) * BINS + threadIdx.x * PER + g];
+#pragma unroll
+    for (int g = 0; g < PER; ++g) dig.hist[threadIdx.x * PER + g] = bins[g];
+    __syncthreads();
+    find_ranks<BINS>(dig.hist, sampled / 2 - SPREAD, sampled / 2 + SPREAD, dig.warp, dig.res);
+    lo = bin_low(dig.res[0]);
+    hi = bin_high(dig.res[1]);
   }
-  if (threadIdx.x == 0) *br = {lo, hi, 0, 0, 0, 0};
+  if (threadIdx.x == 0) {
+    f.found[map].lo = lo;
+    f.found[map].hi = hi;
+  }
 }
 
-// counters: ticket, brackets done; zero before
-__global__ void __launch_bounds__(SEL_T, 4)
-select_kernel(const float* __restrict__ fine, const float* __restrict__ sample, int sampled, Dims d,
-              Noise noise, int* counters, Bracket* br, float* __restrict__ lists, float* __restrict__ thresh) {
-  __shared__ Digits dig;
-  __shared__ int count, first, flag;
-  const int tid = threadIdx.x, n = static_cast<int>(d.px()), maps = 2 * d.pairs * NO;
-  const int parts = (n + SEL_T * SEL_G - 1) / (SEL_T * SEL_G);
-  int task = draw_ticket(counters, &first);
-  if (task < maps) {
-    bracket_task(sample + static_cast<int64_t>(task) * sampled, sampled, br + task, dig);
-    end_step(counters + 1);
-    return;
-  }
-  task -= maps;
-  const int map = task / parts, cap = list_cap(d.px());
+// One part of a map; the last one of a map writes its threshold.
+__device__ __forceinline__ void select_task(int map, int part, int parts, int maps, const float* __restrict__ fine,
+                                            const Dims& d, const Finish& f, Digits& dig, int& count, int& first,
+                                            int& flag) {
+  const int tid = threadIdx.x, n = static_cast<int>(d.px()), cap = list_cap(d.px());
   const float* q = fine + map * d.px();
-  float* list = lists + static_cast<int64_t>(map) * cap;
+  float* list = f.lists + static_cast<int64_t>(map) * cap;
   float v[SEL_G];
-  const int base = task % parts * SEL_T * SEL_G + tid * SEL_G;
+  const int base = part * SEL_T * SEL_G + tid * SEL_G;
 #pragma unroll
   for (int g = 0; g < SEL_G; ++g) v[g] = base + g < n ? q[base + g] : __int_as_float(0x7fc00000);
   if (tid == 0) count = 0;
-  wait_step(counters + 1, maps);
-  const float lo = br[map].lo, hi = br[map].hi;
+  wait_step(f.counters + 1, maps);
+  fetch_shared(&dig.least[0].x, &f.found[map].lo, 2);
+  const float lo = dig.least[0].x, hi = dig.least[0].y;
   int below = 0, mine = 0;
 #pragma unroll
   for (int g = 0; g < SEL_G; ++g) {
@@ -359,11 +410,11 @@ select_kernel(const float* __restrict__ fine, const float* __restrict__ sample, 
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) below += __shfl_down_sync(0xffffffffu, below, off);
-  if ((tid & 31) == 0 && below) atomicAdd(&br[map].below, below);
+  if ((tid & 31) == 0 && below) atomicAdd(&f.found[map].below, below);
   int at = (tid & 31) == 31 ? atomicAdd(&count, upto) : 0;
   at = __shfl_sync(0xffffffffu, at, 31) + upto - mine;
   __syncthreads();
-  if (tid == 0) first = atomicAdd(&br[map].in, count);
+  if (tid == 0) first = count ? atomicAdd(&f.found[map].in, count) : 0;
   __syncthreads();
   at += first;
 #pragma unroll
@@ -373,10 +424,10 @@ select_kernel(const float* __restrict__ fine, const float* __restrict__ sample, 
       ++at;
     }
   __syncthreads();
-  if (!last_block(&br[map].blocks, parts, &flag)) return;
+  if (!last_block(&f.found[map].blocks, parts, &flag)) return;
 
-  const volatile Bracket* b = br + map;
-  const int under = b->below, in = b->in;
+  const volatile Found* found = f.found + map;
+  const int under = found->below, in = found->in;
   const int k1 = (n - 1) / 2, k2 = n / 2;
   float2 mid;
   if (k1 >= under && k2 < under + in && in <= cap) {
@@ -394,8 +445,11 @@ select_kernel(const float* __restrict__ fine, const float* __restrict__ sample, 
   if (tid == 0) {
     if (k2 == k1) mid.y = mid.x;
     const double median = 0.5 * (static_cast<double>(mid.x) + static_cast<double>(mid.y));
-    thresh[map] = static_cast<float>(noise.k[map % NO] * sqrt(median));
+    const int o = map % NO;                                    // (indexing the constants takes a stack)
+    const double k = o < 2 ? (o == 0 ? f.noise.k[0] : f.noise.k[1]) : (o == 2 ? f.noise.k[2] : f.noise.k[3]);
+    f.thresh[map] = static_cast<float>(k * sqrt(median));
   }
+  end_step(f.counters + 2 + map / (2 * NO));
 }
 
 // --------------------------------------------------------------------------
@@ -408,15 +462,11 @@ constexpr int BW = 32, BH = 16, SW = BW + 2, SH = BH + 2;
 constexpr int POOL_T = 256, ROUNDS = BW * BH / POOL_T;
 
 template <int P>
-__global__ void __launch_bounds__(POOL_T, 4)
-pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy, const float* __restrict__ amp,
-            const float* __restrict__ thresh, Dims d, volatile float* partial, int* counter,
-            double* __restrict__ out) {
-  __shared__ float ys[2 * SH * SW];
-  __shared__ float2 smem[2 * 32];
-  __shared__ int flag;
-  const int n = blockIdx.z, tid = threadIdx.x;
-  const int x0 = blockIdx.x * BW, y0 = blockIdx.y * BH;
+__device__ __forceinline__ void pool_task(int n, int tile, int gx, int blocks, const float* __restrict__ planes,
+                                          const float* __restrict__ energy, const float* __restrict__ amp,
+                                          const Dims& d, const Finish& f, float* ys, float2* smem, int& flag) {
+  const int tid = threadIdx.x;
+  const int x0 = tile % gx * BW, y0 = tile / gx * BH;
   const int64_t px = d.px();
   const float* pl = planes + INT64_C(2) * n * P * px;
   constexpr int HALO = (2 * SH * SW + POOL_T - 1) / POOL_T;
@@ -444,10 +494,25 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy, 
     }
   }
 #pragma unroll
-  for (int o = 0; o < 2 * NO; ++o) th[o] = thresh[2 * n * NO + o];
-#pragma unroll
   for (int j = 0; j < HALO; ++j) if (tid + j * POOL_T < 2 * SH * SW) ys[tid + j * POOL_T] = v[j];
   __syncthreads();
+  float s[ROUNDS], ra[ROUNDS][2];            // similarity but for the phase congruency, 1 / amplitude
+#pragma unroll
+  for (int j = 0; j < ROUNDS; ++j) {
+    const float* q = ys + (tid / BW + j * (POOL_T / BW)) * SW + tid % BW;
+    s[j] = similar(scharr<SW>(q), scharr<SW>(q + SH * SW), T2);
+    if (P == 3) {
+      const float b = similar(c[j][0], c[j][1], T3) * similar(c[j][2], c[j][3], T3);
+      const float m = expf(LAMBDA * logf(fabsf(b)));
+      s[j] *= b < 0.0f ? m * COS_PI_LAMBDA : m;
+    }
+#pragma unroll
+    for (int side = 0; side < 2; ++side) ra[j][side] = an[j][side] > 0.0f ? fast_rcp(an[j][side]) : 0.0f;
+  }
+  wait_step(f.counters + 2 + n, 2 * NO);
+  fetch_shared(ys, f.thresh + 2 * n * NO, 2 * NO);
+#pragma unroll
+  for (int o = 0; o < 2 * NO; ++o) th[o] = ys[o];
   FF num = {0.0f, 0.0f}, den = {0.0f, 0.0f};
 #pragma unroll
   for (int j = 0; j < ROUNDS; ++j) {
@@ -459,24 +524,45 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy, 
       float e = 0.0f;
 #pragma unroll
       for (int o = 0; o < NO; ++o) e += fmaxf(en[j][side * NO + o] - th[side * NO + o], 0.0f);
-      pc[side] = an[j][side] > 0.0f ? e * fast_rcp(an[j][side]) : 0.0f;
-    }
-    const float* q = ys + r * SW + x;
-    float s = similar(pc[0], pc[1], T1) * similar(scharr<SW>(q), scharr<SW>(q + SH * SW), T2);
-    if (P == 3) {
-      const float b = similar(c[j][0], c[j][1], T3) * similar(c[j][2], c[j][3], T3);
-      const float m = expf(LAMBDA * logf(fabsf(b)));
-      s *= b < 0.0f ? m * COS_PI_LAMBDA : m;
+      pc[side] = e * ra[j][side];
     }
     const float pcm = fmaxf(pc[0], pc[1]);
-    num.add_prod(s, pcm);
+    num.add_prod(similar(pc[0], pc[1], T1) * s[j], pcm);
     den.add(pcm);
   }
   FF sum[2] = {num, den};
-  const int blocks = gridDim.x * gridDim.y;
-  if (reduce_blocks(sum, partial + INT64_C(4) * n * blocks, blockIdx.y * gridDim.x + blockIdx.x, blocks,
-                    counter + n, smem, &flag) && tid == 0)
-    out[n] = sum[1].hi > 0.0f ? sum[0].value() / sum[1].value() : __longlong_as_double(0x7ff8000000000000LL);
+  if (reduce_blocks(sum, f.partial + INT64_C(4) * n * blocks, tile, blocks, f.counters + 2 + d.pairs + n, smem, &flag)
+      && tid == 0)
+    f.out[n] = sum[1].hi > 0.0f ? sum[0].value() / sum[1].value() : __longlong_as_double(0x7ff8000000000000LL);
+}
+
+// The steps of the last launch, by ticket: brackets, parts of the maps, tiles of
+// the pool. Tiles fetch their samples while the thresholds are under way.
+template <int P>
+__global__ void __launch_bounds__(SEL_T, 4)
+finish_kernel(const float* __restrict__ planes, const float* __restrict__ energy, const float* __restrict__ amp,
+              const float* __restrict__ fine, int sampled, Dims d, Finish f) {
+  static_assert(POOL_T == SEL_T, "");
+  __shared__ union {
+    Digits dig;
+    struct { float ys[2 * SH * SW]; float2 sums[2 * 32]; } tile;
+  } mem;
+  __shared__ int count, first, flag;
+  const int maps = 2 * d.pairs * NO, parts = static_cast<int>((d.px() + SEL_T * SEL_G - 1) / (SEL_T * SEL_G));
+  const int gx = (d.w + BW - 1) / BW, tiles = gx * ((d.h + BH - 1) / BH);
+  int task = draw_ticket(f.counters, &first);
+  if (task < maps) {
+    bracket_task(task, sampled, f, mem.dig);
+    end_step(f.counters + 1);
+    return;
+  }
+  task -= maps;
+  if (task < maps * parts) {
+    select_task(task / parts, task % parts, parts, maps, fine, d, f, mem.dig, count, first, flag);
+    return;
+  }
+  task -= maps * parts;
+  pool_task<P>(task / tiles, task % tiles, gx, tiles, planes, energy, amp, d, f, mem.tile.ys, mem.tile.sums, flag);
 }
 
 }  // namespace
@@ -519,15 +605,18 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
   int ch = 0, cw = 0;                                     // cells of scratch per line
   FA_FFT_DISPATCH(d.h, ch = FFT::cells(ph);)
   FA_FFT_DISPATCH(d.w, cw = FFT::cells(pw);)
-  const int64_t quarter = (d.h / 2 + 1) * INT64_C(12) * 4;
-  const auto col_bytes = [&](int64_t lines) { return (d.h + lines * ch) * 8 + quarter; };
-  const int lines = col_bytes(8) <= 48 * 1024 ? 8 : 4;
-  const int64_t sm_col = col_bytes(lines), sm_row = INT64_C(4) * cw * 8 + (d.w + INT64_C(1)) * 4;
+  const auto col_bytes = [&](int64_t lines, int64_t ahead) {
+    return (d.h + lines * ch) * 8 + (d.h / 2 + 1) * INT64_C(4) * NS + ahead * 2 * d.h * 4;
+  };
+  const int lines = col_bytes(8, 1) <= 48 * 1024 ? 8 : 4;
+  // two thirds of that let three blocks share a multiprocessor
+  const int ahead = col_bytes(lines, orients) <= 32 * 1024 ? orients : 1;
+  const int64_t sm_col = col_bytes(lines, ahead), sm_row = INT64_C(4) * cw * 8 + (d.w + INT64_C(3)) / 4 * 16;
   if (sm_col > 48 * 1024 || sm_row > 48 * 1024 || ph.span > 1024 || pw.span > 1024) return FA_E_SHAPE;
 
   const int gx = div_up(d.w, BW), gy = div_up(d.h, BH);
   const int64_t n_part = INT64_C(2) * N * gx * gy;
-  const int64_t n_zero = N + 2;
+  const int64_t n_count = 2 + INT64_C(2) * N, n_zero = n_count + I * NO * static_cast<int64_t>(sizeof(Found) / 4) + I * NO * static_cast<int64_t>(BINS);
   Sample sm{1, d.w, 0};
   if (px > SAMPLE) {                           // (shared memory keeps h far below SAMPLE)
     while (static_cast<int64_t>(d.h) * sm.across > SAMPLE) sm.across = div_up(d.w, ++sm.step);
@@ -536,8 +625,6 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
   int64_t at = 0;
   const auto take = [&](int64_t bytes) { const int64_t o = at; at += (bytes + 255) / 256 * 256; return o; };
   const int64_t o_part = take(n_part * 8), o_zero = take(n_zero * 4), o_thr = take(I * NO * INT64_C(4));
-  const int64_t o_br = take(I * NO * static_cast<int64_t>(sizeof(Bracket)));
-  const int64_t o_sample = take(I * NO * INT64_C(4) * sm.n);
   const int64_t o_list = take(I * NO * INT64_C(4) * list_cap(px));
   const int64_t o_planes = take(static_cast<int64_t>(I) * P * px * 4);
   const int64_t o_spec = take(static_cast<int64_t>(I) * d.hw * d.h * 8);
@@ -555,6 +642,7 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
   char* base = static_cast<char*>(work);
   const auto fp = [&](int64_t o) { return reinterpret_cast<float*>(base + o); };
   int* zero = reinterpret_cast<int*>(base + o_zero);
+  unsigned int* hist = reinterpret_cast<unsigned int*>(zero + n_count + I * NO * static_cast<int64_t>(sizeof(Found) / 4));
   float2* spec = reinterpret_cast<float2*>(base + o_spec);
   float2* Z = reinterpret_cast<float2*>(base + o_z);
   const float2* th = reinterpret_cast<const float2*>(twh);
@@ -584,32 +672,31 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
         const int T = FFT::threads(ph, lines);
         if (lines == 8)
           columns_kernel<FFT, 8><<<dim3(d.hw, ni), T, sm_col, st>>>(spec, d, ph, th, radial, spread, i, o,
-                                                                    orients, ch, Z);
+                                                                    orients, ch, ahead, Z);
         else
           columns_kernel<FFT, 4><<<dim3(d.hw, ni), T, sm_col, st>>>(spec, d, ph, th, radial, spread, i, o,
-                                                                    orients, ch, Z);
+                                                                    orients, ch, ahead, Z);
       })
       FA_LAUNCH_CHECK();
       FA_FFT_DISPATCH(d.w, {
-        const int t = 2 * FFT::threads(pw, NS), T = t < rows_threads<FFT>() ? t : rows_threads<FFT>();
+        const int t = 2 * FFT::threads(pw, NS), T = FFT::FIXED || t > rows_threads<FFT>() ? rows_threads<FFT>() : t;
         rows_kernel<FFT><<<dim3(d.h, ni), T, sm_row, st>>>(Z, d, pw, tw, i, o, orients, fp(o_en), fp(o_amp),
-                                                           fp(o_fine), sm, fp(o_sample));
+                                                           fp(o_fine), sm, hist);
       })
       FA_LAUNCH_CHECK();
     }
   }
-  Bracket* br = reinterpret_cast<Bracket*>(base + o_br);
+  const Finish fin{zero, reinterpret_cast<Found*>(zero + n_count), hist, fp(o_list), fp(o_thr), fp(o_part), out,
+                   Noise{{noise[0], noise[1], noise[2], noise[3]}}};
   const int64_t parts = div_up(static_cast<int>(px), SEL_T * SEL_G);
-  select_kernel<<<(1 + parts) * I * NO, SEL_T, 0, st>>>(
-      fp(o_fine), fp(o_sample), sm.n, d, Noise{{noise[0], noise[1], noise[2], noise[3]}}, zero + N, br, fp(o_list), fp(o_thr));
-  FA_LAUNCH_CHECK();
-  float* part = fp(o_part);
+  const int64_t blocks = (1 + parts) * I * NO + static_cast<int64_t>(gx) * gy * N;
+  if (blocks > 0x7fffffff) return FA_E_SHAPE;
   if (chroma)
-    pool_kernel<3><<<dim3(gx, gy, N), POOL_T, 0, st>>>(fp(o_planes), fp(o_en), fp(o_amp), fp(o_thr), d,
-                                                    part, zero, out);
+    finish_kernel<3><<<static_cast<unsigned int>(blocks), SEL_T, 0, st>>>(fp(o_planes), fp(o_en), fp(o_amp), fp(o_fine),
+                                                                          sm.n, d, fin);
   else
-    pool_kernel<1><<<dim3(gx, gy, N), POOL_T, 0, st>>>(fp(o_planes), fp(o_en), fp(o_amp), fp(o_thr), d,
-                                                    part, zero, out);
+    finish_kernel<1><<<static_cast<unsigned int>(blocks), SEL_T, 0, st>>>(fp(o_planes), fp(o_en), fp(o_amp), fp(o_fine),
+                                                                          sm.n, d, fin);
   FA_LAUNCH_CHECK();
   return FA_OK;
 }
