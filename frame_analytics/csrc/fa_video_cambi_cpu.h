@@ -952,7 +952,7 @@ inline void sum_largest(Frame& F, std::vector<int> todo, const int64_t* k, bool 
       const std::vector<uint32_t>& v = F.pool[s].sample;
       const double n = (double)v.size(), at = (double)k[s] / (double)F.pool[s].nnz * n;
       const double slack = width * n + 16.0;
-      int64_t rank[2];
+      int64_t rank[2] = {0, 0};
       uint32_t key[2];
       int m = 0;
       if (at + slack < n) rank[m++] = (int64_t)(at + slack);
