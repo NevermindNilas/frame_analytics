@@ -1459,6 +1459,11 @@ static int ms_ssim_means(const void* x, const void* y, int dtype, int planes,
 // sqrt(s * s) is s.
 // -------------------------------------------------------------------------
 
+// Under /fp:fast MSVC scored wrongly around samples that overflow.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(precise, on, push)
+#endif
+
 // q does not change when gradients are divided by sqrt(T) and eps by T, and T
 // becomes 1. Then only gradients 1e9 times the data range can overflow the
 // product of two squares; fa_cpu_gmsd scores such a tile again with a root each,
@@ -1769,6 +1774,10 @@ static void gmsd_any(const T* xp, const T* yp, int H, int W, const GmsdConst& k,
 #endif
   gmsd_tile<T, DOWN, false>(xp, yp, H, W, k, t, s, sq);
 }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 // std::isfinite is always true under -ffast-math.
 static bool finite_at(const double* p) {

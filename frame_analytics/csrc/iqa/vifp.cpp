@@ -22,6 +22,9 @@ namespace {
 constexpr int MAX_SCALES = 4;
 constexpr int M = 2;                 // vectors per filter step
 
+template <int K> struct VifTap {      // no lambda: MSVC will not pass a local constant on as K
+  FA_INLINE vf operator()(int j) const { return vf(vif_tap<K>(j)); }
+};
 template <int KW> struct Strip { static constexpr int W = KW >= 17 ? 64 : 128; };
 
 // Vertical taps ending on ring slot I. The slots' addresses are then constant
@@ -36,7 +39,7 @@ void vertical(const float* FA_RESTRICT ring, int n, float* FA_RESTRICT out) {
     for (int c = 0; c < n; c += M * VL) {
       vf s[M];
       fir<KW, M>(s, [&](int j, int i) { return vf::load(b + ((I + 1 + j) % KW) * ROW + c + i * VL); },
-                 [](int j) { return vf(vif_tap<KW>(j)); });
+                 VifTap<KW>());
       for (int i = 0; i < M; ++i) s[i].store(o + c + i * VL);
     }
   }
@@ -146,8 +149,8 @@ void strip(const T* px, const T* py, int64_t stride, int H, int W, int c0, int c
   float* mom = rows + 2 * ROW;
   float* dring = mom + 5 * SW;
   const vertical_fn* vt = vertical_table<KW>(std::make_index_sequence<KW>());
-  const auto tap = [](int j) { return vf(vif_tap<KW>(j)); };
-  const auto dtap = [&](int j) { return vf(vif_tap<KD>(j)); };   // [&]: MSVC wants KD captured
+  const VifTap<KW> tap;
+  const VifTap<KD> dtap;
 
   const int cols = std::min(c1, W - HALO) - c0;      // moment positions; may be <= 0
   const int dcols = nx ? std::min((c1 + 1) / 2, Wn) - c0 / 2 : 0;
