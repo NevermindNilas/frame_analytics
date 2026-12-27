@@ -87,6 +87,22 @@ SSIM loss that is also a single kernel. On float32 frames we score 1.5–3.5× f
 than it (0.043 ms against 0.115 for one 1080p channel), and a training step is
 1.4–1.9× faster, except on a single 512×512 frame, where fused-ssim wins.
 
+[vship](https://codeberg.org/Line-fr/Vship) is the fast GPU library for the
+perceptual metrics. Frames per second against vship 5.1.2 (CUDA), uint8 RGB frames in
+host memory, upload included, each at its best thread count, vship timed by its own
+C++ speed test:
+
+| | 1080p | vship | | 4K | vship | |
+|---|---:|---:|---:|---:|---:|---:|
+| SSIMULACRA 2 | **1,920** | 1,190 | 1.6× | **482** | 239 | 2.0× |
+| Butteraugli | **1,360** | 189 | 7.2× | **356** | 45 | 7.9× |
+| ColorVideoVDP, clip | **874** | 337 | 2.6× | **244** | 53 | 4.6× |
+
+With one caller each and the frames already on the GPU, as a decoder or a model leaves
+them, the lead is 4–10×. One caller of vship takes 2 to 4.5 times our GPU memory. vship
+also runs on AMD and Intel GPUs, which we don't. `bench/bench_vship.py` has the
+comparison.
+
 ## Every metric
 
 Frames scored per second at 1080p, uint8, frames already decoded and in the
