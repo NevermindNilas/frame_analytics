@@ -1198,13 +1198,13 @@ class VMAF(nn.Module):
 
     def reset(self) -> None:
         self._prev_blur = None
-        self._pending = None          # features of the last frame seen
+        self._pending = None          # features of the last frame seen, on the host
         self._scores = []
         self._frames = 0
 
-    def _predict(self, feats):
-        return self.model.predict(feats, enable_transform=self.enable_transform,
-                                  disable_clip=self.disable_clip)
+    def _predict(self, table, dev):
+        return self.model._predict_table(table, dev, enable_transform=self.enable_transform,
+                                         disable_clip=self.disable_clip).to(dev)
 
     @torch.no_grad()
     def update(self, ref, dist) -> torch.Tensor:
@@ -1215,21 +1215,18 @@ class VMAF(nn.Module):
                 self._prev_blur.shape[-2:] != r.shape[-2:]
                 or self._prev_blur.device != r.device):
             raise ValueError("frame size / device changed mid-clip; call reset()")
-        f = _vmaf_mod._features(r, d, adm_egl=self.model.adm_egl,
-                                vif_egl=self.model.vif_egl,
-                                prev_blur=self._prev_blur, exact=self.exact)
-        self._prev_blur = f.pop("_blur_last")
-        f.pop("motion2")
+        f, self._prev_blur = _vmaf_mod._features(
+            r, d, adm_egl=self.model.adm_egl, vif_egl=self.model.vif_egl,
+            prev_blur=self._prev_blur, exact=self.exact)
         if self._pending is not None:
-            f = {k: torch.cat([self._pending[k], v]) for k, v in f.items()}
-        m = f["motion"]
-        done = {k: v[:-1] for k, v in f.items()}
-        self._pending = {k: v[-1:] for k, v in f.items()}
+            f = torch.cat([self._pending, f], dim=1)
+        self._pending = f[:, -1:].clone()
         self._frames += r.shape[0]
-        if m.shape[0] < 2:
-            return m.new_zeros(0)
-        done["motion2"] = torch.minimum(m[:-1], m[1:])
-        s = self._predict(done)
+        if f.shape[1] < 2:
+            return torch.zeros(0, dtype=torch.float64, device=r.device)
+        m = f[_vmaf_mod._MOTION]
+        f[_vmaf_mod._MOTION2, :-1] = torch.minimum(m[:-1], m[1:])
+        s = self._predict(f[:, :-1].contiguous(), r.device)
         self._scores.append(s)
         return s
 
@@ -1237,9 +1234,9 @@ class VMAF(nn.Module):
     def flush(self) -> torch.Tensor:
         if self._pending is None:
             return torch.zeros(0, dtype=torch.float64)
-        last = dict(self._pending)
-        last["motion2"] = last["motion"]
-        s = self._predict(last)
+        last = self._pending
+        last[_vmaf_mod._MOTION2] = last[_vmaf_mod._MOTION]
+        s = self._predict(last, self._prev_blur.device)
         self._scores.append(s)
         self._pending = None
         self._prev_blur = None      # the clip has ended: a later update() starts a new one

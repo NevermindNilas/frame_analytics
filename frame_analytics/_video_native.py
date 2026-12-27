@@ -146,6 +146,8 @@ def _bind_cuda(lib):
         "fav_cuda_xpsnr_sse": (_XPSNR_SSE + [_P], _I),
         "fav_cuda_xpsnr_finish": (_XPSNR_FINISH, _I),
         "fav_cuda_vmaf_workspace": ([_I, _I, _I, _I, _P], _I),
+        "fav_cuda_vmaf_finish": ([_P, _I, _I, _I, _I, _I, _P], None),
+        "fav_cuda_vmaf_svr": ([_P, _I, _P, _P, _P, _I, _P, _P, _I, _D, _D, _P], None),
         "fav_cuda_vmaf": ([_P, _P, _I, _I, _I, _I, _L, _L, _F, _I, _P, _D, _D, _P, _P, _P, _P,
                            _P, _P, _I, _P, _P], _I),
     }
@@ -615,3 +617,38 @@ def vmaf_acc(r, d, dtype_code, n, h, w, div, flags, params, sigma_nsq, adm_egl, 
         sad.data_ptr())
     _check(code, "fav_cpu_vmaf")
     return {"vif": vif, "adm": adm, "sad": sad, "blur_last": blur}
+
+
+def vmaf_finish(raw: torch.Tensor, n: int, h: int, w: int, parts, first: bool) -> torch.Tensor:
+    """The features (``vmaf._features``' table) from the raw sums of
+    ``fav_cuda_vmaf``, on the host.  ``parts``: whether ADM, motion, VIF were
+    asked for; ``first``: frame 0 has no predecessor."""
+    adm, motion, vif = parts
+    out = torch.zeros((11, n), dtype=torch.float64)
+    load_cuda().fav_cuda_vmaf_finish(raw.data_ptr(), n, h, w, vif | adm << 1 | motion << 2,
+                                     first, out.data_ptr())
+    return out
+
+
+class SvrModel:
+    """A VMAF model's SVM as ``fav_cuda_vmaf_svr`` takes it."""
+
+    def __init__(self, rows, slopes, intercepts, sv, coef, gamma: float, rho: float):
+        f64 = dict(dtype=torch.float64)
+        self._keep = (torch.tensor(rows, dtype=torch.int32), torch.tensor(slopes, **f64),
+                      torch.tensor(intercepts, **f64), torch.tensor(sv, **f64),
+                      torch.tensor(coef, **f64))
+        p = [t.data_ptr() for t in self._keep]
+        self.args = (p[0], p[1], p[2], len(rows), p[3], p[4], len(coef), gamma, rho)
+
+
+def vmaf_svr(table: torch.Tensor, model: SvrModel) -> Optional[torch.Tensor]:
+    """The SVM's output per column of a contiguous feature table, or ``None``
+    without the CUDA library (whose frames alone are scored here: the CPU's
+    keep to torch's ``exp``)."""
+    lib = load_cuda()
+    if lib is None:
+        return None
+    out = torch.empty(table.shape[1], dtype=torch.float64)
+    lib.fav_cuda_vmaf_svr(table.data_ptr(), table.shape[1], *model.args, out.data_ptr())
+    return out

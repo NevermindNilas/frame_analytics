@@ -59,7 +59,9 @@ whose table differs between CPU vendors -- and the kernels use that same
 instruction on the CPU and a copy of the host's table on CUDA, so on the
 machine libvmaf runs on every feature is bit-identical to libvmaf's, on CPU
 and on CUDA. (On non-x86 hosts libvmaf divides, and so do the kernels.) ADM
-is pooled with the C library's ``powf``, as libvmaf pools it. Measured
+is pooled with the C library's ``powf``, as libvmaf pools it. The score
+is a float64 sum of ``exp``: the C library's for CUDA frames, torch's on the
+CPU, so the two devices' scores can differ by ~1e-11. Measured
 against ``libvmaf.so`` 3.2: README ("VMAF") and
 ``bench/validate_vmaf.py``.
 
@@ -69,7 +71,7 @@ The feature extraction runs in the ``fa_video_cpu`` / ``fa_video_cuda``
 native kernels (shared with CAMBI and XPSNR; prebuilt in wheels, otherwise
 compiled once and cached) -- one call per chunk of frames, no ``torch.compile``.
 They filter, score and add up a band of rows at a time, so no per-pixel map
-is kept: 8 frames of 1080p need about 50 MiB on CUDA and next to nothing on
+is kept: 8 frames of 1080p need about 100 MiB on CUDA and next to nothing on
 the CPU beyond the images of the next scale.
 Without them (``FA_NATIVE=0``, no compiler, no prebuilt binary) a plain
 torch path computes the same features, slowly, with an exact ``1/d`` where
@@ -661,11 +663,12 @@ def _vif_acc_torch(r: torch.Tensor, d: torch.Tensor, *, sigma_nsq: float = 2.0,
     return torch.stack(out, dim=1)
 
 
-def _vif_finish(acc: torch.Tensor) -> torch.Tensor:
+def _vif_finish(acc: np.ndarray) -> np.ndarray:
     """``(N, 4)`` float64 ``vif_scale0..3`` from the accumulators; libvmaf
     keeps each scale's num and den as a float."""
-    acc = acc.to(torch.float32).to(torch.float64)
-    return acc[..., 0] / acc[..., 1]
+    acc = acc.astype(np.float32).astype(np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return acc[..., 0] / acc[..., 1]
 
 
 # --------------------------------------------------------------------------- #
@@ -879,21 +882,25 @@ def _adm_noise(full_h: int, full_w: int, noise_weight: float) -> np.ndarray:
     return _powf(np.asarray(area, dtype=np.float32), float(_f32(1.0 / 3.0)))
 
 
-def _adm_finish(acc: torch.Tensor, full_h: int, full_w: int,
-                noise_weight: float = 0.03125):
+def _adm_finish(acc: np.ndarray, full_h: int, full_w: int,
+                noise_weight: float = 0.03125) -> Tuple[np.ndarray, np.ndarray]:
     """``(adm2 (N,), scales (N, 4))`` float64 from the accumulators, per
-    ``compute_adm``; all on the host."""
+    ``compute_adm``."""
     # float accumulators -> powf(accum, 1/3) + noise, summed h + v + d
-    q = _powf(acc.to(torch.float32).numpy(), float(_f32(1.0 / 3.0)))       # (N, 4, 6)
+    q = _powf(acc.astype(np.float32), float(_f32(1.0 / 3.0)))              # (N, 4, 6)
     q = q + _adm_noise(full_h, full_w, noise_weight)[:, None]              # float32
-    q = torch.from_numpy(q).unbind(dim=2)
-    nums = (q[0] + q[1] + q[2]).to(torch.float64)
-    dens = (q[3] + q[4] + q[5]).to(torch.float64)
+    nums = (q[..., 0] + q[..., 1] + q[..., 2]).astype(np.float64)
+    dens = (q[..., 3] + q[..., 4] + q[..., 5]).astype(np.float64)
     limit = 1e-10 * (full_w * full_h) / (1920.0 * 1080.0)
-    num, den = nums.sum(dim=1), dens.sum(dim=1)
-    num = torch.where(num < limit, 0.0, num)
-    den = torch.where(den < limit, 0.0, den)
-    return torch.where(den == 0.0, 1.0, num / den), nums / dens
+    # one by one: the order of a sum() is numpy's business
+    num = nums[:, 0] + nums[:, 1] + nums[:, 2] + nums[:, 3]
+    den = dens[:, 0] + dens[:, 1] + dens[:, 2] + dens[:, 3]
+    num[num < limit] = 0.0
+    den[den < limit] = 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        adm2 = num / den
+        adm2[den == 0.0] = 1.0
+        return adm2, nums / dens
 
 
 # --------------------------------------------------------------------------- #
@@ -912,20 +919,16 @@ def _sad_acc(a: torch.Tensor, b: torch.Tensor, exact: bool = True) -> torch.Tens
     return (a - b).abs().sum(dim=(1, 2, 3), dtype=torch.float64)
 
 
-def _sad_finish(acc: torch.Tensor, h: int, w: int) -> torch.Tensor:
+def _sad_finish(acc: np.ndarray, h: int, w: int) -> np.ndarray:
     """Mean absolute difference: ``(float)(accum / (w * h))``, ``(N,)`` float64."""
-    acc = acc.to(torch.float32)
-    # a tensor divisor: eager CUDA divides by a Python scalar as a multiply
-    # by its reciprocal, which is not the float division C does
-    return (acc / torch.full_like(acc, float(w * h))).to(torch.float64)
+    return (acc.astype(np.float32) / _f32(w * h)).astype(np.float64)
 
 
-def _motion2(m: torch.Tensor) -> torch.Tensor:
+def _motion2(m: np.ndarray) -> np.ndarray:
     """``motion2[i] = min(motion[i], motion[i+1])``; the last frame keeps
     ``motion[i]``; frame 0 is 0 (``motion[0]`` is 0)."""
-    out = m.clone()
-    if m.shape[0] > 1:
-        out[:-1] = torch.minimum(m[:-1], m[1:])
+    out = m.copy()
+    np.minimum(m[:-1], m[1:], out=out[:-1])
     return out
 
 
@@ -979,6 +982,7 @@ class VmafModel:
                     raise ValueError(f"{path.name}: unsupported feature option {k!r}")
         self._parse_svm(md["model"])
         self._dev_cache: dict = {}
+        self._svr = None            # the native library's copy
 
     def _parse_svm(self, text: str) -> None:
         lines = text.replace("\r", "").split("\n")
@@ -1035,7 +1039,11 @@ class VmafModel:
             x = sl * x + ic
         d = x.unsqueeze(1) - sv.unsqueeze(0)            # (N, nSV, F)
         k = _exp(-self.gamma * (d * d).sum(dim=2))
-        pred = (k * coef).sum(dim=1) - self.rho
+        return self._score((k * coef).sum(dim=1) - self.rho, enable_transform, disable_clip)
+
+    def _score(self, pred: torch.Tensor, enable_transform: bool,
+               disable_clip: bool) -> torch.Tensor:
+        """What ``predict.c`` does to the SVM's output."""
         if self.norm == "linear_rescale":
             pred = (pred - self.intercept) / self.slope
         if (self.transform_enabled or enable_transform) and self.transform:
@@ -1043,6 +1051,29 @@ class VmafModel:
         if self.clip is not None and not disable_clip:
             pred = pred.clamp(self.clip[0], self.clip[1])
         return pred
+
+    def _predict_table(self, table: torch.Tensor, dev, *, enable_transform: bool = False,
+                       disable_clip: bool = False) -> torch.Tensor:
+        """:meth:`predict` for the features of frames on ``dev``, as
+        :func:`_features` has them; the score is on the host.
+
+        For CUDA frames the SVM runs in the native library (its launches would
+        take longer than the few hundred ``exp``), adding up as libsvm does."""
+        if dev.type == "cuda":
+            from . import _video_native as vn
+            if self._svr is None:
+                linear = self.norm == "linear_rescale"
+                nf = len(self.features)
+                self._svr = vn.SvrModel(
+                    [VMAF_FEATURE_NAMES.index(f) for f in self.features],
+                    self.feat_slopes if linear else [1.0] * nf,
+                    self.feat_intercepts if linear else [0.0] * nf,
+                    self.sv, self.coef, self.gamma, self.rho)
+            pred = vn.vmaf_svr(table, self._svr)
+            if pred is not None:
+                return self._score(pred, enable_transform, disable_clip)
+        return self.predict(dict(zip(VMAF_FEATURE_NAMES, table.unbind(0))),
+                            enable_transform=enable_transform, disable_clip=disable_clip)
 
     def _apply_transform(self, y_in: torch.Tensor) -> torch.Tensor:
         st = self.transform
@@ -1183,40 +1214,46 @@ def _accumulate(r, d, bd, *, parts, vif_egl=100.0, adm_egl=100.0, prev_blur=None
     return out
 
 
+#: The rows of a feature table, ``VMAF_FEATURE_NAMES``, that a part fills.
+_ROWS = {"adm": slice(0, 5), "motion": slice(5, 7), "vif": slice(7, 11)}
+_MOTION, _MOTION2 = 5, 6
+
+
 def _features_chunk(r, d, bd, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
                     parts=("adm", "motion", "vif"), exact=True):
-    h, w = r.shape[-2:]
-    dev = r.device
+    """``(table, blur_last)`` of one chunk; see :func:`_features`."""
+    n, _, h, w = r.shape
     acc = _accumulate(r, d, bd, parts=parts, vif_egl=vif_egl, adm_egl=adm_egl,
                       prev_blur=prev_blur, exact=exact)
-    # a few dozen numbers per frame: one trip to the host (powf has to happen
-    # there), one back
+    blur = acc.get("blur_last")
+    # a few dozen numbers per frame: one trip to the host, where powf has to
+    # happen and where the rest takes less time than launching it would
     if "raw" in acc:
-        raw = acc["raw"].cpu()
-        n = r.shape[0]
-        vif, adm, sad = raw[:, :8].view(n, 4, 2), raw[:, 8:32].view(n, 4, 6), raw[:, 32]
-    else:
-        vif, adm, sad = (acc[k].cpu() if k in acc else None for k in ("vif", "adm", "sad"))
-    names, cols = [], []
+        from . import _video_native as vn
+        return vn.vmaf_finish(acc["raw"].cpu(), n, h, w, [p in parts for p in _ROWS],
+                              prev_blur is None), blur
+    table = np.zeros((len(VMAF_FEATURE_NAMES), n))
     if "adm" in parts:
-        adm2, scales = _adm_finish(adm, h, w)
-        names += ["adm2"] + [f"adm_scale{s}" for s in range(4)]
-        cols += [adm2, *scales.unbind(1)]
+        adm2, scales = _adm_finish(acc["adm"].cpu().numpy(), h, w)
+        table[0] = adm2
+        table[1:5] = scales.T
     if "motion" in parts:
-        m = _sad_finish(sad, h, w)
+        m = _sad_finish(acc["sad"].cpu().numpy(), h, w)
         if prev_blur is None:
             m[0] = 0.0          # the first frame of a clip
-        names += ["motion", "motion2"]
-        cols += [m, _motion2(m)]
+        table[_MOTION] = m
+        table[_MOTION2] = _motion2(m)
     if "vif" in parts:
-        names += [f"vif_scale{s}" for s in range(4)]
-        cols += _vif_finish(vif).unbind(1)
-    if dev.type != "cpu":
-        cols = torch.stack(cols).to(dev).unbind(0)
-    out: Dict[str, torch.Tensor] = dict(zip(names, cols))
-    if "motion" in parts:
-        out["_blur_last"] = acc["blur_last"]
-    return out
+        table[_ROWS["vif"]] = _vif_finish(acc["vif"].cpu().numpy()).T
+    return torch.from_numpy(table), blur
+
+
+def _table_dict(table: torch.Tensor, dev, parts=("adm", "motion", "vif")
+                ) -> Dict[str, torch.Tensor]:
+    """The features by name, on ``dev`` (one copy for all of them)."""
+    rows = table.to(dev).unbind(0)
+    return {name: v for p in parts
+            for name, v in zip(VMAF_FEATURE_NAMES[_ROWS[p]], rows[_ROWS[p]])}
 
 
 #: Frames per internal chunk = this many pixels / frame size (8 frames of
@@ -1224,49 +1261,38 @@ def _features_chunk(r, d, bd, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
 _CHUNK_PIXELS = 8 * 1920 * 1080
 
 
-def _features(r, d, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None,
-              want_motion=True, exact=True, parts=None):
+def _features(r, d, *, adm_egl=100.0, vif_egl=100.0, prev_blur=None, exact=True,
+              parts=("adm", "motion", "vif")):
     """Every feature of the clip ``r``/``d`` (from :func:`_prep_pair`), in
-    chunks of :data:`_CHUNK_PIXELS`; the motion chain runs across chunks."""
-    if parts is None:
-        parts = ("adm", "motion", "vif") if want_motion else ("adm", "vif")
-    want_motion = "motion" in parts
+    chunks of :data:`_CHUNK_PIXELS`; the motion chain runs across chunks.
+
+    Returns ``(table, blur_last)``: a float64 host tensor with a row per
+    name in :data:`VMAF_FEATURE_NAMES` (zeros for the ``parts`` left out) and
+    a column per frame; the last blurred frame, on the device, or ``None``."""
     bd = _scale_of(r)
     n, _, h, w = r.shape
     step = max(1, _CHUNK_PIXELS // (h * w))
+    kw = dict(adm_egl=adm_egl, vif_egl=vif_egl, parts=parts, exact=exact)
     if n <= step:
-        return _features_chunk(r, d, bd, adm_egl=adm_egl, vif_egl=vif_egl,
-                               prev_blur=prev_blur, parts=parts, exact=exact)
+        return _features_chunk(r, d, bd, prev_blur=prev_blur, **kw)
     chunks = []
     for i in range(0, n, step):
-        f = _features_chunk(r[i:i + step], None if d is None else d[i:i + step], bd,
-                            adm_egl=adm_egl, vif_egl=vif_egl, prev_blur=prev_blur,
-                            parts=parts, exact=exact)
-        if want_motion:
-            prev_blur = f.pop("_blur_last")
-        chunks.append(f)
-    out = {k: torch.cat([p[k] for p in chunks]) for k in chunks[0]}
-    if want_motion:
-        out["motion2"] = _motion2(out["motion"])
-        out["_blur_last"] = prev_blur
-    return out
+        t, prev_blur = _features_chunk(r[i:i + step], None if d is None else d[i:i + step], bd,
+                                       prev_blur=prev_blur, **kw)
+        chunks.append(t)
+    table = torch.cat(chunks, dim=1)
+    if "motion" in parts:
+        table[_MOTION2] = torch.from_numpy(_motion2(table[_MOTION].numpy()))
+    return table, prev_blur
 
 
-def _clip_features(r, d, *, adm_egl, vif_egl, exact, pairs):
-    """:func:`_features` of a clip (``pairs=False``, N = time) or of N
+def _clip_features(r, d, *, adm_egl, vif_egl, exact, pairs) -> torch.Tensor:
+    """:func:`_features`' table of a clip (``pairs=False``, N = time) or of N
     independent one-frame clips (``pairs=True``): there every frame is its
     own clip's first frame, whose ``motion``/``motion2`` libvmaf reports as 0,
     so no motion is computed at all."""
-    if not pairs:
-        out = _features(r, d, adm_egl=adm_egl, vif_egl=vif_egl, exact=exact)
-        out.pop("_blur_last", None)
-        return out
-    out = _features(r, d, adm_egl=adm_egl, vif_egl=vif_egl, exact=exact,
-                    parts=("adm", "vif"))
-    zero = torch.zeros(r.shape[0], dtype=torch.float64, device=r.device)
-    out["motion"] = zero
-    out["motion2"] = zero.clone()
-    return out
+    parts = ("adm", "vif") if pairs else ("adm", "motion", "vif")
+    return _features(r, d, adm_egl=adm_egl, vif_egl=vif_egl, exact=exact, parts=parts)[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -1299,8 +1325,8 @@ def vmaf_vif(ref: torch.Tensor, dist: torch.Tensor, *, bit_depth: Optional[int] 
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
     if not enhn_gain_limit >= 1.0:
         raise ValueError("enhn_gain_limit must be >= 1")
-    f = _features(r, d, vif_egl=float(enhn_gain_limit), exact=exact, parts=("vif",))
-    return _reduce(torch.stack([f[f"vif_scale{s}"] for s in range(4)], dim=1), reduction)
+    f, _ = _features(r, d, vif_egl=float(enhn_gain_limit), exact=exact, parts=("vif",))
+    return _reduce(f[_ROWS["vif"]].t().contiguous().to(r.device), reduction)
 
 
 @torch.no_grad()
@@ -1321,10 +1347,10 @@ def vmaf_adm(ref: torch.Tensor, dist: torch.Tensor, *, bit_depth: Optional[int] 
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
     if not enhn_gain_limit >= 1.0:
         raise ValueError("enhn_gain_limit must be >= 1")
-    f = _features(r, d, adm_egl=float(enhn_gain_limit), exact=exact, parts=("adm",))
-    adm2 = f["adm2"]
+    f, _ = _features(r, d, adm_egl=float(enhn_gain_limit), exact=exact, parts=("adm",))
+    adm2 = f[0].to(r.device)
     if return_scales:
-        scales = torch.stack([f[f"adm_scale{s}"] for s in range(4)], dim=1)
+        scales = f[1:5].t().contiguous().to(r.device)
         return _reduce(adm2, reduction), _reduce(scales, reduction)
     return _reduce(adm2, reduction)
 
@@ -1347,8 +1373,8 @@ def vmaf_motion(ref: torch.Tensor, *, bit_depth: Optional[int] = None,
     up to ~2e-5 away from libvmaf on large flat frames).
     """
     r = _to_luma(ref, bit_depth=bit_depth, yuv=yuv, luma=luma, data_range=data_range)
-    f = _features(r, None, exact=exact, parts=("motion",))
-    return _reduce(f["motion2"] if motion2 else f["motion"], reduction)
+    f, _ = _features(r, None, exact=exact, parts=("motion",))
+    return _reduce(f[_MOTION2 if motion2 else _MOTION].to(r.device), reduction)
 
 
 @torch.no_grad()
@@ -1369,8 +1395,9 @@ def vmaf_features(ref: torch.Tensor, dist: torch.Tensor, *,
     up to ~2e-5 away from libvmaf on large flat frames).
     """
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
-    return _clip_features(r, d, adm_egl=adm_enhn_gain_limit,
-                          vif_egl=vif_enhn_gain_limit, exact=exact, pairs=pairs)
+    return _table_dict(_clip_features(r, d, adm_egl=adm_enhn_gain_limit,
+                                      vif_egl=vif_enhn_gain_limit, exact=exact,
+                                      pairs=pairs), r.device)
 
 
 @torch.no_grad()
@@ -1405,12 +1432,12 @@ def vmaf(ref: torch.Tensor, dist: torch.Tensor, *,
     """
     m = load_vmaf_model(model)
     r, d = _prep_pair(ref, dist, bit_depth, yuv, luma, data_range)
-    feats = _clip_features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, exact=exact,
+    table = _clip_features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, exact=exact,
                            pairs=pairs)
-    score = _reduce(m.predict(feats, enable_transform=enable_transform,
-                              disable_clip=disable_clip), reduction)
+    score = _reduce(m._predict_table(table, r.device, enable_transform=enable_transform,
+                                     disable_clip=disable_clip), reduction).to(r.device)
     if return_features:
-        return score, feats
+        return score, _table_dict(table, r.device)
     return score
 
 
@@ -1429,8 +1456,8 @@ def _score_with_neighbours(ref, dist, prev_ref=None, next_ref=None, *,
     m = load_vmaf_model(model)
     kw = dict(bit_depth=bit_depth, yuv=yuv, luma=luma, data_range=data_range)
     r, d = _prep_pair(ref, dist, **kw)
-    out = _features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, exact=exact,
-                    parts=("adm", "vif"))
+    table, _ = _features(r, d, adm_egl=m.adm_egl, vif_egl=m.vif_egl, exact=exact,
+                         parts=("adm", "vif"))
     bd = _scale_of(r)
     seq = [r]
     if prev_ref is not None:
@@ -1442,16 +1469,13 @@ def _score_with_neighbours(ref, dist, prev_ref=None, next_ref=None, *,
         bd = None
     h, w = r.shape[-2:]
     acc = _accumulate(torch.cat(seq, dim=0), None, bd, parts=("motion",), exact=exact)
-    mot = _sad_finish(acc["sad"], h, w)       # mot[k]: seq[k] against seq[k - 1]
-    i = 1 if prev_ref is not None else 0
-    zero = torch.zeros(r.shape[0], dtype=torch.float64, device=r.device)
-    motion = mot[i:i + 1] if prev_ref is not None else zero
-    if next_ref is not None:
-        motion2 = torch.minimum(motion, mot[i + 1:i + 2])
-    else:
-        motion2 = motion
-    out["motion"] = motion
-    out["motion2"] = motion2
-    out["vmaf"] = m.predict(out, enable_transform=enable_transform,
-                            disable_clip=disable_clip)
+    # mot[k]: seq[k] against seq[k - 1]
+    mot = _sad_finish(acc["sad"].cpu().numpy(), h, w)
+    if prev_ref is not None:
+        table[_MOTION] = table[_MOTION2] = float(mot[1])
+        if next_ref is not None:
+            table[_MOTION2] = float(np.minimum(mot[1], mot[2]))
+    out = _table_dict(table, r.device)
+    out["vmaf"] = m._predict_table(table, r.device, enable_transform=enable_transform,
+                                   disable_clip=disable_clip).to(r.device)
     return out
