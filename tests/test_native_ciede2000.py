@@ -83,6 +83,17 @@ def test_options(dev, kernel_calls, kw):
     assert set(kernel_calls) == {"ciede2000"}
 
 
+def test_extreme_weights(dev, kernel_calls):
+    x, y = images((1, 3, 60, 71), 4, torch.uint8, dev)
+    for kw in (dict(kL=1e6, kC=1e6), dict(kC=1e-6, kH=1e-6), dict(kL=1e-6, kC=1e6)):
+        check(x, y, tol=1e-5, **kw)
+    assert set(kernel_calls) == {"ciede2000"}
+    kernel_calls.clear()
+    for kw in (dict(kL=float("inf")), dict(kC=float("inf"), kH=1e30)):
+        check(x, y, tol=1e-5, **kw)
+    assert not kernel_calls
+
+
 def flat(colours, dev, dtype=torch.float32, hw=(4, 5)):
     """One flat image per colour."""
     return torch.as_tensor(colours).view(-1, 3, 1, 1).expand(-1, -1, *hw).to(dev, dtype)

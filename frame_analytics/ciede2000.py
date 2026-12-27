@@ -309,7 +309,9 @@ def ciede2000(
         raise ValueError(f"ciede2000 needs 3-channel RGB, got {x4.shape[1]} channels")
     L = float(data_range) if data_range is not None else _F._infer_data_range(x4)
     wdt = _F._work_dtype(x4, dtype)
-    if not return_map and _iqa_native.usable(x4, y4, wdt):
+    # (weights beyond this, up to inf to leave a term out, overflow its float32)
+    if (not return_map and all(1e-6 <= k <= 1e6 for k in (kL, kC, kH))
+            and _iqa_native.usable(x4, y4, wdt)):
         try:
             out = _native(x4, y4, L, float(kL), float(kC), float(kH))
             return out[:-1] if reduction == "none" else out[-1]
