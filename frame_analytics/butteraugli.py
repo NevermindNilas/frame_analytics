@@ -48,6 +48,9 @@ Conventions this follows exactly
 Ported from ``lib/jxl/butteraugli/butteraugli.cc`` (libjxl, BSD-3-Clause,
 ``weights/LICENSE.libjxl``).  The one arithmetic difference is ``log`` where
 the C++ uses a rational approximation of it.
+
+Forward float32 scoring runs in ``csrc/iqa/butteraugli.{cu,cpp}``; the PyTorch
+formulation below serves gradients, float64 and machines without a compiler.
 """
 
 from __future__ import annotations
@@ -59,10 +62,12 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from ._metric_utils import _no_autocast, per_image_pair
 from .functional import (_maybe_compile, _prep, _safe_positive_power,
                          _safe_sqrt, _separable_conv, _work_dtype)
-from .ssimulacra2 import _blur_h, _blur_v, _downsample2, _linearize_pair
+from .ssimulacra2 import (_blur_h, _blur_v, _downsample2, _linear_lut,
+                          _linearize_pair)
 
 __all__ = ["butteraugli"]
 
@@ -430,13 +435,19 @@ def _combine_fused(s0, s1, asym, xmul):
     return _combine(s0, s1, asym, xmul, _malta_fused)
 
 
+def _nan_stays(out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """The ``_safe_*`` roots and powers map NaN to 0, which here would score a
+    broken frame as a perfect one."""
+    return torch.where(x.isnan(), x, out)
+
+
 def _finish(full: torch.Tensor, half: Optional[torch.Tensor]) -> torch.Tensor:
     """Root of the full-size map, plus ``AddSupersampled2x`` of the half one."""
-    d = _safe_sqrt(full)
+    d = _nan_stays(_safe_sqrt(full), full)
     if half is None:
         return d
     h, w = d.shape[-2], d.shape[-1]
-    u = _safe_sqrt(half)
+    u = _nan_stays(_safe_sqrt(half), half)
     u = u.unsqueeze(-1).expand(*u.shape, 2).flatten(-2)[..., :w]
     u = u.unsqueeze(-2).expand(*u.shape[:-1], 2, w).flatten(-3, -2)[..., :h, :]
     return 0.85 * d + 0.5 * u
@@ -502,13 +513,54 @@ def _pnorm(d: torch.Tensor, p: float) -> torch.Tensor:
     if p == 3.0:
         a = v * v * v
     else:
-        a = _safe_positive_power(v, p)
+        a = _nan_stays(_safe_positive_power(v, p), v)
     b = a * a
     total = 0.0
     for q, t in ((p, a), (2.0 * p, b), (4.0 * p, b * b)):
         m = t.sum(-1, dtype=torch.float64).sum(-1) / (v.shape[1] * v.shape[2])
-        total = total + _safe_positive_power(m, 1.0 / q)
+        total = total + _nan_stays(_safe_positive_power(m, 1.0 / q), m)
     return total / 3.0
+
+
+def _map(x4, y4, L, linear, wdt, bh, bw, args):
+    """The difference map in PyTorch, padding of small images included."""
+    big = 2 * x4.shape[0] * x4.shape[2] * x4.shape[3] >= _COMPILE_MIN_PX
+    with _no_autocast(x4):
+        if linear:
+            lin0, lin1 = x4.to(wdt) / L, y4.to(wdt) / L
+        else:
+            linz = (_compiled_copy(_linearize_pair, wdt, x4, dynamic=True) if big
+                    else _linearize_pair)
+            lin0, lin1 = linz(x4, y4, 1.0 / L, wdt)
+
+        if bh or bw:
+            pad = (bw // 2, bw - bw // 2, bh // 2, bh - bh // 2)
+            lin0 = F.pad(lin0, pad, mode="replicate")
+            lin1 = F.pad(lin1, pad, mode="replicate")
+
+        full = _scale(lin0, lin1, 0, *args)
+        half = None
+        if min(lin0.shape[-2:]) >= 15:                      # half size still >= 8
+            half = _scale(_downsample2(lin0), _downsample2(lin1), 1, *args)
+        return (_compiled_copy(_finish, "", full) if big else _finish)(full, half)
+
+
+def _native(x4, y4, L, it, asym, xmul, linear, pnorm, want_map):
+    """``(N,)`` float64 scores or the ``(N,1,H,W)`` float32 map, sides >= 8."""
+    x4, y4, code, (n, _, h, w), strides = _iqa_native.pair(x4, y4)
+    dev = x4.device
+    if want_map:
+        out = torch.empty(n, 1, h, w, dtype=torch.float32, device=dev)
+    else:
+        out = torch.empty(n, dtype=torch.float64, device=dev)
+    lut = None
+    if x4.dtype is torch.uint8:
+        lut = (_cached(("lut", L, dev), lambda: (torch.arange(256, dtype=torch.float64) / L)
+                       .float().to(dev)) if linear else _linear_lut(L, dev))
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "butteraugli", "ppi iii lll di p dddd i p", x4, y4, code, n, h, w, *strides,
+        1.0 / L, int(linear), lut, it, asym, xmul, pnorm or 0.0, int(want_map), out)
+    return out
 
 
 def butteraugli(
@@ -581,31 +633,32 @@ def butteraugli(
     elif c != 3:
         raise ValueError(f"Butteraugli needs 1- or 3-channel RGB, got {c} channels")
 
-    big = 2 * x4.shape[0] * x4.shape[2] * x4.shape[3] >= _COMPILE_MIN_PX
-    with _no_autocast(x4):
-        if linear:
-            lin0, lin1 = x4.to(wdt) / L, y4.to(wdt) / L
-        else:
-            linz = (_compiled_copy(_linearize_pair, wdt, x4, dynamic=True) if big
-                    else _linearize_pair)
-            lin0, lin1 = linz(x4, y4, 1.0 / L, wdt)
+    args = (float(intensity_target), float(hf_asymmetry), float(xmul))
+    h, w = x4.shape[-2:]
+    bh, bw = max(8 - h, 0), max(8 - w, 0)                   # ButteraugliDiffmapSmall
+    d = None
+    # (a negative xmul can take the squared map below zero, which only _finish clamps)
+    if args[2] >= 0 and _iqa_native.usable(x4, y4, wdt):
+        try:
+            x8, y8 = x4, y4
+            if bh or bw:
+                iy = (torch.arange(h + bh, device=x4.device) - bh // 2).clamp(0, h - 1)
+                ix = (torch.arange(w + bw, device=x4.device) - bw // 2).clamp(0, w - 1)
+                x8, y8 = (t[:, :, iy][..., ix] for t in (x4, y4))
+            want_map = return_map or bool(bh or bw)
+            d = _native(x8, y8, L, *args, linear, None if pnorm is None else float(pnorm),
+                        want_map)
+            if not want_map:
+                if reduction == "none":
+                    return d
+                return d[0] if d.shape[0] == 1 else d.mean()
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("Butteraugli", exc)
 
-        h, w = lin0.shape[-2], lin0.shape[-1]
-        bh, bw = max(8 - h, 0), max(8 - w, 0)               # ButteraugliDiffmapSmall
-        if bh or bw:
-            pad = (bw // 2, bw - bw // 2, bh // 2, bh - bh // 2)
-            lin0 = F.pad(lin0, pad, mode="replicate")
-            lin1 = F.pad(lin1, pad, mode="replicate")
-
-        args = (float(intensity_target), float(hf_asymmetry), float(xmul))
-        full = _scale(lin0, lin1, 0, *args)
-        half = None
-        if min(lin0.shape[-2:]) >= 15:                      # half size still >= 8
-            half = _scale(_downsample2(lin0), _downsample2(lin1), 1, *args)
-        d = (_compiled_copy(_finish, "", full) if big else _finish)(full, half)
-        if bh or bw:
-            d = d[..., bh // 2:bh // 2 + h, bw // 2:bw // 2 + w]
-
+    if d is None:
+        d = _map(x4, y4, L, linear, wdt, bh, bw, args)
+    if bh or bw:
+        d = d[..., bh // 2:bh // 2 + h, bw // 2:bw // 2 + w]
     if return_map:
         return d
     if pnorm is None:
