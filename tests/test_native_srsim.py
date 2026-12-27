@@ -40,6 +40,13 @@ def test_downsampled(calls, device, fn, hw):
 
 
 @BOTH
+@pytest.mark.parametrize("hw", [(1537, 1799), (2305, 2311)])     # by 6 and 9: other pieces of the window
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.float32])
+def test_large_windows(calls, device, fn, hw, dtype):
+    ns.check(calls, fn, (1, 3) + hw, device, dtype)
+
+
+@BOTH
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16, torch.float32])
 def test_dtypes(calls, device, fn, dtype):
     ns.check(calls, fn, (1, 3, 70, 66), device, dtype)

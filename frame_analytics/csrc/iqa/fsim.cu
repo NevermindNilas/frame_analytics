@@ -636,10 +636,13 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
     const scalar_t* xp = static_cast<const scalar_t*>(x);
     const scalar_t* yp = static_cast<const scalar_t*>(y);
     const dim3 grid(div_up(d.w, FRONT_W), div_up(d.h, FRONT_H), I);
-    if (chroma)
-      front_kernel<scalar_t, 3><<<grid, FRONT_W * FRONT_H, 0, st>>>(xp, yp, F, fp(o_planes), zero, n_zero);
-    else
-      front_kernel<scalar_t, 1><<<grid, FRONT_W * FRONT_H, 0, st>>>(xp, yp, F, fp(o_planes), zero, n_zero);
+    with_piece<scalar_t>(f, [&](auto piece) {
+      using PIECE = decltype(piece);
+      if (chroma)
+        front_kernel<scalar_t, 3, PIECE><<<grid, FRONT_W * FRONT_H, 0, st>>>(xp, yp, F, fp(o_planes), zero, n_zero);
+      else
+        front_kernel<scalar_t, 1, PIECE><<<grid, FRONT_W * FRONT_H, 0, st>>>(xp, yp, F, fp(o_planes), zero, n_zero);
+    });
   })
   FA_LAUNCH_CHECK();
   FA_FFT_DISPATCH(d.w, {

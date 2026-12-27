@@ -156,35 +156,43 @@ static inline Front make_front(const Shape& s, int f, int off, int edge, int h, 
   return F;
 }
 
-// Sums over a 4 x 4 (or smaller) piece of the window: rows y ... y + ny - 1,
+// Sums over an R x Q (or smaller) piece of the window: rows y ... y + ny - 1,
 // columns x ... x + nx - 1, three channels. All loads are issued before the
 // first is used -- one DRAM latency per piece, not one per pixel. The piece
 // overlaps the image; rows and columns off it count as zero or as the edge.
-template <typename T>
-__device__ __forceinline__ void piece_sum(const T* const (&p)[3], int C, const Front& F, int64_t base,
+template <int R, int Q, typename T>
+__device__ __forceinline__ void piece_sum(const T* const (&p)[3], const Front& F, int64_t base,
                                           int y, int ny, int x, int nx, float (&s)[3]) {
-  float v[4][3][4];
+  constexpr int G = Q < 4 ? Q : 4;           // columns summed first
+  static_assert(Q == 1 || Q == 2 || Q % 4 == 0, "whole groups");
+  float v[R][3][Q];
 #pragma unroll
-  for (int r = 0; r < 4; ++r) {
+  for (int r = 0; r < R; ++r) {
     const int yi = y + r, yc = min(max(yi, 0), F.s.h - 1);
     const bool on_y = r < ny && (F.edge == EDGE_CLAMP || yc == yi);
 #pragma unroll
     for (int c = 0; c < 3; ++c)
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < Q; ++i) {
         const int xi = x + i, xc = min(max(xi, 0), F.s.w - 1);
-        const bool on = c < C && on_y && i < nx && (F.edge == EDGE_CLAMP || xc == xi);
+        const bool on = c < F.s.c && on_y && i < nx && (F.edge == EDGE_CLAMP || xc == xi);
         v[r][c][i] = on ? ld(p[c], base + yc * F.s.sh + xc) : 0.0f;
       }
   }
 #pragma unroll
-  for (int r = 0; r < 4; ++r)
+  for (int r = 0; r < R; ++r)
 #pragma unroll
-    for (int c = 0; c < 3; ++c) s[c] += (v[r][c][0] + v[r][c][1]) + (v[r][c][2] + v[r][c][3]);
+    for (int c = 0; c < 3; ++c)
+#pragma unroll
+      for (int i = 0; i < Q; i += G) {
+        if constexpr (G == 4) s[c] += (v[r][c][i] + v[r][c][i + 1]) + (v[r][c][i + 2] + v[r][c][i + 3]);
+        else if constexpr (G == 2) s[c] += v[r][c][i] + v[r][c][i + 1];
+        else s[c] += v[r][c][i];
+      }
 }
-// bytes by the aligned word: the word a valid byte lives in is always readable
-__device__ __forceinline__ void piece_sum(const unsigned char* const (&p)[3], int C, const Front& F,
-                                          int64_t base, int y, int ny, int x, int nx, float (&s)[3]) {
+// 4 x 4 bytes by the aligned word: the word a valid byte lives in is always readable
+__device__ __forceinline__ void word_sum(const unsigned char* const (&p)[3], int C, const Front& F,
+                                         int64_t base, int y, int ny, int x, int nx, float (&s)[3]) {
   const int xa = min(max(x, 0), F.s.w - 1), xb = max(min(x + nx, F.s.w), xa + 1);
   const int extra = F.edge == EDGE_CLAMP ? nx - (xb - xa) : 0;     // (then x >= 0)
   unsigned int lo[4][3], hi[4][3], lead[4][3];
@@ -218,20 +226,42 @@ __device__ __forceinline__ void piece_sum(const unsigned char* const (&p)[3], in
   }
 }
 
-// Channel sums of the window of output sample (oy, ox).
-template <typename T>
+// Channel sums of the window of output sample (oy, ox), R x Q pixels at a
+// time.
+template <int R, int Q, typename T>
 __device__ __forceinline__ void box_sums(const T* p, const Front& F, int in, int oy, int ox,
                                          float (&s)[3]) {
   const int y0 = oy * F.f - F.off, x0 = ox * F.f - F.off;
   const T* const pc[3] = {p, p + F.s.sc, p + 2 * F.s.sc};
   s[0] = s[1] = s[2] = 0.0f;
-  for (int j = 0; j < F.f; j += 4)
-    for (int i = 0; i < F.f; i += 4) {
-      const int ny = min(4, F.f - j), nx = min(4, F.f - i);
+  for (int j = 0; j < F.f; j += R)
+    for (int i = 0; i < F.f; i += Q) {
+      const int ny = min(R, F.f - j), nx = min(Q, F.f - i);
       if (F.edge == EDGE_ZERO && (y0 + j >= F.s.h || x0 + i >= F.s.w || y0 + j + ny <= 0 || x0 + i + nx <= 0))
         continue;
-      piece_sum(pc, F.s.c, F, in * F.s.sn, y0 + j, ny, x0 + i, nx, s);
+      if constexpr (std::is_same<T, unsigned char>::value && R == 4 && Q == 4)
+        word_sum(pc, F.s.c, F, in * F.s.sn, y0 + j, ny, x0 + i, nx, s);
+      else
+        piece_sum<R, Q>(pc, F, in * F.s.sn, y0 + j, ny, x0 + i, nx, s);
     }
+}
+
+// fn(Piece<R, Q>) with the pieces that suit samples T and windows of f. Up to 16
+// pixels, a row of the window goes in one step: memory comes in sectors of 32
+// bytes, and by the time a second step asks for the rest of one, the other
+// blocks have pushed it out of both caches -- frames larger than those were read
+// twice. 48 loads are as many as leave two blocks room for their registers. A
+// kernel for each piece, not one for all: that one's code pushes the next
+// launch's out of the instruction cache.
+template <int R_, int Q_> struct Piece { static constexpr int R = R_, Q = Q_; };
+template <typename T, class Fn>
+static inline void with_piece(int f, const Fn& fn) {
+  if (f == 1) fn(Piece<1, 1>{});
+  else if (f == 2) fn(Piece<2, 2>{});
+  else if constexpr (std::is_same<T, unsigned char>::value) fn(Piece<4, 4>{});
+  else if (f <= 4) fn(Piece<4, 4>{});
+  else if (f <= 8) fn(Piece<2, 8>{});
+  else fn(Piece<1, 16>{});
 }
 
 // The part of the window of output sample (oy, ox) the constant counts for.
@@ -255,14 +285,14 @@ __device__ __forceinline__ void mix_planes(const Front& F, const float (&s)[3], 
 // The decimated planes of both images: planes[2 n + side][p][y][x], a tile of
 // FRONT_W x FRONT_H samples (one per thread) at tile position (ty, tx).
 constexpr int FRONT_W = 32, FRONT_H = 8;
-template <typename T, int P>
+template <typename T, int P, class PIECE>
 __device__ __forceinline__ void front_tile(const T* __restrict__ x, const T* __restrict__ y,
                                            const Front& F, int im, int ty, int tx,
                                            float* __restrict__ planes) {
   const int t = threadIdx.x, oy = ty * FRONT_H + t / FRONT_W, ox = tx * FRONT_W + t % FRONT_W;
   if (oy >= F.h || ox >= F.w) return;
   float s[3], v[P];
-  box_sums(im & 1 ? y : x, F, im >> 1, oy, ox, s);
+  box_sums<PIECE::R, PIECE::Q>(im & 1 ? y : x, F, im >> 1, oy, ox, s);
   mix_planes<P>(F, s, coverage(F, oy, ox), v);
   const int64_t px = static_cast<int64_t>(F.h) * F.w;
   float* out = planes + static_cast<int64_t>(im) * F.planes * px + static_cast<int64_t>(oy) * F.w + ox;
@@ -270,13 +300,13 @@ __device__ __forceinline__ void front_tile(const T* __restrict__ x, const T* __r
   for (int p = 0; p < P; ++p) if (p < F.planes) out[p * px] = v[p];
 }
 
-template <typename T, int P>
+template <typename T, int P, class PIECE>
 __global__ void front_kernel(const T* __restrict__ x, const T* __restrict__ y, Front F,
                              float* __restrict__ planes, int* __restrict__ zero, int64_t nzero) {
   const int64_t bid = (static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
   const int64_t all = static_cast<int64_t>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
   for (int64_t i = bid * blockDim.x + threadIdx.x; i < nzero; i += all) zero[i] = 0;
-  front_tile<T, P>(x, y, F, blockIdx.z, blockIdx.y, blockIdx.x, planes);
+  front_tile<T, P, PIECE>(x, y, F, blockIdx.z, blockIdx.y, blockIdx.x, planes);
 }
 
 // --------------------------------------------------------------------------

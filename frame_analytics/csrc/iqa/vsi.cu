@@ -126,15 +126,17 @@ __device__ __forceinline__ int first_sample(int node, int in) {
   return node == 0 ? 0 : min(max(2 * S * node + S - in + 2 * in - 1, 0) / (2 * in), S);
 }
 
-// The samples of the picture between a tile's input pixels go with the tile:
-// what they read is in the cache then.
-template <typename T>
+// The samples of the picture between a tile's input pixels go with the tile, so
+// that they share what is in the cache. They go first if the windows alone fill
+// it; bytes do not, and there the windows had better not wait for the samples.
+template <typename T, class PIECE>
 __global__ void vsi_front_kernel(const T* __restrict__ x, const T* __restrict__ y, Front F, Args a, int64_t nzero) {
   const int64_t bid = (static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
   const int64_t all = static_cast<int64_t>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
   for (int64_t i = bid * blockDim.x + threadIdx.x; i < nzero; i += all) a.counters[i] = 0;
   const int im = blockIdx.z, ty = blockIdx.y, tx = blockIdx.x;
-  front_tile<T, 3>(x, y, F, im, ty, tx, a.planes);
+  constexpr bool FIRST = sizeof(T) > 1;
+  if (!FIRST) front_tile<T, 3, PIECE>(x, y, F, im, ty, tx, a.planes);
   const int d0 = first_sample(ty * FRONT_H * F.f, a.s.h), e0 = first_sample(tx * FRONT_W * F.f, a.s.w);
   const int d1 = ty + 1 == static_cast<int>(gridDim.y) ? S : first_sample((ty + 1) * FRONT_H * F.f, a.s.h);
   const int e1 = tx + 1 == static_cast<int>(gridDim.x) ? S : first_sample((tx + 1) * FRONT_W * F.f, a.s.w);
@@ -147,6 +149,7 @@ __global__ void vsi_front_kernel(const T* __restrict__ x, const T* __restrict__ 
     lab[S * S + d * S + e] = v.y;
     lab[2 * S * S + d * S + e] = v.z;
   }
+  if (FIRST) front_tile<T, 3, PIECE>(x, y, F, im, ty, tx, a.planes);
 }
 
 // --------------------------------------------------------------------------
@@ -537,8 +540,10 @@ FA_API int fa_iqa_cuda_vsi(const void* x, const void* y, int dtype, int N, int C
   const Front F = make_front(a.s, f, 0, EDGE_CLAMP, a.h, a.w, 3, k);
   const dim3 grid(div_up(a.w, FRONT_W), div_up(a.h, FRONT_H), I);
   FA_IQA_DISPATCH(dtype, {
-    vsi_front_kernel<scalar_t><<<grid, FRONT_W * FRONT_H, 0, st>>>(
-        static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), F, a, n_zero);
+    with_piece<scalar_t>(f, [&](auto piece) {
+      vsi_front_kernel<scalar_t, decltype(piece)><<<grid, FRONT_W * FRONT_H, 0, st>>>(
+          static_cast<const scalar_t*>(x), static_cast<const scalar_t*>(y), F, a, n_zero);
+    });
   })
   FA_LAUNCH_CHECK();
   steps_kernel<<<(2 * ROW_TASKS + COL_TASKS + tiles) * N, THREADS, 0, st>>>(a, static_cast<int>(tiles));
