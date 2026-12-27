@@ -88,7 +88,7 @@ FA_INLINE Hue hue_terms(vf pa, vf b1, vf qa, vf b2) {
   const vf hx = select(near, p1 + p2, with_sign(one, sgn) * (r2 - r1));
   const vf hy = select(near, r1 + r2, with_sign(one, sgn) * (p1 - p2));
   // with an achromatic colour dH is 0 and the mean hue no longer matters
-  const vf rn = one / (vsqrt(fmadd(hx, hx, hy * hy)) + tiny);
+  const vf rn = one / vsqrt(fmadd(hx, hx, fmadd(hy, hy, tiny)));    // (c and s never exceed 1)
   return {dH, C2p - C1p, half * (C1p + C2p), hx * rn, hy * rn};
 }
 

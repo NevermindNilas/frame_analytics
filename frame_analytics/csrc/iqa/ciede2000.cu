@@ -131,9 +131,10 @@ __device__ __forceinline__ float delta_e(const Lab& p, const Lab& q, const Weigh
   return q_sqrt(fmaxf(fmaf(l, l, fmaf(ch, ch, fmaf(h, h, RT * ch * h))), 0.0f));
 }
 
-// Rows of W pixels, `total` of them in all (a dense image is one int64_t run cut
+// Rows of W pixels, `total` of them in all (a dense image is one long run cut
 // into rows of any width). WORD: uint8 planes on 4-byte boundaries, read four
-// pixels at a time.
+// pixels at a time; the last word of a row may hold up to three bytes past it,
+// which are readable (aligned, in the same word as a pixel) and not counted.
 struct Run { int w, h; int64_t total, sn, sc, sh; };
 
 template <typename T, bool WORD>
@@ -229,7 +230,7 @@ FA_API int fa_iqa_cuda_ciede2000(const void* x, const void* y, int dtype, int N,
     g.h = static_cast<int>((total + 1023) / 1024);
   }
   const int bw = NT * (word ? 4 : 1);
-  const int rows = max(16 / (word ? 4 : 1), 1);
+  const int rows = max(16 / (word ? 4 : 1), div_up(g.h, 65535));
   const dim3 grid(div_up(g.w, bw), div_up(g.h, rows), N);
   if (!work) {                        // for the narrower blocks: an upper bound
     if (!work_bytes) return FA_E_ARG;

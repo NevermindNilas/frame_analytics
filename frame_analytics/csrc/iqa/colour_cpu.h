@@ -58,8 +58,8 @@ struct SrgbTable {
   }
 };
 
-// n samples of any dtype -> scaled linear light; NaN stays NaN. out has room
-// for n rounded up to whole vectors.
+// n samples of any dtype -> scaled linear light; NaN stays NaN. Pads out with
+// zeros to whole vectors.
 template <typename T>
 FA_INLINE void decode_row(const T* FA_RESTRICT p, int n, float inv_range, const SrgbTable&,
                           float* FA_RESTRICT out) {
@@ -71,6 +71,7 @@ template <>
 FA_INLINE void decode_row<uint8_t>(const uint8_t* FA_RESTRICT p, int n, float, const SrgbTable& t,
                                    float* FA_RESTRICT out) {
   for (int i = 0; i < n; ++i) out[i] = t.lin[p[i]];
+  for (int i = n; i % VL; ++i) out[i] = 0.0f;
 }
 
 }  // namespace iqa

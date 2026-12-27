@@ -117,6 +117,16 @@ def test_random_colours(dev, kernel_calls, kind, dtype):
     assert kernel_calls
 
 
+def test_near_black_colours(dev, kernel_calls):
+    """Samples over the whole exponent range of float32, down to subnormals."""
+    g = torch.Generator().manual_seed(3)
+    a, b = (10.0 ** (-40 * torch.rand(2, 3000, 3, generator=g, dtype=torch.float64))).float()
+    x, y = flat(a, dev, hw=(1, 1)), flat(b, dev, hw=(1, 1))
+    kw = dict(data_range=1.0, reduction="none")
+    assert (fa.ciede2000(x, y, **kw) - ref(x, y, **kw)).abs().max() < 1e-4
+    assert kernel_calls
+
+
 def test_published_pairs(dev, kernel_calls):
     """The pairs of Sharma et al. (2005) inside the sRGB gamut, but for those
     whose hues are opposite to the last digit: RGB cannot hold them."""

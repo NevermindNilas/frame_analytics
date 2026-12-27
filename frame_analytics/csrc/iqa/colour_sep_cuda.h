@@ -76,6 +76,7 @@ struct Layout {
   static constexpr int ROUNDS = (S * GW + NT - 1) / NT;             // quads per thread
   static constexpr int LUT = off(M::NC) + REST * S;
   static constexpr int BYTES = (LUT + 128) * 8;
+  static_assert(BW <= 32 && S + 2 * R <= 256, "");   // the masks of a REDO, in the table's place
   static_assert((PX == 2 || PX == 4) && BW * S <= NT * PX && Q * NT == S * BW && S % 2 == 0 && NT % (BW / 2) == 0, "");
 };
 
@@ -330,29 +331,25 @@ __device__ __forceinline__ bool has_nan(const Raw<false>& raw) {
   return bad;
 }
 
-// Bit q < n: do the filters at column x and row y + q reach a NaN?
-__device__ __forceinline__ unsigned int nan_mask(const Input& in, int64_t base, int x, int y, int n) {
-  const Shape& s = in.s;
-  const int R = in.reach, x0 = max(x - R, 0), across = min(x + R, s.w - 1) - x0 + 1;
+// Set the bits of the strip's columns whose filters reach a NaN of this quad.
+// (A repeated or reflected pixel past the border reaches no column that the
+// pixel itself does not.)
+__device__ __forceinline__ void mark_nan(const Raw<true>&, int, int, int, unsigned int*) {}
+__device__ __forceinline__ void mark_nan(const Raw<false>& raw, int gx, int reach, int width, unsigned int* columns) {
   unsigned int mask = 0;
   #pragma unroll 1
-  for (int j = max(y - R, 0); j <= min(y + n - 1 + R, s.h - 1); ++j) {
+  for (int j = 0; j < 4; ++j) {
     bool bad = false;
-    #pragma unroll 1
-    for (int i = 0; i < 6 * across && !bad; ++i) {       // image, channel, column
-      const int k = i / across;
-      const int64_t at = base + (k % 3) * s.sc + j * s.sh + x0 + i % across;
-      const void* p = k < 3 ? in.x : in.y;
-      const float v = in.dtype == FA_F32 ? ld(static_cast<const float*>(p), at)
-                    : in.dtype == FA_F16 ? ld(static_cast<const half_t*>(p), at)
-                                         : ld(static_cast<const bf16_t*>(p), at);
-      bad = v != v;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+      const float4 t = raw.v[i];
+      const float v = j == 0 ? t.x : j == 1 ? t.y : j == 2 ? t.z : t.w;
+      bad |= v != v;
     }
-    #pragma unroll 1
-    for (int q = 0; bad && q < n; ++q)
-      if (abs(j - y - q) <= R) mask |= 1u << q;
+    const int lo = max(gx + j - reach, 0), hi = min(gx + j + reach, width - 1);
+    if (bad && lo <= hi) mask |= (0xffffffffu >> (31 - (hi - lo))) << lo;
   }
-  return mask;
+  if (mask) atomicOr(columns, mask);
 }
 
 // scaled linear light of the four pixels, channel i (x: 0..2, y: 3..5)
@@ -389,11 +386,12 @@ __device__ __forceinline__ void stage_quad(float2* buf, const Raw<U8>& raw, int 
 
 // One strip segment; the caller's threads return their share of its error. bad:
 // did this one read a NaN (which counts as 0 on its way through the filters)?
-// SKIP: leave out every pixel whose filters reach one.
+// SKIP: leave out every pixel whose filters reach one; `reached` then holds a
+// mask of the strip's columns for each of the last S + 2R rows.
 template <class M, bool U8, bool PLAIN, bool SKIP>
 __device__ __forceinline__ FF march(const Input& in, int x0, int y0, int rows, int64_t base,
                                     const typename M::Par& par, float2* buf, const float* lut,
-                                    bool& bad) {
+                                    unsigned int* reached, bool& bad) {
   using L = Layout<M>;
   const auto cs = std::make_integer_sequence<int, M::NC>();
   const Shape& s = in.s;
@@ -404,6 +402,8 @@ __device__ __forceinline__ FF march(const Input& in, int x0, int y0, int rows, i
   const int hx = L::PX * (L::PX == 4 ? tid % 4 + tid % (2 * PR) / 8 * 4 : tid % PR);
   const int x = tid % L::BW, row = tid / L::BW * L::Q;
   FF sum = {0.0f, 0.0f};
+  // row y0 + r of the image, r >= -R
+  const auto columns = [=](int r) { return reached + (r + M::R) % (L::S + 2 * M::R); };
 
   int next = y0 - M::R;                          // the next row to read
   Raw<U8> raw[L::ROUNDS];
@@ -422,12 +422,18 @@ __device__ __forceinline__ FF march(const Input& in, int x0, int y0, int rows, i
   // `top`: the output row that slot 0 of this step computes, relative to y0
   __syncthreads();                               // the table is written
   for (int top = -2 * M::R; top < rows; top += L::S) {
+    if (SKIP) {
+      __syncthreads();                           // the last step's pixels are done
+      if (tid < L::S) *columns(top + M::R + tid) = 0;
+    }
     slide<M>(buf, tid);
     #pragma unroll
     for (int i = 0; i < L::ROUNDS; ++i) {
       const int k = tid + i * L::NT, r = k / L::GW;
       if (r < L::S) {
-        if (!SKIP) bad |= has_nan(raw[i]);         // (not in `read`: that would wait for the load)
+        // (not in `read`: that would wait for the load)
+        if (SKIP) mark_nan(raw[i], 4 * (k % L::GW) - L::RA, in.reach, L::BW, columns(top + M::R + r));
+        else bad |= has_nan(raw[i]);
         stage_quad<M, U8>(buf, raw[i], r, 4 * (k % L::GW) - L::RA, in.inv_l, lut, par);
       }
     }
@@ -447,13 +453,17 @@ __device__ __forceinline__ FF march(const Input& in, int x0, int y0, int rows, i
     if (x0 + x < s.w && top + row + L::Q > 0 && top + row < rows) {
       float2 acc[L::Q][M::NOUT];
       all_cols<M>(par, buf, x, row, acc, cs);
-      unsigned int dead = 0;
-      if (SKIP) dead = nan_mask(in, base, x0 + x, y0 + top + row, L::Q);
       #pragma unroll
       for (int q = 0; q < L::Q; ++q) {
         const float e = M::error(acc[q], par);
         const int o = top + row + q;
-        if (o >= 0 && o < rows && !(dead >> q & 1u)) sum.add(e);
+        bool count = o >= 0 && o < rows;
+        if (SKIP && count) {
+          unsigned int mask = 0;
+          for (int j = o - in.reach; j <= o + in.reach; ++j) mask |= *columns(j);
+          count = !(mask >> x & 1u);
+        }
+        if (count) sum.add(e);
       }
     }
     if (L::ROUNDS > 2 && top + L::S < rows) read();
@@ -470,7 +480,7 @@ struct Cut {
 
 // The PyTorch path lets a NaN spread and then counts the pixels it reached as 0.
 // Here a block that reads one, which costs next to nothing to notice, leaves NaN
-// for its sum, and a second launch (REDO) does those blocks again pixel by pixel.
+// for its sum, and a second launch (REDO) does those blocks again.
 template <class M, bool U8, bool REDO>
 __global__ __launch_bounds__(M::NT) void strip_kernel(Input in, Cut cut, typename M::Par par, SrgbTable tab,
                                                    double* __restrict__ partial) {
@@ -487,9 +497,10 @@ __global__ __launch_bounds__(M::NT) void strip_kernel(Input in, Cut cut, typenam
   if (U8)
     for (int i = threadIdx.x; i < 256; i += L::NT) lut[i] = tab.lin[i];
   const bool plain = !REDO && in.aligned && x0 >= L::RA && x0 + L::BW + L::RA <= s.w;
+  unsigned int* const reached = reinterpret_cast<unsigned int*>(lut);     // (REDO is never U8)
   bool bad = false;
-  const FF sum = plain ? march<M, U8, true, false>(in, x0, y0, rows, base, par, sm, lut, bad)
-                       : march<M, U8, false, REDO>(in, x0, y0, rows, base, par, sm, lut, bad);
+  const FF sum = plain ? march<M, U8, true, false>(in, x0, y0, rows, base, par, sm, lut, reached, bad)
+                       : march<M, U8, false, REDO>(in, x0, y0, rows, base, par, sm, lut, reached, bad);
   // only thread 0 of block_sum has the result, but any of its terms may be NaN
   double v[1] = {bad ? nan("") : sum.value()};
   __syncthreads();
