@@ -29,7 +29,7 @@ struct Sample { int step, across, n; };
 struct Dims {
   int pairs, h, w, hw;       // hw = w / 2 + 1 stored frequencies per row
   int chroma;
-  __host__ __device__ long px() const { return static_cast<long>(h) * w; }
+  __host__ __device__ int64_t px() const { return static_cast<int64_t>(h) * w; }
 };
 
 // --------------------------------------------------------------------------
@@ -43,16 +43,16 @@ __global__ void spectra_kernel(const float* __restrict__ planes, int P, Dims d, 
   constexpr int L = 4;
   float2 *S = smem, *S2 = smem + L * d.w;
   const int im = blockIdx.y, y0 = blockIdx.x * L;
-  const float* p = planes + static_cast<long>(im) * P * d.px();
+  const float* p = planes + static_cast<int64_t>(im) * P * d.px();
   const float ref = plane_level(p, d.h, d.w);    // the filters have no DC response
   const auto load = [&](int l, int i) {
     const int y = y0 + l;
-    return float2{y < d.h ? p[static_cast<long>(y) * d.w + i] - ref : 0.0f, 0.0f};
+    return float2{y < d.h ? p[static_cast<int64_t>(y) * d.w + i] - ref : 0.0f, 0.0f};
   };
   FFT::template run<false, L>(pw, tw, S, S2, load, KeepInShared{});
   for (int e = threadIdx.x; e < L * d.hw; e += blockDim.x) {
     const int y = y0 + e % L, fx = e / L;
-    if (y < d.h) spec[(static_cast<long>(im) * d.hw + fx) * d.h + y] = S[e];
+    if (y < d.h) spec[(static_cast<int64_t>(im) * d.hw + fx) * d.h + y] = S[e];
   }
 }
 
@@ -72,19 +72,19 @@ columns_kernel(const float2* __restrict__ spec, Dims d, FftPlan ph, const float2
   extern __shared__ float2 smem[];
   const int h = d.h, w = d.w, hq = h / 2 + 1;
   const int fx = blockIdx.x, im = blockIdx.y;
-  float2 *X = smem, *S = X + h, *S2 = S + static_cast<long>(L) * h;
-  float* rad = reinterpret_cast<float*>(S + static_cast<long>(L) * cells);
+  float2 *X = smem, *S = X + h, *S2 = S + static_cast<int64_t>(L) * h;
+  float* rad = reinterpret_cast<float*>(S + static_cast<int64_t>(L) * cells);
   float* spr = rad + hq * NS;
-  for (int i = threadIdx.x; i < hq * NS; i += blockDim.x) rad[i] = radial[static_cast<long>(fx) * hq * NS + i];
-  for (int i = threadIdx.x; i < hq * 8; i += blockDim.x) spr[i] = spread[static_cast<long>(fx) * hq * 8 + i];
-  const float2* src = spec + (static_cast<long>(im0 + im) * d.hw + fx) * h;
+  for (int i = threadIdx.x; i < hq * NS; i += blockDim.x) rad[i] = radial[static_cast<int64_t>(fx) * hq * NS + i];
+  for (int i = threadIdx.x; i < hq * 8; i += blockDim.x) spr[i] = spread[static_cast<int64_t>(fx) * hq * 8 + i];
+  const float2* src = spec + (static_cast<int64_t>(im0 + im) * d.hw + fx) * h;
   FFT::template run<false, 1>(ph, tw, S, S2, [&](int, int i) { return src[i]; }, KeepInShared{});
   for (int i = threadIdx.x; i < h; i += blockDim.x) X[i] = S[i];
   __syncthreads();
   const bool twin = fx != 0 && 2 * fx != w;  // -fx is another column
   for (int o = o0; o < o0 + no; ++o) {
     for (int g0 = 0; g0 < (twin ? 2 : 1); g0 += L / 4) {
-      float2* out = Z + (static_cast<long>(im) * no + (o - o0)) * d.px() * NS;
+      float2* out = Z + (static_cast<int64_t>(im) * no + (o - o0)) * d.px() * NS;
       const auto load = [&](int l, int i) {
         const int s = l & 3, g = twin ? g0 + (l >> 2) : 0;
         const bool neg_y = 2 * i >= h + (h & 1);        // i >= (h + 1) / 2
@@ -100,7 +100,7 @@ columns_kernel(const float2* __restrict__ spec, Dims d, FftPlan ph, const float2
       const auto store = [&](int l, int i, float2 v) {
         const int g = g0 + (l >> 2);
         if (g && !twin) return;
-        out[(static_cast<long>(i) * w + (g ? w - fx : fx)) * NS + (l & 3)] = v;
+        out[(static_cast<int64_t>(i) * w + (g ? w - fx : fx)) * NS + (l & 3)] = v;
       };
       FFT::template run<true, L>(ph, tw, S, S2, load, store);
       __syncthreads();
@@ -125,12 +125,12 @@ rows_kernel(const float2* __restrict__ Z, Dims d, FftPlan pw, const float2* __re
   const int w = d.w, y = blockIdx.x, im = blockIdx.y, tid = threadIdx.x;
   float* amps = reinterpret_cast<float*>(smem);     // amplitude so far
   float2 *S = smem + (w + 1) / 2, *S2 = S + NS * w;
-  const long row = static_cast<long>(y) * w, at = static_cast<long>(im0 + im) * d.px() + row;
+  const int64_t row = static_cast<int64_t>(y) * w, at = static_cast<int64_t>(im0 + im) * d.px() + row;
   for (int o = o0; o < o0 + no; ++o) {
-    const float2* in = Z + ((static_cast<long>(im) * no + (o - o0)) * d.px() + row) * NS;
+    const float2* in = Z + ((static_cast<int64_t>(im) * no + (o - o0)) * d.px() + row) * NS;
     FFT::template run<true, NS>(pw, tw, S, S2, [&](int l, int i) { return in[i * NS + l]; },
                                 KeepInShared{});
-    const long plane = static_cast<long>(im0 + im) * NO + o;
+    const int64_t plane = static_cast<int64_t>(im0 + im) * NO + o;
     for (int i = tid; i < w; i += blockDim.x) {
       float2 r[NS];
       float2 sum = {0.0f, 0.0f};
@@ -295,7 +295,7 @@ constexpr int SAMPLE = KEPT * SEL_T, SPREAD = 181;    // +-4 standard deviations
 
 // Capacity of the candidate list of a map of px samples.
 // The bracket holds 2 * SPREAD / SAMPLE = 4.4% of it, give or take.
-__host__ __device__ __forceinline__ int list_cap(long px) {
+__host__ __device__ __forceinline__ int list_cap(int64_t px) {
   return static_cast<int>(px < KEPT * SEL_T ? px : KEPT * SEL_T + px / 12);
 }
 
@@ -322,21 +322,21 @@ __device__ __forceinline__ void bracket_task(const float* __restrict__ sample, i
 __global__ void __launch_bounds__(SEL_T, 4)
 select_kernel(const float* __restrict__ fine, const float* __restrict__ sample, int sampled, Dims d,
               const double4 noise, int* counters,
-              Bracket* __restrict__ br, float* __restrict__ lists, float* __restrict__ thresh) {
+              Bracket* br, float* __restrict__ lists, float* __restrict__ thresh) {
   __shared__ Digits dig;
   __shared__ int count, first, flag;
   const int tid = threadIdx.x, n = static_cast<int>(d.px()), maps = 2 * d.pairs * NO;
   const int parts = (n + SEL_T * SEL_G - 1) / (SEL_T * SEL_G);
   int task = draw_ticket(counters, &first);
   if (task < maps) {
-    bracket_task(sample + static_cast<long>(task) * sampled, sampled, br + task, dig);
+    bracket_task(sample + static_cast<int64_t>(task) * sampled, sampled, br + task, dig);
     end_step(counters + 1);
     return;
   }
   task -= maps;
   const int map = task / parts, cap = list_cap(d.px());
   const float* q = fine + map * d.px();
-  float* list = lists + static_cast<long>(map) * cap;
+  float* list = lists + static_cast<int64_t>(map) * cap;
   float v[SEL_G];
   const int base = task % parts * SEL_T * SEL_G + tid * SEL_G;
 #pragma unroll
@@ -418,8 +418,8 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy, 
   __shared__ int flag;
   const int n = blockIdx.z, tid = threadIdx.x;
   const int x0 = blockIdx.x * BW, y0 = blockIdx.y * BH;
-  const long px = d.px();
-  const float* pl = planes + 2L * n * P * px;
+  const int64_t px = d.px();
+  const float* pl = planes + INT64_C(2) * n * P * px;
   constexpr int HALO = (2 * SH * SW + POOL_T - 1) / POOL_T;
   float v[HALO], en[ROUNDS][2 * NO], an[ROUNDS][2], c[ROUNDS][4], th[2 * NO];
 #pragma unroll
@@ -427,16 +427,16 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy, 
     const int e = tid + j * POOL_T, side = e >= SH * SW, i = e - side * SH * SW;
     const int gy = y0 + i / SW - 1, gx = x0 + i % SW - 1;
     const bool in = i < SH * SW && gy >= 0 && gx >= 0 && gy < d.h && gx < d.w;
-    v[j] = in ? pl[side * P * px + static_cast<long>(gy) * d.w + gx] : 0.0f;
+    v[j] = in ? pl[side * P * px + static_cast<int64_t>(gy) * d.w + gx] : 0.0f;
   }
 #pragma unroll
   for (int j = 0; j < ROUNDS; ++j) {
-    const long at = static_cast<long>(min(y0 + tid / BW + j * (POOL_T / BW), d.h - 1)) * d.w
+    const int64_t at = static_cast<int64_t>(min(y0 + tid / BW + j * (POOL_T / BW), d.h - 1)) * d.w
                     + min(x0 + tid % BW, d.w - 1);
 #pragma unroll
-    for (int o = 0; o < 2 * NO; ++o) en[j][o] = energy[(2L * n * NO + o) * px + at];
-    an[j][0] = amp[2L * n * px + at];
-    an[j][1] = amp[(2L * n + 1) * px + at];
+    for (int o = 0; o < 2 * NO; ++o) en[j][o] = energy[(INT64_C(2) * n * NO + o) * px + at];
+    an[j][0] = amp[INT64_C(2) * n * px + at];
+    an[j][1] = amp[(INT64_C(2) * n + 1) * px + at];
     if (P == 3) {
       c[j][0] = pl[px + at];
       c[j][1] = pl[4 * px + at];
@@ -463,9 +463,9 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy, 
       pc[side] = an[j][side] > 0.0f ? e * fast_rcp(an[j][side]) : 0.0f;
     }
     const float* q = ys + r * SW + x;
-    float s = (1.0f - dissim(pc[0], pc[1], T1)) * (1.0f - dissim(scharr<SW>(q), scharr<SW>(q + SH * SW), T2));
+    float s = similar(pc[0], pc[1], T1) * similar(scharr<SW>(q), scharr<SW>(q + SH * SW), T2);
     if (P == 3) {
-      const float b = (1.0f - dissim(c[j][0], c[j][1], T3)) * (1.0f - dissim(c[j][2], c[j][3], T3));
+      const float b = similar(c[j][0], c[j][1], T3) * similar(c[j][2], c[j][3], T3);
       const float m = expf(LAMBDA * logf(fabsf(b)));
       s *= b < 0.0f ? m * COS_PI_LAMBDA : m;
     }
@@ -475,7 +475,7 @@ pool_kernel(const float* __restrict__ planes, const float* __restrict__ energy, 
   }
   FF sum[2] = {num, den};
   const int blocks = gridDim.x * gridDim.y;
-  if (reduce_blocks(sum, partial + 4L * n * blocks, blockIdx.y * gridDim.x + blockIdx.x, blocks,
+  if (reduce_blocks(sum, partial + INT64_C(4) * n * blocks, blockIdx.y * gridDim.x + blockIdx.x, blocks,
                     counter + n, smem, &flag) && tid == 0)
     out[n] = sum[1].hi > 0.0f ? sum[0].value() / sum[1].value() : __longlong_as_double(0x7ff8000000000000LL);
 }
@@ -514,37 +514,37 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
   if (ph.stages < 0 || pw.stages < 0 || 2 * N > 16383 || d.px() > (1 << 30)) return FA_E_SHAPE;
   const int I = 2 * N, P = chroma ? 3 : 1;
   images = images < I ? images : I;
-  const long px = d.px();
+  const int64_t px = d.px();
 
   // shared memory per block: 48 KB is what every device gives without asking
   int ch = 0, cw = 0;                                     // cells of scratch per line
   FA_FFT_DISPATCH(d.h, ch = FFT::cells(ph);)
   FA_FFT_DISPATCH(d.w, cw = FFT::cells(pw);)
-  const long quarter = (d.h / 2 + 1) * 12L * 4;
-  const auto col_bytes = [&](long lines) { return (d.h + lines * ch) * 8 + quarter; };
+  const int64_t quarter = (d.h / 2 + 1) * INT64_C(12) * 4;
+  const auto col_bytes = [&](int64_t lines) { return (d.h + lines * ch) * 8 + quarter; };
   const int lines = col_bytes(8) <= 48 * 1024 ? 8 : 4;
-  const long sm_col = col_bytes(lines), sm_row = 4L * cw * 8 + (d.w + 1L) * 4;
+  const int64_t sm_col = col_bytes(lines), sm_row = INT64_C(4) * cw * 8 + (d.w + INT64_C(1)) * 4;
   if (sm_col > 48 * 1024 || sm_row > 48 * 1024 || ph.span > 1024 || pw.span > 1024) return FA_E_SHAPE;
 
   const int gx = div_up(d.w, BW), gy = div_up(d.h, BH);
-  const long n_part = 2L * N * gx * gy;
-  const long n_zero = N + 2;
+  const int64_t n_part = INT64_C(2) * N * gx * gy;
+  const int64_t n_zero = N + 2;
   Sample sm{1, d.w, 0};
   if (px > SAMPLE) {                           // (shared memory keeps h far below SAMPLE)
-    while (static_cast<long>(d.h) * sm.across > SAMPLE) sm.across = div_up(d.w, ++sm.step);
+    while (static_cast<int64_t>(d.h) * sm.across > SAMPLE) sm.across = div_up(d.w, ++sm.step);
     sm.n = d.h * sm.across;
   }
-  long at = 0;
-  const auto take = [&](long bytes) { const long o = at; at += (bytes + 255) / 256 * 256; return o; };
-  const long o_part = take(n_part * 8), o_zero = take(n_zero * 4), o_thr = take(I * NO * 4L);
-  const long o_br = take(I * NO * static_cast<long>(sizeof(Bracket)));
-  const long o_sample = take(I * NO * 4L * sm.n);
-  const long o_list = take(I * NO * 4L * list_cap(px));
-  const long o_planes = take(static_cast<long>(I) * P * px * 4);
-  const long o_spec = take(static_cast<long>(I) * d.hw * d.h * 8);
-  const long o_en = take(static_cast<long>(I) * NO * px * 4), o_amp = take(static_cast<long>(I) * px * 4);
-  const long o_fine = take(static_cast<long>(I) * NO * px * 4);
-  const long o_z = take(static_cast<long>(images) * orients * NS * px * 8);
+  int64_t at = 0;
+  const auto take = [&](int64_t bytes) { const int64_t o = at; at += (bytes + 255) / 256 * 256; return o; };
+  const int64_t o_part = take(n_part * 8), o_zero = take(n_zero * 4), o_thr = take(I * NO * INT64_C(4));
+  const int64_t o_br = take(I * NO * static_cast<int64_t>(sizeof(Bracket)));
+  const int64_t o_sample = take(I * NO * INT64_C(4) * sm.n);
+  const int64_t o_list = take(I * NO * INT64_C(4) * list_cap(px));
+  const int64_t o_planes = take(static_cast<int64_t>(I) * P * px * 4);
+  const int64_t o_spec = take(static_cast<int64_t>(I) * d.hw * d.h * 8);
+  const int64_t o_en = take(static_cast<int64_t>(I) * NO * px * 4), o_amp = take(static_cast<int64_t>(I) * px * 4);
+  const int64_t o_fine = take(static_cast<int64_t>(I) * NO * px * 4);
+  const int64_t o_z = take(static_cast<int64_t>(images) * orients * NS * px * 8);
   if (!work) {
     if (!work_bytes) return FA_E_ARG;
     *work_bytes = at;
@@ -554,7 +554,7 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   char* base = static_cast<char*>(work);
-  const auto fp = [&](long o) { return reinterpret_cast<float*>(base + o); };
+  const auto fp = [&](int64_t o) { return reinterpret_cast<float*>(base + o); };
   int* zero = reinterpret_cast<int*>(base + o_zero);
   float2* spec = reinterpret_cast<float2*>(base + o_spec);
   float2* Z = reinterpret_cast<float2*>(base + o_z);
@@ -600,7 +600,7 @@ FA_API int fa_iqa_cuda_fsim(const void* x, const void* y, int dtype, int N, int 
     }
   }
   Bracket* br = reinterpret_cast<Bracket*>(base + o_br);
-  const long parts = div_up(static_cast<int>(px), SEL_T * SEL_G);
+  const int64_t parts = div_up(static_cast<int>(px), SEL_T * SEL_G);
   select_kernel<<<(1 + parts) * I * NO, SEL_T, 0, st>>>(
       fp(o_fine), fp(o_sample), sm.n, d, make_double4(noise[0], noise[1], noise[2], noise[3]), zero + N, br,
       fp(o_list), fp(o_thr));

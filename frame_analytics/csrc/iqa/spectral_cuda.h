@@ -40,13 +40,13 @@ __device__ __forceinline__ float median5(const float* v) {
 // of the centre and the quarter points. Taking it off before an FFT whose DC is
 // not used cuts the rounding error.
 __device__ __forceinline__ void level_samples(const float* __restrict__ p, int h, int w, float (&v)[5]) {
-  const long y0 = h / 4 * static_cast<long>(w), y1 = 3 * h / 4 * static_cast<long>(w);
+  const int64_t y0 = h / 4 * static_cast<int64_t>(w), y1 = 3 * h / 4 * static_cast<int64_t>(w);
   const int x0 = w / 4, x1 = 3 * w / 4;
   v[0] = p[y0 + x0];
   v[1] = p[y0 + x1];
   v[2] = p[y1 + x0];
   v[3] = p[y1 + x1];
-  v[4] = p[static_cast<long>(h / 2) * w + w / 2];
+  v[4] = p[static_cast<int64_t>(h / 2) * w + w / 2];
 }
 __device__ __forceinline__ float plane_level(const float* __restrict__ p, int h, int w) {
   float v[5];
@@ -54,10 +54,11 @@ __device__ __forceinline__ float plane_level(const float* __restrict__ p, int h,
   return median5(v);
 }
 
-// 1 - (2ab + c) / (a^2 + b^2 + c): zero for a = b, however the products round
-__device__ __forceinline__ float dissim(float a, float b, float c) {
-  const float t = a - b;
-  return t * t * fast_rcp(a * a + b * b + c);
+// (2ab + c) / (a^2 + b^2 + c): one for a = b, however the products round, and
+// good to a few ulp near zero too, where roots and small powers are taken of it
+__device__ __forceinline__ float similar(float a, float b, float c) {
+  const float t = (a - b) * (a - b), d = a * a + b * b + c, r = fast_rcp(d);
+  return t + t > d ? fmaf(a + a, b, c) * r : 1.0f - t * r;
 }
 
 // Scharr gradient magnitude / 16; q: upper left of the 3 x 3 samples, rows SW apart
@@ -128,7 +129,8 @@ __device__ __forceinline__ void cfor(const F& f) {
 constexpr int EDGE_ZERO = 0, EDGE_CLAMP = 1;
 
 // Output sample (oy, ox) is the mean over rows oy*f - off ... + f - 1 and the
-// same columns; beyond the image lies zero or the edge pixel.
+// same columns; beyond the image lies zero (after the colour transform: the
+// constant is not there either) or the edge pixel.
 struct Front {
   Shape s;
   int f, off, edge;
@@ -159,7 +161,7 @@ static inline Front make_front(const Shape& s, int f, int off, int edge, int h, 
 // first is used -- one DRAM latency per piece, not one per pixel. The piece
 // overlaps the image; rows and columns off it count as zero or as the edge.
 template <typename T>
-__device__ __forceinline__ void piece_sum(const T* const (&p)[3], int C, const Front& F, long base,
+__device__ __forceinline__ void piece_sum(const T* const (&p)[3], int C, const Front& F, int64_t base,
                                           int y, int ny, int x, int nx, float (&s)[3]) {
   float v[4][3][4];
 #pragma unroll
@@ -182,9 +184,9 @@ __device__ __forceinline__ void piece_sum(const T* const (&p)[3], int C, const F
 }
 // bytes by the aligned word: the word a valid byte lives in is always readable
 __device__ __forceinline__ void piece_sum(const unsigned char* const (&p)[3], int C, const Front& F,
-                                          long base, int y, int ny, int x, int nx, float (&s)[3]) {
+                                          int64_t base, int y, int ny, int x, int nx, float (&s)[3]) {
   const int xa = min(max(x, 0), F.s.w - 1), xb = max(min(x + nx, F.s.w), xa + 1);
-  const int extra = F.edge == EDGE_CLAMP ? x + nx - xb : 0;
+  const int extra = F.edge == EDGE_CLAMP ? nx - (xb - xa) : 0;     // (then x >= 0)
   unsigned int lo[4][3], hi[4][3], lead[4][3];
   bool on[4];
 #pragma unroll
@@ -195,10 +197,10 @@ __device__ __forceinline__ void piece_sum(const unsigned char* const (&p)[3], in
     for (int c = 0; c < 3; ++c) {
       lo[r][c] = hi[r][c] = lead[r][c] = 0;
       if (on[r] && c < C) {
-        const unsigned long a = reinterpret_cast<unsigned long>(p[c] + base + yc * F.s.sh + xa);
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p[c] + base + yc * F.s.sh + xa);
         lead[r][c] = static_cast<unsigned int>(a) & 3u;
-        lo[r][c] = *reinterpret_cast<const unsigned int*>(a & ~3ul);
-        hi[r][c] = *reinterpret_cast<const unsigned int*>((a + (xb - xa - 1)) & ~3ul);
+        lo[r][c] = *reinterpret_cast<const unsigned int*>(a & ~static_cast<uintptr_t>(3));
+        hi[r][c] = *reinterpret_cast<const unsigned int*>((a + (xb - xa - 1)) & ~static_cast<uintptr_t>(3));
       }
     }
   }
@@ -232,12 +234,22 @@ __device__ __forceinline__ void box_sums(const T* p, const Front& F, int in, int
     }
 }
 
+// The part of the window of output sample (oy, ox) the constant counts for.
+__device__ __forceinline__ float coverage(const Front& F, int oy, int ox) {
+  if (F.edge == EDGE_CLAMP || F.f == 1) return 1.0f;
+  const int y0 = oy * F.f - F.off, x0 = ox * F.f - F.off;
+  const int ny = min(y0 + F.f, F.s.h) - max(y0, 0), nx = min(x0 + F.f, F.s.w) - max(x0, 0);
+  return static_cast<float>(ny * nx) / static_cast<float>(F.f * F.f);
+}
+
 template <int P>
-__device__ __forceinline__ void mix_planes(const Front& F, const float (&s)[3], float (&out)[P]) {
+__device__ __forceinline__ void mix_planes(const Front& F, const float (&s)[3], float cover, float (&out)[P]) {
 #pragma unroll
-  for (int i = 0; i < P; ++i)
-    out[i] = F.s.c == 1 ? fmaf(F.k[i][0], s[0], F.k[i][3])
-                        : fmaf(F.k[i][0], s[0], fmaf(F.k[i][1], s[1], fmaf(F.k[i][2], s[2], F.k[i][3])));
+  for (int i = 0; i < P; ++i) {
+    const float c = F.k[i][3] * cover;
+    out[i] = F.s.c == 1 ? fmaf(F.k[i][0], s[0], c)
+                        : fmaf(F.k[i][0], s[0], fmaf(F.k[i][1], s[1], fmaf(F.k[i][2], s[2], c)));
+  }
 }
 
 // The decimated planes of both images: planes[2 n + side][p][y][x], a tile of
@@ -251,19 +263,19 @@ __device__ __forceinline__ void front_tile(const T* __restrict__ x, const T* __r
   if (oy >= F.h || ox >= F.w) return;
   float s[3], v[P];
   box_sums(im & 1 ? y : x, F, im >> 1, oy, ox, s);
-  mix_planes<P>(F, s, v);
-  const long px = static_cast<long>(F.h) * F.w;
-  float* out = planes + static_cast<long>(im) * F.planes * px + static_cast<long>(oy) * F.w + ox;
+  mix_planes<P>(F, s, coverage(F, oy, ox), v);
+  const int64_t px = static_cast<int64_t>(F.h) * F.w;
+  float* out = planes + static_cast<int64_t>(im) * F.planes * px + static_cast<int64_t>(oy) * F.w + ox;
 #pragma unroll
   for (int p = 0; p < P; ++p) if (p < F.planes) out[p * px] = v[p];
 }
 
 template <typename T, int P>
 __global__ void front_kernel(const T* __restrict__ x, const T* __restrict__ y, Front F,
-                             float* __restrict__ planes, int* __restrict__ zero, long nzero) {
-  const long bid = (static_cast<long>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
-  const long all = static_cast<long>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
-  for (long i = bid * blockDim.x + threadIdx.x; i < nzero; i += all) zero[i] = 0;
+                             float* __restrict__ planes, int* __restrict__ zero, int64_t nzero) {
+  const int64_t bid = (static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+  const int64_t all = static_cast<int64_t>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
+  for (int64_t i = bid * blockDim.x + threadIdx.x; i < nzero; i += all) zero[i] = 0;
   front_tile<T, P>(x, y, F, blockIdx.z, blockIdx.y, blockIdx.x, planes);
 }
 
@@ -721,8 +733,13 @@ __device__ __forceinline__ bool reduce_blocks(FF (&v)[K], volatile float* partia
 //
 // Small steps cost more in launches than in work. Instead every block draws a
 // ticket and does the task of that number; tasks are numbered step after step,
-// and a block first waits until the previous step is complete. It waits only
-// for lower tickets, whose blocks have started, and started blocks progress.
+// and a block first waits until the previous step is complete.
+//
+// This ends on any device, whatever the number of blocks it holds at once or
+// the order it starts them in: a launch has as many blocks as tasks, a block
+// waits only for lower tickets, and whoever drew one has started. Threads that
+// have executed a step are guaranteed progress (parallel forward progress, CUDA
+// C++ execution model), preempted or not; and a volatile load is a fresh one.
 // --------------------------------------------------------------------------
 
 __device__ __forceinline__ int draw_ticket(int* counter, int* held) {

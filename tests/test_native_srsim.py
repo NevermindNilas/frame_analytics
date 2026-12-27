@@ -25,13 +25,14 @@ def calls(monkeypatch, device):
 # resize of tiny pictures; one row, one column
 @BOTH
 @pytest.mark.parametrize("hw", [(256, 256), (47, 61), (122, 150), (90, 700), (13, 16), (12, 15), (3, 9),
-                                (2, 2), (1, 9), (9, 1)])
+                                (2, 2), (1, 9), (9, 1), (24, 404)])
 def test_sizes(calls, device, fn, hw):
     ns.check(calls, fn, (2, 3) + hw, device)
 
 
 @BOTH
-@pytest.mark.parametrize("hw", [(401, 386), (1078, 1917)])     # box mean by 2 and 4, edges repeated
+# box mean by 2, 4 and 5, edges repeated: by 5 a window can end four columns past the picture
+@pytest.mark.parametrize("hw", [(401, 386), (1078, 1917), (1300, 1301)])
 def test_downsampled(calls, device, fn, hw):
     ns.check(calls, fn, (1, 3) + hw, device, torch.uint8)
 
@@ -62,6 +63,23 @@ def test_chroma_weight(calls, device, weight):
     assert (abs(float(got) - float(plain)) < 1e-12) == (weight == 0.0)
 
 
+def test_chroma_weight_nan(calls, device):
+    x, y, L = ns.make_pair((1, 3, 40, 44), device)
+    with torch.no_grad():
+        assert srsimc(x, y, data_range=L, chroma_weight=float("nan")).isnan()
+
+
+# spectra whose squares leave the range of float32; almost nothing but C in one image
+@BOTH
+@pytest.mark.parametrize("gains, tol", [((1e-40, 1e-40), 3e-4), ((1e18, 1e18), 1e-6), ((1.0, 1e4), 1e-6)])
+def test_gain(calls, device, fn, gains, tol):
+    x, y, L = ns.make_pair((1, 3, 90, 110), device)
+    x, y = x * gains[0], y * gains[1]
+    got = calls.native(fn, x, y, data_range=L)
+    want = ns.reference(calls, fn, x, y, data_range=L)
+    assert abs(float(got) - float(want)) < tol
+
+
 @BOTH
 def test_batch(calls, device, fn):
     ns.check_batch(calls, fn, (5, 3, 60, 52), device)
@@ -88,3 +106,20 @@ def test_one_pixel_and_fallbacks(calls, device):
     with pytest.warns(RuntimeWarning, match="SR-SIM"), torch.no_grad():
         got = srsim(x, y, data_range=L)
     assert float(got) == float(calls.torch(srsim, x, y, data_range=L))
+
+
+@BOTH
+def test_nonfinite(calls, device, fn):
+    ns.check_nonfinite(calls, fn, device)
+
+
+def test_threads(calls, device):
+    ns.check_threads(calls, srsim, device)
+
+
+@pytest.mark.skipif("cuda" not in ns.DEVICES, reason="needs CUDA")
+@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("shape", [(1, 3, 1080, 1920), (3, 3, 97, 113)])
+def test_work_memory_and_graph(calls, monkeypatch, device, shape):
+    ns.check_work_memory(calls, monkeypatch, srsimc, shape)
+    ns.check_graph(calls, srsimc, shape)

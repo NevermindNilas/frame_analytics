@@ -30,7 +30,7 @@ def test_sizes(calls, device, hw):
 # The colour saliency saturates within 0.1% of the picture's range of a and b.
 # Where that decides the score (a few pixels, grey pictures), float32 is good
 # for a few 1e-6, the PyTorch path as much as the kernels.
-COARSE = 2e-5
+COARSE = 2e-6
 
 
 def test_few_pixels(calls, device):
@@ -66,6 +66,15 @@ def test_luma(calls, device):
     assert torch.allclose(got, want, rtol=0, atol=COARSE)
 
 
+def test_grey_in_colour(calls, device):
+    """Equal channels: a and b of Lab are what the XYZ matrix leaves of a difference."""
+    x, y, L = ns.make_pair((3, 1, 24, 31), device)
+    x, y = x.repeat(1, 3, 1, 1), y.repeat(1, 3, 1, 1)
+    got = calls.native(vsi, x, y, data_range=L, reduction="none")
+    want = ns.reference(calls, vsi, x, y, data_range=L)
+    assert torch.allclose(got, want, rtol=0, atol=1e-6)
+
+
 def test_batch(calls, device):
     ns.check_batch(calls, vsi, (5, 3, 60, 52), device)
 
@@ -99,3 +108,19 @@ def test_opposed_chroma(calls, device):
 
 def test_fallbacks(calls, device):
     ns.check_fallbacks(calls, vsi, device)
+
+
+def test_nonfinite(calls, device):
+    ns.check_nonfinite(calls, vsi, device)
+
+
+def test_threads(calls, device):
+    ns.check_threads(calls, vsi, device)
+
+
+@pytest.mark.skipif("cuda" not in ns.DEVICES, reason="needs CUDA")
+@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("shape", [(1, 3, 300, 280), (3, 3, 97, 113)])
+def test_work_memory_and_graph(calls, monkeypatch, device, shape):
+    ns.check_work_memory(calls, monkeypatch, vsi, shape)
+    ns.check_graph(calls, vsi, shape)

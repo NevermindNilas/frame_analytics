@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import sys
+import threading
 import warnings
 from pathlib import Path
 
@@ -121,3 +123,82 @@ def check_fallbacks(calls, fn, device, c=3):
     with torch.no_grad():
         fn(x, y, data_range=L)
     assert calls.n > before
+    before = calls.n
+    x = x.detach()
+    minus = torch._neg_view(-x)                           # -x in memory
+    with torch.no_grad():
+        got = fn(minus, y, data_range=L)
+    assert calls.n == before
+    assert abs(float(got) - float(calls.native(fn, x, y, data_range=L))) < 1e-5
+
+
+def check_nonfinite(calls, fn, device):
+    """One bad sample, in either image or both, makes the score NaN on every path."""
+    x, y, _ = make_pair((1, 3, 65, 70), device)
+    for value in (math.nan, math.inf, -math.inf):
+        for where in ("x", "y", "xy"):
+            a, b = x.clone(), y.clone()
+            if "x" in where:
+                a[0, 1, 31, 32] = value
+            if "y" in where:
+                b[0, 1, 31, 32] = value
+            assert calls.native(fn, a, b, data_range=1.0).isnan(), (value, where)
+            assert calls.torch(fn, a, b, data_range=1.0).isnan(), (value, where)
+
+
+def check_threads(calls, fn, device):
+    """Calls from several threads, on CUDA each with its own stream."""
+    pairs = [make_pair((2, 3, 70 + 40 * i, 90), device, torch.uint8, seed=i) for i in range(3)]
+    want = [calls.native(fn, x, y, data_range=L, reduction="none") for x, y, L in pairs]
+    wrong = []
+
+    @torch.no_grad()
+    def work(i):
+        x, y, L = pairs[i]
+        with torch.cuda.stream(torch.cuda.Stream() if device == "cuda" else None):
+            for _ in range(20):
+                if not torch.equal(fn(x, y, data_range=L, reduction="none"), want[i]):
+                    wrong.append(i)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not wrong
+
+
+def check_work_memory(calls, monkeypatch, fn, shape):
+    """CUDA scratch memory: used within its bounds, whatever it held before."""
+    x, y, L = make_pair(shape, "cuda", torch.uint8)
+    want = calls.native(fn, x, y, data_range=L, reduction="none")
+    real, guard, held = torch.empty, 4096, []
+
+    def empty(size, *args, **kw):
+        if kw.get("dtype") is not torch.uint8:
+            return real(size, *args, **kw)
+        held.append(real(size + 2 * guard, *args, **kw).fill_(255))      # NaN, as floats
+        return held[-1][guard:-guard]
+
+    with monkeypatch.context() as m:
+        m.setattr(torch, "empty", empty)
+        got = calls.native(fn, x, y, data_range=L, reduction="none")
+    assert held and torch.equal(got, want)
+    for b in held:
+        assert bool((b[:guard] == 255).all()) and bool((b[-guard:] == 255).all())
+
+
+def check_graph(calls, fn, shape):
+    """A captured call replayed on new pictures."""
+    x, y, L = make_pair(shape, "cuda", torch.uint8)
+    calls.native(fn, x, y, data_range=L)                  # builds the tables
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = calls.native(fn, x, y, data_range=L, reduction="none")
+    for seed in (1, 2):
+        a, b, _ = make_pair(shape, "cuda", torch.uint8, seed)
+        x.copy_(a)
+        y.copy_(b)
+        graph.replay()
+        assert torch.equal(out, calls.native(fn, a, b, data_range=L, reduction="none"))

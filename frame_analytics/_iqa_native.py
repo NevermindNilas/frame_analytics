@@ -138,6 +138,8 @@ def usable(x: torch.Tensor, y: torch.Tensor, wdt: torch.dtype = torch.float32) -
         return False
     if x.dim() != 4 or x.shape != y.shape or x.device != y.device or x.numel() == 0:
         return False
+    if x.is_neg() or y.is_neg():          # a lazy negation: the memory holds -x
+        return False
     return available(x) and backend._plain_autograd(x, y)
 
 

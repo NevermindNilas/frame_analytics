@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import math
 from typing import Optional, Tuple
 
 import torch
@@ -89,7 +90,6 @@ def _sr_gauss(device, dtype) -> torch.Tensor:
     key = (str(device), dtype)
     w = _sr_gauss_cache.get(key)
     if w is None:
-        import math
         r = (_SR_GAU_SIZE - 1) / 2.0
         coords = torch.arange(_SR_GAU_SIZE, dtype=torch.float64) - r
         g = torch.exp(-(coords * coords) / (2.0 * _SR_GAU_SIGMA * _SR_GAU_SIGMA))
@@ -214,7 +214,8 @@ def _per_image_scores(x4: torch.Tensor, y4: torch.Tensor, L: float,
         epi = _fn._maybe_compile(_pool_luma, "srsim:epi:luma")
         num, den = epi(s1, s2, g1, g2, _C1, _C2_AT_255 * k)
 
-    return torch.where(den > 0, num / den, torch.ones_like(num))
+    # no saliency anywhere: 1. (Not `den > 0`, which also gave NaN images a 1.)
+    return torch.where(den <= 0, torch.ones_like(num), num / den)
 
 
 @functools.lru_cache(maxsize=64)
@@ -265,7 +266,8 @@ def _score(x, y, data_range, reduction, dtype, luma, crop_border, downsample, ch
     mode = None
     if luma not in (None, False) and x4.shape[1] == 3:
         mode = _fn._resolve_luma(luma)
-    if _iqa_native.usable(x4, y4, wdt):
+    if ((chroma_weight is None or math.isfinite(chroma_weight))
+            and _iqa_native.usable(x4, y4, wdt)):
         try:
             scores = _native(x4, y4, L, mode, downsample, chroma_weight)
             if reduction == "none":

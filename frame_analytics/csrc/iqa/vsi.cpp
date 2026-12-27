@@ -73,18 +73,33 @@ FA_INLINE vf lab_curve(vf t) {
   const vf high = t > vf(0.008856f);
   return select(high, vcbrt(select(high, t, vf(1.0f))), fmadd(t, vf(903.3f / 116.0f), vf(16.0f / 116.0f)));
 }
+// X, Y and Z relative to the white point, from linear r, g, b
+constexpr double XYZ[3][3] = {{0.4124564 / 0.9642, 0.3575761 / 0.9642, 0.1804375 / 0.9642},
+                              {0.2126729, 0.7151522, 0.0721750},
+                              {0.0193339 / 0.8251, 0.1191920 / 0.8251, 0.9503041 / 0.8251}};
 FA_INLINE Lab to_lab(vf r, vf g, vf b) {
   r = linear_light(r);
   g = linear_light(g);
   b = linear_light(b);
-  const auto mix = [&](double kr, double kg, double kb, double white) FA_INLINE_LAMBDA {
-    return lab_curve(fmadd(r, vf(static_cast<float>(kr / white)),
-                           fmadd(g, vf(static_cast<float>(kg / white)), b * vf(static_cast<float>(kb / white)))));
+  const auto mix = [&](const double (&k)[3]) FA_INLINE_LAMBDA {
+    return fmadd(r, vf(static_cast<float>(k[0])), fmadd(g, vf(static_cast<float>(k[1])), b * vf(static_cast<float>(k[2]))));
   };
-  const vf fx = mix(0.4124564, 0.3575761, 0.1804375, 0.9642);
-  const vf fy = mix(0.2126729, 0.7151522, 0.0721750, 1.0);
-  const vf fz = mix(0.0193339, 0.1191920, 0.9503041, 0.8251);
-  return {fmadd(fy, vf(116.0f), vf(-16.0f)), vf(500.0f) * (fx - fy), vf(200.0f) * (fy - fz)};
+  // lab_curve(p) - lab_curve(q) for p = mix(kp), q = mix(kq), fp and fq their
+  // curves. Subtracting those leaves grey pictures few digits, and their colour
+  // saliency hangs on the smallest a and b: take the difference before the cube root.
+  const auto step = [&](const double (&kp)[3], const double (&kq)[3], vf p, vf q, vf fp, vf fq) FA_INLINE_LAMBDA {
+    const double dr = kp[0] - kq[0], dg = kp[1] - kq[1], db = kp[2] - kq[2];
+    const vf d = fmadd(r - g, vf(static_cast<float>(dr)),
+                       fmadd(b - g, vf(static_cast<float>(db)), g * vf(static_cast<float>(dr + dg + db))));
+    const vf lo = vmin(p, q), hi = vmax(p, q), eps(0.008856f);
+    return select(lo > eps, d / fmadd(fp, fp + fq, fq * fq),
+                  select(hi <= eps, d * vf(903.3f / 116.0f), fp - fq));
+  };
+  const vf x = mix(XYZ[0]), y = mix(XYZ[1]), z = mix(XYZ[2]);
+  const vf fx = lab_curve(x), fy = lab_curve(y), fz = lab_curve(z);
+  return {select(y <= vf(0.008856f), y * vf(903.3f), fmadd(fy, vf(116.0f), vf(-16.0f))),
+          vf(500.0f) * step(XYZ[0], XYZ[1], x, y, fx, fy),
+          vf(200.0f) * step(XYZ[1], XYZ[2], y, z, fy, fz)};
 }
 
 // Sample d of a bilinear resize from `in` to 256: nodes i, j and weight of j.
@@ -137,8 +152,7 @@ Levels levels(const Job& J, const T* x, const T* y, const Tap* tx) {
     q.a.store(lab[1]);
     q.b.store(lab[2]);
     for (int c = 0; c < 3; ++c) {
-      std::nth_element(lab[c], lab[c] + 2, lab[c] + 5);
-      r.v[side][c] = lab[c][2];
+      r.v[side][c] = median5(lab[c]);
     }
   }
   return r;
@@ -336,18 +350,20 @@ void pool(const Job& J, int n, int y0, int y1, const Range* ext, double* sums) {
         const float* q = J.wide + (static_cast<int64_t>(im) * S + static_cast<int>(d[0])) * J.wp + x;
         const vf v = fmadd(vf::load(q), vf(d[1]), fmadd(vf::load(q + J.wp), vf(d[2]),
                            fmadd(vf::load(q + 2 * J.wp), vf(d[3]), vf::load(q + 3 * J.wp) * vf(d[4]))));
-        s[side] = vclamp((v - vf(ext[im].lo)) / vf((ext[im].hi - ext[im].lo) + 1.1920928955078125e-7f), 0.0f, 1.0f);
+        const vf u = (v - vf(ext[im].lo)) / vf((ext[im].hi - ext[im].lo) + 1.1920928955078125e-7f);
+        s[side] = vmin(vf(1.0f), vmax(vf(0.0f), u));        // in this order NaN stays
         const float* l = J.row(im, 0, y) + x;
         g[side] = grad_mag(l - J.pitch, l, l + J.pitch);
       }
       const auto chroma = [&](int p) FA_INLINE_LAMBDA {
-        return vf(1.0f) - dissim(vf::load(J.row(2 * n, p, y) + x), vf::load(J.row(2 * n + 1, p, y) + x), C_CH);
+        return similar(vf::load(J.row(2 * n, p, y) + x), vf::load(J.row(2 * n + 1, p, y) + x), C_CH);
       };
       const vf c = chroma(1) * chroma(2), m = vabs(c), on = m > vf(1e-37f);
-      const vf e = fmadd(vf(ALPHA), vlog(vf(1.0f) - dissim(g[0], g[1], C_GM)),
-                         vf(LAMBDA) * vlog(select(on, m, vf(1.0f))));
-      vf q = (vf(1.0f) - dissim(s[0], s[1], C_VS)) * mask_and(on, vexp(e));
+      const vf sg = similar(g[0], g[1], C_GM);
+      const vf e = fmadd(vf(ALPHA), vlog(sg), vf(LAMBDA) * vlog(select(on, m, vf(1.0f))));
+      vf q = similar(s[0], s[1], C_VS) * mask_and(on, vexp(e));
       q = select(c < vf(0.0f), q * vf(COS_PI_LAMBDA), q);
+      q = fmadd(sg + c, vf(0.0f), q);                  // vlog and vexp drop NaN
       vf w = vmax(s[0], s[1]);
       if (x + VL > J.w) w = mask_and(first_n(J.w - x), w);
       num.add(q * w);
@@ -384,8 +400,14 @@ int run(const void* xv, const void* yv, int dtype, int N, int C, int H, int W, i
   J.wide = at; at += I * S * J.wp;
   J.planes = at;
 
-  const int ROWS = 8, groups = (J.h + ROWS - 1) / ROWS, G = S / 8;
-  int rc = parallel_for(static_cast<int64_t>(I) * groups, [&](int64_t t) {
+  const int ROWS = 8, groups = (J.h + ROWS - 1) / ROWS, G = S / 8, EG = 8;
+  struct Ext { Range r[2][2]; };
+  std::vector<Levels> lv(N);
+  std::vector<Ext> part(static_cast<size_t>(N) * G), ab(N);
+  std::vector<Range> ep(I * EG), ext(I, EMPTY);
+  std::vector<double> sums(static_cast<size_t>(N) * groups * 2);
+  Steps steps;
+  steps.add(static_cast<int64_t>(I) * groups, [&](int64_t t) {
     const int im = static_cast<int>(t / groups), g = static_cast<int>(t % groups);
     float* scratch = thread_scratch<FrontTag, float>(F.scratch());
     for (int r = ROWS * g; r < std::min(J.h, ROWS * (g + 1)); ++r) {
@@ -406,19 +428,13 @@ int run(const void* xv, const void* yv, int dtype, int N, int C, int H, int W, i
       }
     return FA_OK;
   });
-  if (rc != FA_OK) return rc;
-
-  struct Ext { Range r[2][2]; };
-  std::vector<Levels> lv(N);
-  std::vector<Ext> part(static_cast<size_t>(N) * G), ab(N);
-  rc = parallel_for(N, [&](int64_t n) {
+  steps.add(N, [&](int64_t n) {
     FA_IQA_DISPATCH(dtype, {
       lv[n] = levels(J, static_cast<const scalar_t*>(xv) + n * sn, static_cast<const scalar_t*>(yv) + n * sn, tx.data());
     })
     return FA_OK;
   });
-  if (rc != FA_OK) return rc;
-  rc = parallel_for(static_cast<int64_t>(N) * G, [&](int64_t t) {
+  steps.add(static_cast<int64_t>(N) * G, [&](int64_t t) {
     const int n = static_cast<int>(t / G), g = static_cast<int>(t % G);
     FA_IQA_DISPATCH(dtype, {
       rows(J, static_cast<const scalar_t*>(xv) + n * sn, static_cast<const scalar_t*>(yv) + n * sn, n, g,
@@ -426,35 +442,31 @@ int run(const void* xv, const void* yv, int dtype, int N, int C, int H, int W, i
     })
     return FA_OK;
   });
-  if (rc != FA_OK) return rc;
-  for (int n = 0; n < N; ++n)
+  steps.add(N, [&](int64_t n) {
     for (int e = 0; e < 4; ++e) {
       Range& r = ab[n].r[e / 2][e % 2];
       r = EMPTY;
-      for (int g = 0; g < G; ++g) r.add(part[static_cast<size_t>(n) * G + g].r[e / 2][e % 2]);
+      for (int g = 0; g < G; ++g) r.add(part[n * G + g].r[e / 2][e % 2]);
     }
-  rc = parallel_for(static_cast<int64_t>(N) * LINES * KG, [&](int64_t t) {
+  });
+  steps.add(static_cast<int64_t>(N) * LINES * KG, [&](int64_t t) {
     columns(J, static_cast<int>(t / KG), static_cast<int>(t % KG));
   });
-  if (rc != FA_OK) return rc;
-  rc = parallel_for(static_cast<int64_t>(N) * G, [&](int64_t t) {
+  steps.add(static_cast<int64_t>(N) * G, [&](int64_t t) {
     saliency(J, static_cast<int>(t / G), static_cast<int>(t % G), ab[t / G].r);
   });
-  if (rc != FA_OK) return rc;
-  const int EG = 8;
-  std::vector<Range> ep(I * EG), ext(I, EMPTY);
-  rc = parallel_for(static_cast<int64_t>(I) * EG, [&](int64_t t) {
+  steps.add(static_cast<int64_t>(I) * EG, [&](int64_t t) {
     const int g = static_cast<int>(t % EG);
     ep[t] = extrema(J, static_cast<int>(t / EG), g * S / EG, (g + 1) * S / EG);
   });
-  if (rc != FA_OK) return rc;
-  for (size_t t = 0; t < ep.size(); ++t) ext[t / EG].add(ep[t]);
-
-  std::vector<double> sums(static_cast<size_t>(N) * groups * 2);
-  rc = parallel_for(static_cast<int64_t>(N) * groups, [&](int64_t t) {
+  steps.add(static_cast<int64_t>(I), [&](int64_t im) {
+    for (int g = 0; g < EG; ++g) ext[im].add(ep[im * EG + g]);
+  });
+  steps.add(static_cast<int64_t>(N) * groups, [&](int64_t t) {
     const int g = static_cast<int>(t % groups);
     pool(J, static_cast<int>(t / groups), ROWS * g, std::min(J.h, ROWS * (g + 1)), ext.data(), &sums[2 * t]);
   });
+  const int rc = steps.run();
   if (rc != FA_OK) return rc;
   for (int n = 0; n < N; ++n) {
     double a = 2.220446049250313e-16, b = 2.220446049250313e-16;

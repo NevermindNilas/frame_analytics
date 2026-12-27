@@ -57,14 +57,32 @@ __device__ __forceinline__ float linear_light(float c) {
 __device__ __forceinline__ float lab_curve(float t) {
   return t > 0.008856f ? cbrtf(t) : fmaf(t, 903.3f / 116.0f, 16.0f / 116.0f);
 }
+// X, Y and Z relative to the white point, from linear r, g, b
+constexpr double XYZ[3][3] = {{0.4124564 / 0.9642, 0.3575761 / 0.9642, 0.1804375 / 0.9642},
+                              {0.2126729, 0.7151522, 0.0721750},
+                              {0.0193339 / 0.8251, 0.1191920 / 0.8251, 0.9503041 / 0.8251}};
+template <int I>
+__device__ __forceinline__ float xyz(float r, float g, float b) {
+  constexpr float kr = static_cast<float>(XYZ[I][0]), kg = static_cast<float>(XYZ[I][1]), kb = static_cast<float>(XYZ[I][2]);
+  return r * kr + g * kg + b * kb;
+}
+// lab_curve(p) - lab_curve(q) for p = xyz<I>, q = xyz<J>, fp and fq their curves.
+// Subtracting those leaves grey pictures few digits, and their colour saliency
+// hangs on the smallest a and b: take the difference before the cube root.
+template <int I, int J>
+__device__ __forceinline__ float curve_step(float r, float g, float b, float p, float q, float fp, float fq) {
+  constexpr double dr = XYZ[I][0] - XYZ[J][0], dg = XYZ[I][1] - XYZ[J][1], db = XYZ[I][2] - XYZ[J][2];
+  constexpr float kr = static_cast<float>(dr), kb = static_cast<float>(db), all = static_cast<float>(dr + dg + db);
+  const float d = fmaf(r - g, kr, fmaf(b - g, kb, g * all));
+  if (p > 0.008856f && q > 0.008856f) return d / (fp * fp + fp * fq + fq * fq);
+  return p <= 0.008856f && q <= 0.008856f ? d * (903.3f / 116.0f) : fp - fq;
+}
 __device__ __forceinline__ float3 to_lab(float3 c) {
   const float r = linear_light(c.x), g = linear_light(c.y), b = linear_light(c.z);
-  const float fx = lab_curve(r * static_cast<float>(0.4124564 / 0.9642) + g * static_cast<float>(0.3575761 / 0.9642)
-                             + b * static_cast<float>(0.1804375 / 0.9642));
-  const float fy = lab_curve(r * 0.2126729f + g * 0.7151522f + b * 0.0721750f);
-  const float fz = lab_curve(r * static_cast<float>(0.0193339 / 0.8251) + g * static_cast<float>(0.1191920 / 0.8251)
-                             + b * static_cast<float>(0.9503041 / 0.8251));
-  return {116.0f * fy - 16.0f, 500.0f * (fx - fy), 200.0f * (fy - fz)};
+  const float x = xyz<0>(r, g, b), y = xyz<1>(r, g, b), z = xyz<2>(r, g, b);
+  const float fx = lab_curve(x), fy = lab_curve(y), fz = lab_curve(z);
+  return {y <= 0.008856f ? y * 903.3f : 116.0f * fy - 16.0f, 500.0f * curve_step<0, 1>(r, g, b, x, y, fx, fy),
+          200.0f * curve_step<1, 2>(r, g, b, y, z, fy, fz)};
 }
 
 struct Tap { int i, j; float t; };           // nodes i, j and the weight of j
@@ -79,11 +97,11 @@ template <typename T>
 __device__ __forceinline__ float3 sample_lab(const T* __restrict__ p, const Args& a, int n, int d, int e) {
   const Shape& s = a.s;
   const Tap ty = sample_tap(d, s.h), tx = sample_tap(e, s.w);
-  const long r0 = n * s.sn + ty.i * s.sh, r1 = n * s.sn + ty.j * s.sh;
+  const int64_t r0 = n * s.sn + ty.i * s.sh, r1 = n * s.sn + ty.j * s.sh;
   float v[3][4];
 #pragma unroll
   for (int c = 0; c < 3; ++c) {
-    const long at = c * s.sc;
+    const int64_t at = c * s.sc;
     const bool on = c < s.c;
     v[c][0] = on ? ld(p, at + r0 + tx.i) : 0.0f;
     v[c][1] = on ? ld(p, at + r0 + tx.j) : 0.0f;
@@ -111,17 +129,17 @@ __device__ __forceinline__ int first_sample(int node, int in) {
 // The samples of the picture between a tile's input pixels go with the tile:
 // what they read is in the cache then.
 template <typename T>
-__global__ void vsi_front_kernel(const T* __restrict__ x, const T* __restrict__ y, Front F, Args a, long nzero) {
-  const long bid = (static_cast<long>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
-  const long all = static_cast<long>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
-  for (long i = bid * blockDim.x + threadIdx.x; i < nzero; i += all) a.counters[i] = 0;
+__global__ void vsi_front_kernel(const T* __restrict__ x, const T* __restrict__ y, Front F, Args a, int64_t nzero) {
+  const int64_t bid = (static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+  const int64_t all = static_cast<int64_t>(gridDim.x) * gridDim.y * gridDim.z * blockDim.x;
+  for (int64_t i = bid * blockDim.x + threadIdx.x; i < nzero; i += all) a.counters[i] = 0;
   const int im = blockIdx.z, ty = blockIdx.y, tx = blockIdx.x;
   front_tile<T, 3>(x, y, F, im, ty, tx, a.planes);
   const int d0 = first_sample(ty * FRONT_H * F.f, a.s.h), e0 = first_sample(tx * FRONT_W * F.f, a.s.w);
   const int d1 = ty + 1 == static_cast<int>(gridDim.y) ? S : first_sample((ty + 1) * FRONT_H * F.f, a.s.h);
   const int e1 = tx + 1 == static_cast<int>(gridDim.x) ? S : first_sample((tx + 1) * FRONT_W * F.f, a.s.w);
   const int across = e1 - e0;
-  float* lab = a.lab + 3L * S * S * im;
+  float* lab = a.lab + INT64_C(3) * S * S * im;
   for (int i = threadIdx.x; i < across * (d1 - d0); i += blockDim.x) {
     const int d = d0 + i / across, e = e0 + i % across;
     const float3 v = sample_lab(im & 1 ? y : x, a, im >> 1, d, e);
@@ -139,7 +157,7 @@ __device__ __forceinline__ void rows_task(int n, int task, const Args& a, const 
   constexpr int L = 2 * LINES;
   const int tid = threadIdx.x;
   float2 *S1 = smem, *S2 = nullptr, *V = smem + L * 16 * 17;
-  const float* lab = a.lab + 2L * n * 3 * S * S;
+  const float* lab = a.lab + INT64_C(2) * n * 3 * S * S;
   float v[2][2][3];                                    // [image][row][L, a, b]
 #pragma unroll
   for (int i = 0; i < 12; ++i)
@@ -172,7 +190,7 @@ __device__ __forceinline__ void rows_task(int n, int task, const Args& a, const 
   FFT::run<false, L>(none, tw, S1, S2, [&](int l, int i) { return V[l * S + i]; }, KeepInShared{});
   for (int e = tid; e < L * KX; e += THREADS) {
     const int l = e % L, k = e / L;
-    a.X[((static_cast<long>(n) * LINES + l % LINES) * KX + k) * S + 2 * task + l / LINES]
+    a.X[((static_cast<int64_t>(n) * LINES + l % LINES) * KX + k) * S + 2 * task + l / LINES]
         = S1[((k - B) & (S - 1)) * L + l];
   }
 }
@@ -196,7 +214,7 @@ __device__ __forceinline__ void columns_task(int n, int task, const Args& a, con
   const FftPlan none{};
   FFT::run<false, L>(none, tw, S1, S2, [&](int l, int i) {
     const int k = 2 * task + l / LINES;
-    return k < KX ? a.X[((static_cast<long>(n) * LINES + l % LINES) * KX + k) * S + i] : float2{0.0f, 0.0f};
+    return k < KX ? a.X[((static_cast<int64_t>(n) * LINES + l % LINES) * KX + k) * S + i] : float2{0.0f, 0.0f};
   }, KeepInShared{});
   // V: [line][ky + 64]
 #pragma unroll
@@ -210,7 +228,7 @@ __device__ __forceinline__ void columns_task(int n, int task, const Args& a, con
     return k < KX ? V[l * KX + k] : float2{0.0f, 0.0f};
   }, [&](int l, int i, float2 v) {
     const int k = 2 * task + l / LINES;
-    if (k < KX) a.Y[((static_cast<long>(n) * LINES + l % LINES) * KX + k) * S + i] = v;
+    if (k < KX) a.Y[((static_cast<int64_t>(n) * LINES + l % LINES) * KX + k) * S + i] = v;
   });
 }
 
@@ -231,7 +249,7 @@ __device__ __forceinline__ void saliency_task(int n, int task, const Args& a, co
   for (int im = 0; im < 2; ++im)
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
-      const float* p = a.lab + (static_cast<long>(2 * n + im) * 3 + 1 + c) * S * S + tid;
+      const float* p = a.lab + (static_cast<int64_t>(2 * n + im) * 3 + 1 + c) * S * S + tid;
 #pragma unroll
       for (int r = 0; r < R; ++r) ab[im][r][c] = p[min(y0 + r, S - 1) * S];
       const unsigned int* e = a.ab_ext + ((2 * n + im) * 2 + c) * 2;
@@ -254,7 +272,7 @@ __device__ __forceinline__ void saliency_task(int n, int task, const Args& a, co
   const FftPlan none{};
   FFT::run<true, L>(none, tw, S1, S2, [&](int l, int i) {
     const int k = (i + B) & (S - 1), y = y0 + l / LINES;
-    return k < KX && y < S ? a.Y[((static_cast<long>(n) * LINES + l % LINES) * KX + k) * S + y] : float2{0.0f, 0.0f};
+    return k < KX && y < S ? a.Y[((static_cast<int64_t>(n) * LINES + l % LINES) * KX + k) * S + y] : float2{0.0f, 0.0f};
   }, KeepInShared{});
   float v[2][R];
 #pragma unroll
@@ -277,7 +295,7 @@ __device__ __forceinline__ void saliency_task(int n, int task, const Args& a, co
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       m[(im * R + r) * S + tid] = v[im][r];
-      if (r < 2) a.map[(static_cast<long>(2 * n + im) * S + y0 + r) * S + tid] = v[im][r];
+      if (r < 2) a.map[(static_cast<int64_t>(2 * n + im) * S + y0 + r) * S + tid] = v[im][r];
     }
   __syncthreads();
   Extrema ext[2];
@@ -317,9 +335,9 @@ __device__ __forceinline__ void pool_task(int n, int task, int tasks, const Args
                                           PoolShared& sm) {
   const int tid = threadIdx.x, across = (a.w + BW - 1) / BW, h = a.h, w = a.w;
   const int x0 = task % across * BW, y0 = task / across * BH, x = tid % BW, gx = min(x0 + x, w - 1);
-  const long px = static_cast<long>(h) * w;
-  const float* pl = a.planes + 2L * n * 3 * px;
-  const float* map = a.map + 2L * n * S * S;
+  const int64_t px = static_cast<int64_t>(h) * w;
+  const float* pl = a.planes + INT64_C(2) * n * 3 * px;
+  const float* map = a.map + INT64_C(2) * n * S * S;
   // the patch does for 203 x 239 decimated samples and more; the nodes under a
   // smaller picture's tile are read as needed
   const bool small = (BH - 1) * S > (MH - 5) * h || (BW - 1) * S > (MW - 5) * w;
@@ -335,12 +353,12 @@ __device__ __forceinline__ void pool_task(int n, int task, int tasks, const Args
     const int e = tid + j * THREADS, side = e >= SH * SW, i = e - side * SH * SW;
     const int yy = y0 + i / SW - 1, xx = x0 + i % SW - 1;
     const bool in = i < SH * SW && yy >= 0 && xx >= 0 && yy < h && xx < w;
-    v[j] = in ? pl[side * 3 * px + static_cast<long>(yy) * w + xx] : 0.0f;
+    v[j] = in ? pl[side * 3 * px + static_cast<int64_t>(yy) * w + xx] : 0.0f;
   }
 #pragma unroll
   for (int j = 0; j < ROUNDS; ++j) {
     const int gy = min(y0 + tid / BW + j * (THREADS / BW), h - 1);
-    const float* q = pl + static_cast<long>(gy) * w + gx;
+    const float* q = pl + static_cast<int64_t>(gy) * w + gx;
     c[j][0] = q[px];
     c[j][1] = q[4 * px];
     c[j][2] = q[2 * px];
@@ -356,8 +374,8 @@ __device__ __forceinline__ void pool_task(int n, int task, int tasks, const Args
 #pragma unroll
   for (int j = 0; j < ROUNDS; ++j) {
     const float* q = sm.ys + (tid / BW + j * (THREADS / BW)) * SW + x;
-    const float g = 1.0f - dissim(scharr<SW>(q), scharr<SW>(q + SH * SW), C_GM);
-    const float p = (1.0f - dissim(c[j][0], c[j][1], C_CH)) * (1.0f - dissim(c[j][2], c[j][3], C_CH));
+    const float g = similar(scharr<SW>(q), scharr<SW>(q + SH * SW), C_GM);
+    const float p = similar(c[j][0], c[j][1], C_CH) * similar(c[j][2], c[j][3], C_CH);
     local[j] = expf(fmaf(ALPHA, logf(g), LAMBDA * logf(fabsf(p))));
     if (p < 0.0f) local[j] *= COS_PI_LAMBDA;
   }
@@ -406,13 +424,14 @@ __device__ __forceinline__ void pool_task(int n, int task, int tasks, const Args
         }
         t = fmaf(wy[j][k + 1], z, t);
       }
-      s[im] = fminf(fmaxf((t - mn[im]) * rng[im], 0.0f), 1.0f);
+      s[im] = (t - mn[im]) * rng[im];
+      s[im] = s[im] < 0.0f ? 0.0f : s[im] > 1.0f ? 1.0f : s[im];        // NaN stays
     }
     const float weight = fmaxf(s[0], s[1]);
-    sum[0].add_prod(local[j] * (1.0f - dissim(s[0], s[1], C_VS)), weight);
+    sum[0].add_prod(local[j] * similar(s[0], s[1], C_VS), weight);
     sum[1].add(weight);
   }
-  if (reduce_blocks(sum, a.part + 4L * n * tasks, task, tasks, a.counters + 1 + STEPS + n, sm.sums, &sm.flag)
+  if (reduce_blocks(sum, a.part + INT64_C(4) * n * tasks, task, tasks, a.counters + 1 + STEPS + n, sm.sums, &sm.flag)
       && tid == 0) {
     constexpr double eps = 2.220446049250313e-16;
     a.out[n] = (sum[0].value() + eps) / (sum[1].value() + eps);
@@ -476,16 +495,17 @@ FA_API int fa_iqa_cuda_vsi(const void* x, const void* y, int dtype, int N, int C
   a.f = f;
   a.h = H / f;
   a.w = W / f;
-  const long px = static_cast<long>(a.h) * a.w;
-  const long tiles = static_cast<long>(div_up(a.w, BW)) * div_up(a.h, BH);
+  const int64_t px = static_cast<int64_t>(a.h) * a.w;
+  const int64_t tiles = static_cast<int64_t>(div_up(a.w, BW)) * div_up(a.h, BH);
   if (tiles * N > (1 << 30)) return FA_E_SHAPE;
-  const long n_zero = 1 + STEPS + N + 6L * I;
-  long at = 0;
-  const auto take = [&](long bytes) { const long o = at; at += (bytes + 255) / 256 * 256; return o; };
-  const long map = static_cast<long>(S) * S * 4;
-  const long o_zero = take(n_zero * 4), o_part = take(16L * N * tiles), o_lab = take(I * 3 * map), o_map = take(I * map);
-  const long o_x = take(static_cast<long>(N) * LINES * KX * S * 8), o_y = take(static_cast<long>(N) * LINES * KX * S * 8);
-  const long o_planes = take(I * 3 * px * 4);
+  const int64_t n_zero = 1 + STEPS + N + INT64_C(6) * I;
+  int64_t at = 0;
+  const auto take = [&](int64_t bytes) { const int64_t o = at; at += (bytes + 255) / 256 * 256; return o; };
+  const int64_t map = static_cast<int64_t>(S) * S * 4;
+  const int64_t spectra = static_cast<int64_t>(N) * LINES * KX * S * 8;
+  const int64_t o_zero = take(n_zero * 4), o_part = take(INT64_C(16) * N * tiles);
+  const int64_t o_lab = take(I * 3 * map), o_map = take(I * map), o_x = take(spectra), o_y = take(spectra);
+  const int64_t o_planes = take(I * 3 * px * 4);
   if (!work) {
     if (!work_bytes) return FA_E_ARG;
     *work_bytes = at;
@@ -503,10 +523,10 @@ FA_API int fa_iqa_cuda_vsi(const void* x, const void* y, int dtype, int N, int C
   a.cell_y = a.centre + S;
   a.cell_x = a.cell_y + 2 * (S - 1);
   a.dec_y = a.cell_x + 2 * (S - 1);
-  a.dec_x = a.dec_y + 5L * a.h;
+  a.dec_x = a.dec_y + INT64_C(5) * a.h;
   a.counters = reinterpret_cast<int*>(base + o_zero);
   a.ab_ext = reinterpret_cast<unsigned int*>(a.counters + 1 + STEPS + N);
-  a.map_ext = a.ab_ext + 4L * I;
+  a.map_ext = a.ab_ext + INT64_C(4) * I;
   a.part = reinterpret_cast<float*>(base + o_part);
   a.lab = reinterpret_cast<float*>(base + o_lab);
   a.map = reinterpret_cast<float*>(base + o_map);

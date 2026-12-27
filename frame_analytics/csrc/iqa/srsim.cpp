@@ -87,15 +87,15 @@ FA_INLINE void resize_lanes(const V* FA_RESTRICT in, const std::vector<Taps>& ta
   }
 }
 
-// The half spectrum of the quarter-size luma: Fr, Fi [y][k] and |X| in amp.
+// The half spectrum of the quarter-size luma: |X| in amp, X / |X| in Fr, Fi [y][k].
 void spectrum(const Job& J, int im, vd* tmp, int64_t wp, float* Fr, float* Fi, float* amp) {
   const int hs = J.hs, ws = J.ws, hw = ws / 2 + 1, n1 = std::max(hs, ws);
   // a level most samples are near goes, and returns as the DC coefficient
   float lv[5];
   for (int i = 0; i < 5; ++i)
     lv[i] = J.row(im, 0, i == 4 ? J.h / 2 : (1 + 2 * (i & 1)) * J.h / 4)[i == 4 ? J.w / 2 : (1 + (i & 2)) * J.w / 4];
-  std::nth_element(lv, lv + 2, lv + 5);
-  const vd level(static_cast<double>(lv[2]));
+  const float mid = median5(lv);
+  const vd level(static_cast<double>(mid));
 
   // tmp: luma lanes, small lanes (two sets), FFT work, half spectrum [k / 8][y]
   vd *line = tmp, *re = line + J.w, *ie = re + ws;
@@ -112,7 +112,7 @@ void spectrum(const Job& J, int im, vd* tmp, int64_t wp, float* Fr, float* Fi, f
           vf m[8];
           double w[VL];
           for (int l = 0; l < 8; ++l) {
-            m[l] = t[l] ? vf::load(J.row(im, 0, t[l]->i[k]) + x) : vf(lv[2]);
+            m[l] = t[l] ? vf::load(J.row(im, 0, t[l]->i[k]) + x) : vf(mid);
             w[l] = t[l] ? t[l]->w[k] : 0.0;
           }
           transpose8(m);
@@ -154,12 +154,12 @@ void spectrum(const Job& J, int im, vd* tmp, int64_t wp, float* Fr, float* Fi, f
     const cd* r = J.dh->run<false>([in](int i) -> const cd& { return in[i]; }, a, b);
     for (int y = 0; y < hs; ++y) {
       cd v = r[y];
-      if (k == 0 && y == 0) v.r = v.r + vd::first(static_cast<double>(lv[2]) * hs * ws);
-      const vf m = vsqrt(fmadd(v.r, v.r, v.i * v.i)).narrow(), on = m > noise;
-      // zero: amplitude 0, direction (1, 0), told apart below by the amplitude
+      if (k == 0 && y == 0) v.r = v.r + vd::first(static_cast<double>(mid) * hs * ws);
+      const vd a = vsqrt(fmadd(v.r, v.r, v.i * v.i));
+      const vf m = a.narrow(), on = m > noise;
       mask_and(on, m).store(amp + y * wp + k);
-      mask_and(on, v.r.narrow()).store(Fr + y * wp + k);
-      mask_and(on, v.i.narrow()).store(Fi + y * wp + k);
+      select(on, (v.r / a).narrow(), vf(1.0f)).store(Fr + y * wp + k);      // of zero: (1, 0)
+      mask_and(on, (v.i / a).narrow()).store(Fi + y * wp + k);
     }
   }
 }
@@ -203,10 +203,9 @@ void saliency(const Job& J, int im) {
     sum[ws] = sum[ws - 1];
     for (int x = 0; x < ws; x += 8) {
       const vf avg = (vf::load(sum + x - 1) + vf::load(sum + x) + vf::load(sum + x + 1)) * vf(1.0f / 9.0f);
-      const vf m = vf::load(amp + y * wp + x), on = m > vf(0.0f);
-      const vf f = vexp(vf(0.0f) - avg) * vf(scale);
-      const vf g = f + f * vf(LOG_EPS) / select(on, m, vf(1.0f));
-      select(on, vf::load(Fr + y * wp + x) * g, f * vf(LOG_EPS)).store(Vr + y * wp + x);
+      // exp(log(m + eps) - avg)
+      const vf g = vexp(vf(0.0f) - avg) * vf(scale) * (vf::load(amp + y * wp + x) + vf(LOG_EPS));
+      (vf::load(Fr + y * wp + x) * g).store(Vr + y * wp + x);
       (vf::load(Fi + y * wp + x) * g).store(Vi + y * wp + x);
     }
   }
@@ -297,10 +296,10 @@ void pool(const Job& J, int n, int y0, int y1, float c2, float c3, float lambda,
                         fmadd(vf::load(q[2] + x), w2, vf::load(q[3] + x) * w3)));
         m[side] = grad_mag(g[side][0] + x, g[side][1] + x, g[side][2] + x);
       }
-      vf q = (vf(1.0f) - dissim(v[0], v[1], C1)) * vsqrt(vf(1.0f) - dissim(m[0], m[1], c2));
+      vf q = similar(v[0], v[1], C1) * vsqrt(similar(m[0], m[1], c2));
       if (J.P == 3 && lambda != 0.0f) {
-        const vf si = vf(1.0f) - dissim(vf::load(J.row(2 * n, 1, y) + x), vf::load(J.row(2 * n + 1, 1, y) + x), c3);
-        const vf sq = vf(1.0f) - dissim(vf::load(J.row(2 * n, 2, y) + x), vf::load(J.row(2 * n + 1, 2, y) + x), c3);
+        const vf si = similar(vf::load(J.row(2 * n, 1, y) + x), vf::load(J.row(2 * n + 1, 1, y) + x), c3);
+        const vf sq = similar(vf::load(J.row(2 * n, 2, y) + x), vf::load(J.row(2 * n + 1, 2, y) + x), c3);
         const vf sc = si * sq, on = sc > vf(1e-37f);
         q = q * mask_and(on, vexp(vf(lambda) * vlog(select(on, sc, vf(1.0f)))));
       }
@@ -350,7 +349,9 @@ int run(const void* x, const void* y, int dtype, int N, int C, int H, int W, int
   J.sal = J.planes + np;
 
   const int ROWS = 8, groups = (J.h + ROWS - 1) / ROWS;
-  int rc = parallel_for(static_cast<int64_t>(J.I) * groups, [&](int64_t t) {
+  std::vector<double> sums(static_cast<size_t>(N) * groups * 2);
+  Steps steps;
+  steps.add(static_cast<int64_t>(J.I) * groups, [&](int64_t t) {
     const int im = static_cast<int>(t / groups), g = static_cast<int>(t % groups);
     float* scratch = thread_scratch<FrontTag, float>(F.scratch());
     for (int r = ROWS * g; r < std::min(J.h, ROWS * (g + 1)); ++r) {
@@ -366,15 +367,13 @@ int run(const void* x, const void* y, int dtype, int N, int C, int H, int W, int
     }
     return FA_OK;
   });
-  if (rc != FA_OK) return rc;
-  rc = parallel_for(J.I, [&](int64_t im) { saliency(J, static_cast<int>(im)); });
-  if (rc != FA_OK) return rc;
-  std::vector<double> sums(static_cast<size_t>(N) * groups * 2);
-  rc = parallel_for(static_cast<int64_t>(N) * groups, [&](int64_t t) {
+  steps.add(J.I, [&](int64_t im) { saliency(J, static_cast<int>(im)); });
+  steps.add(static_cast<int64_t>(N) * groups, [&](int64_t t) {
     const int g = static_cast<int>(t % groups);
     pool(J, static_cast<int>(t / groups), ROWS * g, std::min(J.h, ROWS * (g + 1)), static_cast<float>(c2),
          static_cast<float>(c3), static_cast<float>(lambda), &sums[2 * t]);
   });
+  const int rc = steps.run();
   if (rc != FA_OK) return rc;
   for (int n = 0; n < N; ++n) {
     double a = 0.0, b = 0.0;
@@ -382,7 +381,7 @@ int run(const void* x, const void* y, int dtype, int N, int C, int H, int W, int
       a += sums[2 * (static_cast<size_t>(n) * groups + g)];
       b += sums[2 * (static_cast<size_t>(n) * groups + g) + 1];
     }
-    out[n] = b > 0.0 ? a / b : 1.0;
+    out[n] = b <= 0.0 && a == a ? 1.0 : a / b;         // NaN stays
   }
   return FA_OK;
 }

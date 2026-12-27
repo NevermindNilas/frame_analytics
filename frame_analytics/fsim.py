@@ -399,9 +399,7 @@ def _sim_map_gray(pc1, pc2, g1, g2):
 # native kernels: csrc/iqa/fsim.cu, csrc/iqa/fsim.cpp
 # --------------------------------------------------------------------------- #
 
-_native_cache: dict = {}
-
-
+@functools.lru_cache(maxsize=64)
 @torch.inference_mode(False)
 def _native_tables(h: int, w: int, device):
     """``(radial, spread, twh, tww, noise)`` for an ``h x w`` spectrum.
@@ -412,10 +410,6 @@ def _native_tables(h: int, w: int, device):
     that takes ``sqrt(median |a0|^2)`` to the noise threshold. Built in
     float64.
     """
-    key = (h, w, str(device))
-    hit = _native_cache.get(key)
-    if hit is not None:
-        return hit
     cpu, f64 = torch.device("cpu"), torch.float64
     keep = (h, w, "cpu", f64) in _planes_cache, (h, w, "cpu", f64) in _noise_cache
     radial, _ = _planes(h, w, cpu, f64)
@@ -438,13 +432,11 @@ def _native_tables(h: int, w: int, device):
                   _iqa_fft.roots(h, device, r1(h)), _iqa_fft.roots(w, device, r1(w)))
     else:                                   # full vectors may be read past a row's end
         tables = tuple(F.pad(t.reshape(-1), (0, 8)) for t in (radial, spread)) + (None, None)
-    hit = tuple(None if t is None else t.to(device=device, dtype=torch.float32).contiguous()
-                for t in tables) + ((ctypes.c_double * _NORIENT)(*noise.tolist()),)
     for cache, had in zip((_planes_cache, _noise_cache), keep):
         if not had:                         # 24 float64 planes nobody asked for
             cache.pop((h, w, "cpu", f64), None)
-    _native_cache[key] = hit
-    return hit
+    return tuple(None if t is None else t.to(device=device, dtype=torch.float32).contiguous()
+                 for t in tables) + ((ctypes.c_double * _NORIENT)(*noise.tolist()),)
 
 
 @functools.lru_cache(maxsize=64)

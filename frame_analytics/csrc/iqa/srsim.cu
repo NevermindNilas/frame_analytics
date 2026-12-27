@@ -30,7 +30,7 @@ struct Dims {
   int hs, ws, hw;            // saliency size, ws / 2 + 1
   int cubic;
   float ih, iw, ihs, iws;    // 1 / (2 h) and so on, see resize_taps
-  __host__ __device__ __forceinline__ long px() const { return static_cast<long>(h) * w; }
+  __host__ __device__ __forceinline__ int64_t px() const { return static_cast<int64_t>(h) * w; }
 };
 
 struct Taps {
@@ -74,7 +74,7 @@ __device__ __forceinline__ void rows_task(int im, int task, const float* __restr
                                           const float2* __restrict__ tw, float2* __restrict__ spec,
                                           float* __restrict__ level, float2* smem) {
   const int y0 = 2 * task, ws = d.ws, tid = threadIdx.x;
-  const float* p = planes + static_cast<long>(im) * P * d.px();
+  const float* p = planes + static_cast<int64_t>(im) * P * d.px();
   float near[5], ref = 0.0f;
   level_samples(p, d.h, d.w, near);
   float* in = reinterpret_cast<float*>(smem);           // rows y0 and y0 + 1 as re and im
@@ -85,7 +85,7 @@ __device__ __forceinline__ void rows_task(int im, int task, const float* __restr
     float a[4][4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float* row = p + static_cast<long>(clampi(ty.i - 1 + j, d.h)) * d.w;
+      const float* row = p + static_cast<int64_t>(clampi(ty.i - 1 + j, d.h)) * d.w;
 #pragma unroll
       for (int i = 0; i < 4; ++i) a[j][i] = row[clampi(tx.i - 1 + i, d.w)];
     }
@@ -107,17 +107,24 @@ __device__ __forceinline__ void rows_task(int im, int task, const float* __restr
   if (tid == 0 && y0 == 0) level[im] = ref;
   __syncthreads();
   FFT::template run<false, 1>(pw, tw, S, S2, [&](int, int i) { return smem[i]; }, KeepInShared{});
-  float2* out = spec + static_cast<long>(im) * d.hw * d.hs;
+  float2* out = spec + static_cast<int64_t>(im) * d.hw * d.hs;
   for (int fx = tid; fx < d.hw; fx += blockDim.x) {
     const float2 a = S[fx], b = S[fx ? ws - fx : 0];
-    out[static_cast<long>(fx) * d.hs + y0] = {0.5f * (a.x + b.x), 0.5f * (a.y - b.y)};
-    if (y0 + 1 < d.hs) out[static_cast<long>(fx) * d.hs + y0 + 1] = {0.5f * (a.y + b.y), 0.5f * (b.x - a.x)};
+    out[static_cast<int64_t>(fx) * d.hs + y0] = {0.5f * (a.x + b.x), 0.5f * (a.y - b.y)};
+    if (y0 + 1 < d.hs) out[static_cast<int64_t>(fx) * d.hs + y0 + 1] = {0.5f * (a.y + b.y), 0.5f * (b.x - a.x)};
   }
 }
 
 // --------------------------------------------------------------------------
 // columns
 // --------------------------------------------------------------------------
+
+// v scaled to where its squares neither vanish nor overflow, and by what
+__device__ __forceinline__ float in_range(float2& v) {
+  const float m = fmaxf(fabsf(v.x), fabsf(v.y)), s = m < 1e-15f ? 1e30f : m > 1e18f ? 1e-20f : 1.0f;
+  v = s * v;
+  return s;
+}
 
 template <class FFT>
 __device__ __forceinline__ void columns_task(int im, int task, const float2* __restrict__ spec,
@@ -126,20 +133,21 @@ __device__ __forceinline__ void columns_task(int im, int task, const float2* __r
                                              float2* __restrict__ Q, float2* smem) {
   constexpr int L = 4;
   const int hs = d.hs, ws = d.ws, fx0 = 2 * task, tid = threadIdx.x;
-  float2 *S = smem, *S2 = S + static_cast<long>(L) * hs, *V = S + static_cast<long>(L) * cells;
-  float* la = reinterpret_cast<float*>(V + static_cast<long>(L) * hs);
-  const float2* src = spec + static_cast<long>(im) * d.hw * hs;
+  float2 *S = smem, *S2 = S + static_cast<int64_t>(L) * hs, *V = S + static_cast<int64_t>(L) * cells;
+  float* la = reinterpret_cast<float*>(V + static_cast<int64_t>(L) * hs);
+  const float2* src = spec + static_cast<int64_t>(im) * d.hw * hs;
   const float near = level[im];
   // lines: columns fx0 - 1 ... fx0 + 2
   FFT::template run<false, L>(ph, tw, S, S2, [&](int l, int i) {
     const int c = fx0 - 1 + l;
-    return c >= 0 && c < d.hw ? src[static_cast<long>(c) * hs + i] : float2{0.0f, 0.0f};
+    return c >= 0 && c < d.hw ? src[static_cast<int64_t>(c) * hs + i] : float2{0.0f, 0.0f};
   }, KeepInShared{});
   const float dc = near * (static_cast<float>(hs) * static_cast<float>(ws));
   for (int e = tid; e < L * hs; e += blockDim.x) {
     if (e == 1 && fx0 == 0) S[e].x += dc;
-    const float2 v = S[e];
-    la[e] = logf(fast_sqrt(v.x * v.x + v.y * v.y) + LOG_EPS);
+    float2 v = S[e];
+    const float s = in_range(v);
+    la[e] = logf(fast_sqrt(v.x * v.x + v.y * v.y) / s + LOG_EPS);
   }
   __syncthreads();
   // log amplitude at (ky, kx) of the full spectrum, its edges repeated
@@ -172,26 +180,19 @@ __device__ __forceinline__ void columns_task(int im, int task, const float2* __r
       const bool mirror = l >= 2;
       v = S[(mirror && ky ? hs - ky : ky) * L + (l & 1) + 1];
       if (mirror) v.y = -v.y;
-      float a = fast_sqrt(v.x * v.x + v.y * v.y);
-      if (a < 1e-15f) {                      // squares near the end of the range
-        v = {v.x * 1e20f, v.y * 1e20f};
-        a = fast_sqrt(v.x * v.x + v.y * v.y);
-        if (a > 0.0f) v = {v.x / a, v.y / a};
-        else v = {1.0f, 0.0f};               // no phase: zero
-        a = expf(at(ky, kx) - s * (1.0f / 9.0f)) * scale;
-      } else {
-        a = expf(-s * (1.0f / 9.0f)) * (1.0f + LOG_EPS / a) * scale;
-      }
-      v = a * v;
+      const float to = in_range(v), a = fast_sqrt(v.x * v.x + v.y * v.y);
+      // exp(log(|v| + eps) - mean) v / |v|, where zero counts as (1, 0)
+      if (a == 0.0f) v = {expf(-s * (1.0f / 9.0f)) * LOG_EPS * scale, 0.0f};
+      else v = (expf(-s * (1.0f / 9.0f)) * scale * ((a / to + LOG_EPS) / a)) * v;
     }
     V[e] = v;
   }
   __syncthreads();
-  float2* out = Q + static_cast<long>(im) * hs * ws;
+  float2* out = Q + static_cast<int64_t>(im) * hs * ws;
   FFT::template run<true, L>(ph, tw, S, S2, [&](int l, int i) { return V[i * L + l]; },
                              [&](int l, int i, float2 v) {
                                const int kx = column(l);
-                               if (kx >= 0) out[static_cast<long>(i) * ws + kx] = v;
+                               if (kx >= 0) out[static_cast<int64_t>(i) * ws + kx] = v;
                              });
 }
 
@@ -207,7 +208,7 @@ __device__ __forceinline__ void lines_task(int im, int task, const float2* __res
   constexpr int L = 2;
   const int ws = d.ws, y0 = L * task, tid = threadIdx.x;
   float2 *S = smem, *S2 = S + L * ws;
-  const float2* src = Q + (static_cast<long>(im) * d.hs + y0) * ws;
+  const float2* src = Q + (static_cast<int64_t>(im) * d.hs + y0) * ws;
   FFT::template run<true, L>(pw, tw, S, S2, [&](int l, int i) {
     return y0 + l < d.hs ? src[l * ws + i] : float2{0.0f, 0.0f};
   }, KeepInShared{});
@@ -219,7 +220,7 @@ __device__ __forceinline__ void lines_task(int im, int task, const float2* __res
     float s = 0.0f;
 #pragma unroll
     for (int k = 0; k < WIN; ++k) s = fmaf(win[k], S[clampi(x + k - WPAD, ws) * L + l].x, s);
-    rows[(static_cast<long>(im) * d.hs + y0 + l) * (ws + 1) + x] = s;
+    rows[(static_cast<int64_t>(im) * d.hs + y0 + l) * (ws + 1) + x] = s;
   }
 }
 
@@ -232,13 +233,13 @@ __device__ __forceinline__ void blur_task(int im, int task, const float* __restr
   const int y = task / across * BLUR_H + tid / BLUR_W, x = task % across * BLUR_W + tid % BLUR_W;
   Extrema ext[1];
   if (y <= d.hs && x < w1) {
-    const float* src = rows + static_cast<long>(im) * d.hs * w1 + x;
+    const float* src = rows + static_cast<int64_t>(im) * d.hs * w1 + x;
     float v[WIN], s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < WIN; ++k) v[k] = src[static_cast<long>(clampi(y + k - WPAD, d.hs)) * w1];
+    for (int k = 0; k < WIN; ++k) v[k] = src[static_cast<int64_t>(clampi(y + k - WPAD, d.hs)) * w1];
 #pragma unroll
     for (int k = 0; k < WIN; ++k) s = fmaf(win[k], v[k], s);
-    sal[(static_cast<long>(im) * (d.hs + 1) + y) * w1 + x] = s;
+    sal[(static_cast<int64_t>(im) * (d.hs + 1) + y) * w1 + x] = s;
     ext[0].add(s);
   }
   publish_extrema(ext, smem, extrema + 2 * im);
@@ -264,21 +265,21 @@ struct PoolShared {
 
 // Do `held` samples of a map of m reach under any `tile` of its resize to n?
 __host__ inline bool patch_fits(int held, int tile, int m, int n) {
-  return static_cast<long>((n < tile ? n : tile) - 1) * m <= static_cast<long>(held - 5) * n;
+  return static_cast<int64_t>((n < tile ? n : tile) - 1) * m <= static_cast<int64_t>(held - 5) * n;
 }
 
 // step, steps: counter of the last saliency step and its tasks
 template <int P>
 __device__ __forceinline__ void pool_task(int n, int task, int tasks, const float* __restrict__ planes,
-                                          const float* __restrict__ sal,
-                                          const unsigned int* __restrict__ extrema, const Dims& d,
+                                          const float* sal,
+                                          const unsigned int* extrema, const Dims& d,
                                           float c2, float c3, float lambda, volatile float* partial,
                                           int* counter, double* __restrict__ out, const int* step, int steps,
                                           PoolShared& sm) {
   const int tid = threadIdx.x, h1 = d.hs + 1, w1 = d.ws + 1, across = (d.w + BW - 1) / BW;
   const int x0 = task % across * BW, y0 = task / across * BH;
-  const long px = d.px();
-  const float* pl = planes + 2L * n * P * px;
+  const int64_t px = d.px();
+  const float* pl = planes + INT64_C(2) * n * P * px;
   const int m0 = resize_taps(y0, h1, d.h, d.ih, d.cubic).i - 1;    // first row and column of the patch
   const int l0 = resize_taps(x0, w1, d.w, d.iw, d.cubic).i - 1;
 
@@ -289,13 +290,13 @@ __device__ __forceinline__ void pool_task(int n, int task, int tasks, const floa
   for (int j = 0; j < HALO; ++j) {           // luma, edges repeated
     const int e = tid + j * THREADS, side = e >= SH * SW, i = e - side * SH * SW;
     const int gy = clampi(y0 + i / SW - 1, d.h), gx = clampi(x0 + i % SW - 1, d.w);
-    v[j] = i < SH * SW ? pl[side * P * px + static_cast<long>(gy) * d.w + gx] : 0.0f;
+    v[j] = i < SH * SW ? pl[side * P * px + static_cast<int64_t>(gy) * d.w + gx] : 0.0f;
   }
   if (P == 3)
 #pragma unroll
     for (int j = 0; j < ROUNDS; ++j) {
       const int gy = min(y0 + tid / BW + j * (THREADS / BW), d.h - 1), gx = min(x0 + tid % BW, d.w - 1);
-      const float* q = pl + static_cast<long>(gy) * d.w + gx;
+      const float* q = pl + static_cast<int64_t>(gy) * d.w + gx;
       c[j][0] = q[px];
       c[j][1] = q[4 * px];
       c[j][2] = q[2 * px];
@@ -307,9 +308,9 @@ __device__ __forceinline__ void pool_task(int n, int task, int tasks, const floa
 #pragma unroll
   for (int j = 0; j < ROUNDS; ++j) {
     const float* g = sm.ys + (tid / BW + j * (THREADS / BW)) * SW + tid % BW;
-    local[j] = fast_sqrt(1.0f - dissim(scharr<SW>(g), scharr<SW>(g + SH * SW), c2));
+    local[j] = fast_sqrt(similar(scharr<SW>(g), scharr<SW>(g + SH * SW), c2));
     if (P == 3 && lambda != 0.0f) {
-      const float sc = (1.0f - dissim(c[j][0], c[j][1], c3)) * (1.0f - dissim(c[j][2], c[j][3], c3));
+      const float sc = similar(c[j][0], c[j][1], c3) * similar(c[j][2], c[j][3], c3);
       local[j] *= sc > 0.0f ? expf(lambda * logf(sc)) : 0.0f;
     }
   }
@@ -319,7 +320,7 @@ __device__ __forceinline__ void pool_task(int n, int task, int tasks, const floa
   for (int j = 0; j < PATCH; ++j) {
     const int e = tid + j * THREADS, side = e >= CELLS, i = e - side * CELLS;
     const int my = clampi(m0 + i / MW, h1), mx = clampi(l0 + i % MW, w1);
-    u[j] = i < CELLS ? sal[(static_cast<long>(2 * n + side) * h1 + my) * w1 + mx] : 0.0f;
+    u[j] = i < CELLS ? sal[(static_cast<int64_t>(2 * n + side) * h1 + my) * w1 + mx] : 0.0f;
   }
 #pragma unroll
   for (int side = 0; side < 2; ++side) {
@@ -355,12 +356,12 @@ __device__ __forceinline__ void pool_task(int n, int task, int tasks, const floa
       for (int k = 0; k < 4; ++k) s[side] = fmaf(t.w[k], sm.mid[side][(t.i - 1 + k - m0) * BW + x], s[side]);
     }
     const float w = fmaxf(s[0], s[1]);
-    sum[0].add_prod(local[j] * (1.0f - dissim(s[0], s[1], C1)), w);
+    sum[0].add_prod(local[j] * similar(s[0], s[1], C1), w);
     sum[1].add(w);
   }
-  if (reduce_blocks(sum, partial + 4L * n * tasks, task, tasks, counter + n, sm.sums, &sm.flag) && tid == 0) {
-    const double den = sum[1].value();
-    out[n] = den > 0.0 ? sum[0].value() / den : 1.0;
+  if (reduce_blocks(sum, partial + INT64_C(4) * n * tasks, task, tasks, counter + n, sm.sums, &sm.flag) && tid == 0) {
+    const double num = sum[0].value(), den = sum[1].value();
+    out[n] = den <= 0.0 && num == num ? 1.0 : num / den;        // NaN stays
   }
 }
 
@@ -462,13 +463,13 @@ FA_API int fa_iqa_cuda_srsim(const void* x, const void* y, int dtype, int N, int
   const FftPlan ph = fft_plan(hs), pw = fft_plan(ws);
   if (ph.stages < 0 || pw.stages < 0 || 2 * N > 16383) return FA_E_SHAPE;
   const int I = 2 * N, P = lambda >= 0.0 && C == 3 ? 3 : 1;
-  const long px = d.px();
+  const int64_t px = d.px();
 
   int ch = 0, cw = 0;
   FA_SRSIM_DISPATCH(hs, ws, { ch = FFTH::cells(ph); cw = FFTW::cells(pw); })
-  const long smem = std::max({static_cast<long>(sizeof(PoolShared)), (ws + static_cast<long>(cw)) * 8, 4L * (static_cast<long>(ch) + hs) * 8 + 4L * hs * 4,
-                              2L * cw * 8});
-  const long tables = (hs + static_cast<long>(ws) + WIN / 2 + 1) * 8;
+  const int64_t H8 = INT64_C(8) * hs, W8 = INT64_C(8) * ws, CH8 = INT64_C(8) * ch, CW8 = INT64_C(8) * cw;
+  const int64_t smem = std::max({static_cast<int64_t>(sizeof(PoolShared)), W8 + CW8, 4 * CH8 + 6 * H8, 2 * CW8});
+  const int64_t tables = H8 + W8 + (WIN / 2 + 1) * 8;
   if (tables + smem > 48 * 1024 - 64 || ph.span > THREADS || pw.span > THREADS) return FA_E_SHAPE;
 
   Steps steps;
@@ -480,17 +481,17 @@ FA_API int fa_iqa_cuda_srsim(const void* x, const void* y, int dtype, int N, int
     all += steps.tasks[i] = per_image[i] * I;
   }
   steps.tiles = div_up(d.w, BW) * div_up(d.h, BH);
-  if (static_cast<long>(steps.tiles) * N > (1 << 30)) return FA_E_SHAPE;
+  if (static_cast<int64_t>(steps.tiles) * N > (1 << 30)) return FA_E_SHAPE;
   all += steps.tiles * N;
-  const long n_zero = 1 + STEPS + N + 2L * I;
-  long at = 0;
-  const auto take = [&](long bytes) { const long o = at; at += (bytes + 255) / 256 * 256; return o; };
-  const long o_zero = take(n_zero * 4), o_part = take(16L * N * steps.tiles), o_level = take(I * 4L);
-  const long o_planes = take(static_cast<long>(I) * P * px * 4);
-  const long o_spec = take(static_cast<long>(I) * d.hw * hs * 8);
-  const long o_q = take(static_cast<long>(I) * hs * ws * 8);
-  const long o_rows = take(static_cast<long>(I) * hs * (ws + 1) * 4);
-  const long o_sal = take(static_cast<long>(I) * (hs + 1) * (ws + 1) * 4);
+  const int64_t n_zero = 1 + STEPS + N + INT64_C(2) * I;
+  int64_t at = 0;
+  const auto take = [&](int64_t bytes) { const int64_t o = at; at += (bytes + 255) / 256 * 256; return o; };
+  const int64_t o_zero = take(n_zero * 4), o_part = take(INT64_C(16) * N * steps.tiles), o_level = take(I * INT64_C(4));
+  const int64_t o_planes = take(static_cast<int64_t>(I) * P * px * 4);
+  const int64_t o_spec = take(static_cast<int64_t>(I) * d.hw * hs * 8);
+  const int64_t o_q = take(static_cast<int64_t>(I) * hs * ws * 8);
+  const int64_t o_rows = take(static_cast<int64_t>(I) * hs * (ws + 1) * 4);
+  const int64_t o_sal = take(static_cast<int64_t>(I) * (hs + 1) * (ws + 1) * 4);
   if (!work) {
     if (!work_bytes) return FA_E_ARG;
     *work_bytes = at;
@@ -500,7 +501,7 @@ FA_API int fa_iqa_cuda_srsim(const void* x, const void* y, int dtype, int N, int
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   char* base = static_cast<char*>(work);
-  const auto fp = [&](long o) { return reinterpret_cast<float*>(base + o); };
+  const auto fp = [&](int64_t o) { return reinterpret_cast<float*>(base + o); };
   int* zero = reinterpret_cast<int*>(base + o_zero);
 
   const Shape s{N, C, H, W, sn, sc, sh};

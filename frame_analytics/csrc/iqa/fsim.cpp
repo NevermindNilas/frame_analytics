@@ -8,8 +8,8 @@
 //   select    the exact median of the finest scale's energy
 //   pool      phase congruency, gradients, similarity, weighted sums
 //
-// Columns and rows alternate, one orientation at a time, so the complex
-// responses of only four of the sixteen filters exist at once. Everything the
+// Columns and rows alternate, two orientations at a time, so the complex
+// responses of only half the sixteen filters exist at once. Everything the
 // FFTs touch is stored in vectors of eight: lanes are columns in `X` (the
 // spectra) and image rows everywhere else.
 
@@ -20,6 +20,7 @@ namespace iqa {
 namespace {
 
 constexpr int NS = 4, NO = 4;                  // scales, orientations
+constexpr int OP = 2;                          // orientations per pass over the image
 constexpr int BINS = 2048, KEY_SHIFT = 18;     // 32 bins per octave of |response|^2 ...
 constexpr int KEY_BASE = (127 - 46) << 5;      // ... from 2^-46 up
 constexpr float T1 = 0.85f, T2 = 160.0f, T3 = 200.0f, LAMBDA = 0.03f, PC_EPS = 1e-4f;
@@ -42,14 +43,17 @@ struct Job {
   const float *radial, *spread; // [scale or direction][|fy|][|fx|]
   const Fft *fh, *fw;
   float* planes;                // [image][plane][row + 1][PAD + x], zero borders
-  cv *X, *Z;                    // [image][fx / 8][y]; [image][scale][y / 8][fx]
-  vf *en, *amp, *fine;          // [image][orient][y / 8][x]; [image][..]; [image][..]
-  uint16_t* hist;               // [image][y / 8][BINS]
+  cv *X, *Z;                    // [image][fx / 8][y]; [image][o % OP][scale][y / 8][fx]
+  vf *en, *amp, *fine;          // [image][orient][y / 8][x]; [image][..]; [image][o % OP][..]
+  uint16_t* hist;               // [image][o % OP][y / 8][BINS]
   float thresh[NO];
 
   float* plane(int im, int p) const { return planes + (static_cast<int64_t>(im) * P + p) * (h + 2) * pitch; }
   const float* row(int im, int p, int y) const { return plane(im, p) + (y + 1) * pitch + PAD; }
   int64_t gpx() const { return static_cast<int64_t>(hg) * w; }
+  cv* response(int im, int o, int s) const { return Z + ((static_cast<int64_t>(im) * OP + o % OP) * NS + s) * gpx(); }
+  vf* finest(int im, int o) const { return fine + (static_cast<int64_t>(im) * OP + o % OP) * gpx(); }
+  uint16_t* counts(int im, int o, int yg) const { return hist + ((static_cast<int64_t>(im) * OP + o % OP) * hg + yg) * BINS; }
 };
 
 // eight image rows, lanes = rows, x and x + 1 ... x + 7
@@ -106,7 +110,7 @@ void columns(const Job& J, int im, int g, int o) {
   }
   for (int s = 0; s < NS; ++s) {
     const float* rad = J.radial + static_cast<int64_t>(s) * hq * wq + 8 * g;
-    cv* Z = J.Z + (static_cast<int64_t>(im) * NS + s) * J.gpx();
+    cv* Z = J.response(im, o, s);
     for (int mirror = 0; mirror < 2; ++mirror) {
       // direction index of orientation o seen from the quadrant (fx, fy);
       // column w / 2 of an even width is a negative frequency
@@ -154,7 +158,7 @@ void rows(const Job& J, int im, int yg, int o) {
   cv* spare = a + static_cast<int64_t>(NS) * w;
   const cv* r[NS];
   for (int s = 0; s < NS; ++s) {
-    const cv* in = J.Z + (static_cast<int64_t>(im) * NS + s) * J.gpx() + static_cast<int64_t>(yg) * w;
+    const cv* in = J.response(im, o, s) + static_cast<int64_t>(yg) * w;
     cv* own = a + static_cast<int64_t>(s) * w;
     cv* res = J.fw->run<true>([in](int i) -> const cv& { return in[i]; }, own, spare);
     if (res == spare) spare = own;                  // keep the result, recycle the other
@@ -162,8 +166,8 @@ void rows(const Job& J, int im, int yg, int o) {
   }
   vf* en = J.en + (static_cast<int64_t>(im) * NO + o) * J.gpx() + static_cast<int64_t>(yg) * w;
   vf* am = J.amp + static_cast<int64_t>(im) * J.gpx() + static_cast<int64_t>(yg) * w;
-  vf* fine = J.fine + static_cast<int64_t>(im) * J.gpx() + static_cast<int64_t>(yg) * w;
-  uint16_t* hist = J.hist + (static_cast<int64_t>(im) * J.hg + yg) * BINS;
+  vf* fine = J.finest(im, o) + static_cast<int64_t>(yg) * w;
+  uint16_t* hist = J.counts(im, o, yg);
   std::memset(hist, 0, sizeof(uint16_t) * BINS);
   const int lanes = std::min(8, J.h - 8 * yg);
   for (int x = 0; x < w; ++x) {
@@ -187,12 +191,12 @@ void rows(const Job& J, int im, int yg, int o) {
   }
 }
 
-// Exact median of image im's `fine` map (mean of the middle two if even).
-double median(const Job& J, int im) {
+// Exact median of a `fine` map (mean of the middle two if even).
+double median(const Job& J, int im, int o) {
   const int64_t n = static_cast<int64_t>(J.h) * J.w, k1 = (n - 1) / 2, k2 = n / 2;
   std::vector<uint32_t> hist(BINS, 0u);
   for (int g = 0; g < J.hg; ++g) {
-    const uint16_t* h = J.hist + (static_cast<int64_t>(im) * J.hg + g) * BINS;
+    const uint16_t* h = J.counts(im, o, g);
     for (int b = 0; b < BINS; ++b) hist[b] += h[b];
   }
   int64_t below = 0;
@@ -203,12 +207,12 @@ double median(const Job& J, int im) {
   std::vector<float> list;
   list.reserve(static_cast<size_t>(hist[b1]) + hist[b2]);
   const vf lo(static_cast<float>(b1)), hi(static_cast<float>(b2));
-  const vf* fine = J.fine + static_cast<int64_t>(im) * J.gpx();
+  const vf* fine = J.finest(im, o);
   for (int g = 0; g < J.hg; ++g) {
     const int all = (1 << std::min(8, J.h - 8 * g)) - 1;
     for (int x = 0; x < J.w; ++x) {
       const vf v = fine[static_cast<int64_t>(g) * J.w + x], k = to_float(key_of(v));
-      int m = movemask(mask_and(k >= lo, k <= hi)) & all;
+      int m = movemask(mask_and(v >= vf(0.0f), mask_and(k >= lo, k <= hi))) & all;     // no NaN
       if (!m) continue;
       float t[VL];
       v.store(t);
@@ -254,10 +258,10 @@ void pool(const Job& J, const float* thresh, int n, int yg, double* sums) {
       const vf c1 = vf::load(p1 + x), c2 = vf::load(p2 + x);
       const vf g1 = grad_mag(a + x - J.pitch, a + x, a + x + J.pitch);
       const vf g2 = grad_mag(b + x - J.pitch, b + x, b + x + J.pitch);
-      vf s = (vf(1.0f) - dissim(c1, c2, T1)) * (vf(1.0f) - dissim(g1, g2, T2));
+      vf s = similar(c1, c2, T1) * similar(g1, g2, T2);
       if (J.P == 3) {
-        const vf si = vf(1.0f) - dissim(vf::load(J.row(2 * n, 1, y) + x), vf::load(J.row(2 * n + 1, 1, y) + x), T3);
-        const vf sq = vf(1.0f) - dissim(vf::load(J.row(2 * n, 2, y) + x), vf::load(J.row(2 * n + 1, 2, y) + x), T3);
+        const vf si = similar(vf::load(J.row(2 * n, 1, y) + x), vf::load(J.row(2 * n + 1, 1, y) + x), T3);
+        const vf sq = similar(vf::load(J.row(2 * n, 2, y) + x), vf::load(J.row(2 * n + 1, 2, y) + x), T3);
         const vf q = si * sq, m = vabs(q), on = m > vf(1e-37f);
         const vf t = mask_and(on, vexp(vf(LAMBDA) * vlog(select(on, m, vf(1.0f)))));
         s = s * select(q < vf(0.0f), t * vf(COS_PI_LAMBDA), t);
@@ -294,16 +298,16 @@ int run(const void* x, const void* y, int dtype, int N, int C, int H, int W, int
   // one allocation: malloc then keeps it between calls instead of unmapping
   const size_t np = static_cast<size_t>(J.I) * J.P * (J.h + 2) * J.pitch;
   const size_t nx = static_cast<size_t>(J.I) * J.fg * J.hg * 8 * 2 * VL;
-  const size_t nz = static_cast<size_t>(J.I) * NS * J.gpx() * 2 * VL, nm = static_cast<size_t>(J.I) * J.gpx() * VL;
-  const size_t nh = static_cast<size_t>(J.I) * J.hg * BINS / 2;
-  Buf<float> mem((np + 15) / 16 * 16 + nx + nz + (NO + 2) * nm + nh);
+  const size_t nz = static_cast<size_t>(J.I) * OP * NS * J.gpx() * 2 * VL, nm = static_cast<size_t>(J.I) * J.gpx() * VL;
+  const size_t nh = static_cast<size_t>(J.I) * OP * J.hg * BINS / 2;
+  Buf<float> mem((np + 15) / 16 * 16 + nx + nz + (NO + 1 + OP) * nm + nh);
   float* at = mem.data();
   const auto take = [&](size_t n) { float* p = at; at += n; return p; };
   J.X = reinterpret_cast<cv*>(take(nx));
   J.Z = reinterpret_cast<cv*>(take(nz));
   J.en = reinterpret_cast<vf*>(take(NO * nm));
   J.amp = reinterpret_cast<vf*>(take(nm));
-  J.fine = reinterpret_cast<vf*>(take(nm));
+  J.fine = reinterpret_cast<vf*>(take(OP * nm));
   J.hist = reinterpret_cast<uint16_t*>(take(nh));
   J.planes = take(np);
   for (int im = 0; im < J.I; ++im)
@@ -312,32 +316,37 @@ int run(const void* x, const void* y, int dtype, int N, int C, int H, int W, int
       std::memset(J.plane(im, p) + (J.h + 1) * J.pitch, 0, sizeof(float) * J.pitch);
     }
 
-  int rc = parallel_for(static_cast<int64_t>(J.I) * J.hg, [&](int64_t t) {
+  std::vector<float> thresh(static_cast<size_t>(J.I) * NO);
+  std::vector<double> sums(static_cast<size_t>(N) * J.hg * 2);
+  Steps steps;
+  steps.add(static_cast<int64_t>(J.I) * J.hg, [&](int64_t t) {
     const int im = static_cast<int>(t / J.hg), g = static_cast<int>(t % J.hg);
     FA_IQA_DISPATCH(dtype, {
       front(J, F, static_cast<const scalar_t*>(im & 1 ? y : x) + (im / 2) * sn, im, g);
     })
     return FA_OK;
   });
-  std::vector<float> thresh(static_cast<size_t>(J.I) * NO);
-  for (int o = 0; o < NO && rc == FA_OK; ++o) {
-    rc = parallel_for(static_cast<int64_t>(J.I) * J.fg, [&](int64_t t) {
-      columns(J, static_cast<int>(t / J.fg), static_cast<int>(t % J.fg), o);
+  const auto threshold = [&](int o0, int64_t t) {
+    const int im = static_cast<int>(t / OP), o = o0 + static_cast<int>(t % OP);
+    thresh[static_cast<size_t>(im) * NO + o] = static_cast<float>(noise[o] * std::sqrt(median(J, im, o)));
+  };
+  for (int o0 = 0; o0 < NO; o0 += OP) {
+    // the medians of a pass go with the columns of the next
+    const int64_t before = o0 ? static_cast<int64_t>(J.I) * OP : 0;
+    steps.add(before + static_cast<int64_t>(J.I) * J.fg, [&, o0, before](int64_t t) {
+      if (t < before) return threshold(o0 - OP, t);
+      t -= before;
+      for (int o = o0; o < o0 + OP; ++o) columns(J, static_cast<int>(t / J.fg), static_cast<int>(t % J.fg), o);
     });
-    if (rc != FA_OK) break;
-    rc = parallel_for(static_cast<int64_t>(J.I) * J.hg, [&](int64_t t) {
-      rows(J, static_cast<int>(t / J.hg), static_cast<int>(t % J.hg), o);
-    });
-    if (rc != FA_OK) break;
-    rc = parallel_for(J.I, [&](int64_t im) {
-      thresh[im * NO + o] = static_cast<float>(noise[o] * std::sqrt(median(J, static_cast<int>(im))));
+    steps.add(static_cast<int64_t>(J.I) * J.hg, [&, o0](int64_t t) {
+      for (int o = o0; o < o0 + OP; ++o) rows(J, static_cast<int>(t / J.hg), static_cast<int>(t % J.hg), o);
     });
   }
-  if (rc != FA_OK) return rc;
-  std::vector<double> sums(static_cast<size_t>(N) * J.hg * 2);
-  rc = parallel_for(static_cast<int64_t>(N) * J.hg, [&](int64_t t) {
+  steps.add(static_cast<int64_t>(J.I) * OP, [&](int64_t t) { threshold(NO - OP, t); });
+  steps.add(static_cast<int64_t>(N) * J.hg, [&](int64_t t) {
     pool(J, thresh.data(), static_cast<int>(t / J.hg), static_cast<int>(t % J.hg), &sums[2 * t]);
   });
+  const int rc = steps.run();
   if (rc != FA_OK) return rc;
   for (int n = 0; n < N; ++n) {
     double a = 0.0, b = 0.0;
@@ -364,10 +373,10 @@ FA_API int fa_iqa_cpu_fsim(const void* x, const void* y, int dtype, int N, int C
   if (!x || !y || !k || !noise || !radial || !spread || !out) return FA_E_ARG;
   if (N < 1 || H < 1 || W < 1 || f < 1 || f > 256 || (C != 1 && C != 3) || (chroma && C != 3)) return FA_E_SHAPE;
   if (dtype < FA_U8 || dtype > FA_F32) return FA_E_DTYPE;
-  if ((W + f - 1) / f > 8000) return FA_E_SHAPE;       // uint16 histogram counts
+  if ((W + f - 1) / f > 8191) return FA_E_SHAPE;       // uint16 histogram counts
   using namespace fa::iqa;
   const size_t px = static_cast<size_t>((H + f - 1) / f) * ((W + f - 1) / f);
-  FA_IQA_TRY(return in_chunks(N, 2 * px * (chroma ? 80 : 70) + 1, [&](int n, int m) {
+  FA_IQA_TRY(return in_chunks(N, 2 * px * (chroma ? 112 : 104) + 1, [&](int n, int m) {
     return run(image_at(x, dtype, sn, n), image_at(y, dtype, sn, n), dtype, m, C, H, W, sn, sc, sh, f, chroma,
                k, noise, radial, spread, out + n);
   });)

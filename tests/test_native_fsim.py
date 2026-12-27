@@ -21,10 +21,10 @@ def calls(monkeypatch, device):
     return ns.Calls(monkeypatch, device)
 
 
-# fixed two-radix lengths, mixed radices, a prime, twice a prime, one row / column
+# fixed two-radix lengths, mixed radices, primes small and large, twice a prime, one row / column
 @BOTH
 @pytest.mark.parametrize("hw", [(64, 64), (47, 61), (122, 35), (256, 240), (1, 9), (9, 1), (3, 2),
-                                (1, 1), (45, 700)])
+                                (1, 1), (45, 700), (113, 202)])
 def test_sizes(calls, device, fn, hw):
     x, y, L = ns.make_pair((2, 3) + hw, device)
     got = calls.native(fn, x, y, data_range=L, reduction="none")
@@ -36,6 +36,8 @@ def test_sizes(calls, device, fn, hw):
 @pytest.mark.parametrize("hw", [(384, 401), (650, 643)])          # downsampled by 2 and 3, zero padded
 def test_downsampled(calls, device, fn, hw):
     ns.check(calls, fn, (1, 3) + hw, device, torch.uint8)
+    if fn is fsim:                       # an offset that the zero padding does not get
+        ns.check(calls, fn, (1, 3) + hw, device, torch.uint8, luma="matlab")
 
 
 @BOTH
@@ -108,3 +110,20 @@ def test_fallbacks(calls, device, fn):
     with torch.no_grad():
         assert fn(x, y, data_range=L, return_map=True).shape == (1, 1, 48, 40)
     assert calls.n == before
+
+
+@BOTH
+def test_nonfinite(calls, device, fn):
+    ns.check_nonfinite(calls, fn, device)
+
+
+def test_threads(calls, device):
+    ns.check_threads(calls, fsim, device)
+
+
+@pytest.mark.skipif("cuda" not in ns.DEVICES, reason="needs CUDA")
+@pytest.mark.parametrize("device", ["cuda"])
+@pytest.mark.parametrize("shape", [(1, 3, 270, 480), (3, 3, 97, 113)])
+def test_work_memory_and_graph(calls, monkeypatch, device, shape):
+    ns.check_work_memory(calls, monkeypatch, fsimc, shape)
+    ns.check_graph(calls, fsimc, shape)
