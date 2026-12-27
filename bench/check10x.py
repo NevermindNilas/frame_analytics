@@ -230,8 +230,9 @@ def check(metric, device, slack, atol, verbose):
         ok &= good
         fell_back += not used and not opt      # an option may be PyTorch-only
         group = kind if kind in ("flat", "clip") else "ordinary"
-        wn, wo = worst.get(group, (0.0, 0.0))
-        worst[group] = (max(wn, en), max(wo, eo))
+        wn, wo, ws = worst.get(group, (0.0, 0.0, 0.0))
+        size = float(r64.double().abs().max())
+        worst[group] = (max(wn, en), max(wo, eo), max(ws, size if math.isfinite(size) else 0.0))
         if verbose or not good or not used:
             print(f"  {metric:12s} {str(shape):20s} {kind:5s} {dt:3s} {str(opt):40s} "
                   f"score {float(r64.reshape(-1)[0]):.6f} err new {en:.1e} torch32 {eo:.1e}"
@@ -239,8 +240,9 @@ def check(metric, device, slack, atol, verbose):
                   f"{'' if ident else f'  IDENTITY {same.tolist()} vs {same_ref.tolist()}'}"
                   f"{'' if good else '  <-- BAD'}")
     parts = []
-    for group, (wn, wo) in worst.items():
-        limit = max(slack * wo, atol)
+    for group, (wn, wo, ws) in worst.items():
+        # never finer than one float32 unit of the largest score
+        limit = max(slack * wo, atol, 2.0 ** -23 * ws)
         ok &= wn <= limit
         parts.append(f"{group} {wn:.1e} (torch32 {wo:.1e}){'' if wn <= limit else ' <-- OVER'}")
     if fell_back:           # agreeing with itself proves nothing
