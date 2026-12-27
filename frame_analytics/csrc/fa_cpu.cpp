@@ -754,7 +754,8 @@ constexpr int SUM_CS = 2;
 struct SsimConst {
   const float* win;
   bool symmetric;
-  bool unbounded;   // samples may be of any size (float32, bfloat16)
+  bool wide;        // C1 * C2 is near either end of float32
+  bool unbounded;   // samples may be of any size: B1 * B2 may overflow
   float shift, C1, C2;
 };
 
@@ -843,7 +844,7 @@ FA_ORDERED static void ssim_horiz(const float* FA_RESTRICT raw, const int stride
 //     sigma_xx + sigma_yy     = 2 sigma_xy + E[(x-y)^2] - (mu_x - mu_y)^2
 //
 // which is cheaper than forming them separately, does not cancel, and scores
-// identical images exactly 1. WIDE: see overflowed().
+// identical images exactly 1. WIDE: for a B1 * B2 that float32 cannot hold.
 template <int KW, int MODE, bool WIDE, bool SYM>
 FA_ORDERED static void ssim_vert(const float* const* FA_RESTRICT rows, const int cols,
                                  const float* FA_RESTRICT win, const float shift,
@@ -1164,8 +1165,9 @@ static void ssim_tile(const RowSrc& src, const int row0, const int rows,
     horiz(o + KW - 1);
     const float* r[KW];
     for (int j = 0; j < KW; ++j) r[j] = ring + static_cast<size_t>((o + j) % KW) * ring_row;
-    vert(r, std::false_type{});
-    if (MODE != SUM_CS && k.unbounded && overflowed(vs, cols)) vert(r, std::true_type{});
+    if (!k.wide) vert(r, std::false_type{});
+    if (k.wide || (MODE != SUM_CS && k.unbounded && overflowed(vs, cols)))
+      vert(r, std::true_type{});
 #if defined(FA_AVX2)
     if (MODE != SUM_CS) s += sum_row_avx2(vs, cols);
     if (MODE != SUM_SSIM) cs += sum_row_avx2(vcs, cols);
@@ -1228,6 +1230,15 @@ static bool is_symmetric(const float* w, int K) {
   return true;
 }
 
+static SsimConst ssim_const(const float* win, int K, int dtype, double shift,
+                            double C1, double C2) {
+  return SsimConst{win, is_symmetric(win, K),
+                   !(std::min(C1, C2) > 1e-15 && std::max(C1, C2) < 1e15),
+                   dtype != FA_U8 && dtype != FA_F16,
+                   static_cast<float>(shift), static_cast<float>(C1),
+                   static_cast<float>(C2)};
+}
+
 struct Task {
   int plane, row0, rows, col0, cols;
 };
@@ -1241,9 +1252,7 @@ static int ssim_impl(const void* x, const void* y, int dtype, int N, int C,
   const int Hout = H - K + 1, Wout = W - K + 1;
   if (Hout <= 0 || Wout <= 0) return FA_E_SHAPE;
   const int planes = N * C;
-  const SsimConst k{win, is_symmetric(win, K), dtype == FA_F32 || dtype == FA_BF16,
-                    static_cast<float>(shift), static_cast<float>(C1),
-                    static_cast<float>(C2)};
+  const SsimConst k = ssim_const(win, K, dtype, shift, C1, C2);
 
   const Cut cut = cut_plane(planes, Hout, Wout, 1);
   std::vector<Task> tasks;
@@ -1350,9 +1359,7 @@ static int ms_ssim_means(const void* x, const void* y, int dtype, int planes,
     if (lv[l].H < K || lv[l].W < K) return FA_E_SHAPE;
     if (l >= 2) total += static_cast<int64_t>(planes) * lv[l].H * lv[l].W;
   }
-  const SsimConst k{win, is_symmetric(win, K), dtype == FA_F32 || dtype == FA_BF16,
-                    static_cast<float>(shift), static_cast<float>(C1),
-                    static_cast<float>(C2)};
+  const SsimConst k = ssim_const(win, K, dtype, shift, C1, C2);
   // not a std::vector: it would write every page once just to clear it
   std::unique_ptr<float[]> pyr(total ? new float[2 * static_cast<size_t>(total)] : nullptr);
 
@@ -1770,6 +1777,14 @@ static bool finite_at(const double* p) {
   return (u >> 52 & 0x7FF) != 0x7FF;
 }
 
+// torch's clamp_min(0): NaN stays NaN, which `t < 0 ? 0 : t` does not ensure
+// under -ffast-math.
+static double clamp_min0(double t) {
+  uint64_t u;
+  std::memcpy(&u, &t, sizeof(u));
+  return u >> 63 && u << 1 <= 0xFFE0000000000000u ? 0.0 : t;
+}
+
 // -------------------------------------------------------------------------
 // RGB -> luma with the border crop folded in (see fa_cuda.cu's
 // luma_pair_kernel): one pass over the strided, cropped RGB view of each
@@ -2006,8 +2021,7 @@ FA_API int fa_cpu_ms_ssim(const void* x, const void* y, int dtype,
   if (rc != FA_OK) return rc;
 
   // stack -> clamp_min(0) -> pow(weights) -> prod over scales -> mean over
-  // channels -> mean over images. `t < 0 ? 0 : t` keeps a NaN a NaN, as
-  // clamp_min does; the product runs from scale 0 like torch's prod.
+  // channels -> mean over images. The product runs from scale 0 like torch's.
   double run = 0.0;
   for (int n = 0; n < N; ++n) {
     double acc = 0.0;
@@ -2015,9 +2029,7 @@ FA_API int fa_cpu_ms_ssim(const void* x, const void* y, int dtype,
       const size_t p = static_cast<size_t>(n) * C + c;
       double v = 1.0;
       for (int i = 0; i < n_scales; ++i) {
-        double t = means[static_cast<size_t>(i) * planes + p];
-        t = t < 0.0 ? 0.0 : t;
-        v *= std::pow(t, weights[i]);
+        v *= std::pow(clamp_min0(means[static_cast<size_t>(i) * planes + p]), weights[i]);
       }
       acc += v;
     }

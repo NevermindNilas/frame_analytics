@@ -55,3 +55,20 @@ def test_failing_kernel_falls_back_with_one_warning(monkeypatch):
         fa.set_compile_enabled(True)
     assert got == [want] * 3
     assert len([w for w in seen if "native" in str(w.message)]) == 1
+
+
+@pytest.mark.skipif(backend.load() is None, reason="no native kernels")
+@pytest.mark.parametrize("name", ["ssim", "ms_ssim", "gmsd", "gms", "mse", "psnr", "l1",
+                                  "charbonnier", "huber"])
+@pytest.mark.parametrize("luma", [None, "bt709"])
+def test_forward_mode_derivative_is_kept(name, luma):
+    """The kernels have no jvp: they used to return the score without one."""
+    g = torch.Generator().manual_seed(0)
+    x, y, t = torch.rand(3, 1, 3, 180, 181, generator=g)
+    fn = getattr(fa, name)
+    a = x.clone().requires_grad_()
+    want = (torch.autograd.grad(fn(a, y, luma=luma), a)[0].double() * t).sum()
+    with torch.autograd.forward_ad.dual_level():
+        out = torch.autograd.forward_ad.unpack_dual(
+            fn(torch.autograd.forward_ad.make_dual(x, t), y, luma=luma))
+    assert float(out.tangent) == pytest.approx(float(want), rel=1e-3, abs=1e-6)

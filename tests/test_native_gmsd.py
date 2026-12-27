@@ -116,6 +116,8 @@ def test_samples_far_outside_the_range(device):
         for red in ("mean", "none"):
             check(fa.gms, x, y, 1.0, 1e-7, downsample=down, reduction=red)
             check(fa.gmsd, x, y, 1.0, 3e-7, downsample=down, reduction=red)
+        # squares of the gradients still fit, their sums over 12 samples do not
+        check(fa.gmsd, 6e18 * x[:1], 6e18 * y[:1], 1.0, 3e-7, downsample=down)
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -848,27 +848,32 @@ template <> struct Pr<bf16_t> : PrF<bf16_t> {
 
 // num / den to within an ulp, and exactly 1 when they are equal: a hardware
 // reciprocal and one residual correction. A full IEEE divide costs 8% of the
-// kernel. Needs den > 1e-37, is 0 from 2^126 on and NaN once den overflows.
+// kernel. Needs den > 1e-37, and is 0 from QUOT_MAX on.
+constexpr float QUOT_MAX = 8.50705917e37f;   // 2^126
 __device__ __forceinline__ float quot(float num, float den) {
   float rc;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rc) : "f"(den));
   const float q = num * rc;
   return fmaf(fmaf(-q, den, num), rc, q);
 }
-template <bool WIDE>
-__device__ __forceinline__ float ssim_quot(float A1, float A2, float B1, float B2) {
-  return WIDE ? (A1 / B1) * (A2 / B2) : quot(A1 * A2, B1 * B2);
-}
 
-// One block of ssim_fwd_kernel: this thread's two columns, summed. WIDE takes
-// denominators of any size, with two IEEE divisions a pixel.
+// Samples this type holds may be large enough for a denominator of QUOT_MAX.
+template <typename T>
+constexpr bool UNBOUNDED = std::is_same<T, float>::value || std::is_same<T, bf16_t>::value ||
+                           std::is_same<T, double>::value;
+
+// One block of ssim_fwd_kernel: this thread's two columns, summed. Returns the
+// largest denominator given to `quot`, if the type is UNBOUNDED.
+// WIDE takes denominators of any size, with IEEE divisions; its rows stay a
+// loop, for a shorter build.
 template <typename T, int MODE, int KW, int NL, bool WIDE>
-__device__ __forceinline__ void fwd_block(const FwdArgs<KW, NL>& a,
+__device__ __forceinline__ float fwd_block(const FwdArgs<KW, NL>& a,
                                           float4 (*s_px)[FTHR + KW / 2],
                                           double* sum, double* sum_cs) {
   constexpr int HK = KW - 1;
   constexpr int HP = HK / 2;               // halo pairs
   using R = typename Pr<T>::raw;
+  constexpr bool TRACK = !WIDE && UNBOUNDED<T>;
 
   int l = 0;
   if (NL > 1) while (l + 1 < a.n && static_cast<int>(blockIdx.x) >= a.lv[l + 1].first) ++l;
@@ -920,6 +925,7 @@ __device__ __forceinline__ void fwd_block(const FwdArgs<KW, NL>& a,
   float ring[KW][2 * NPLANE];
   float hi[2] = {0.f, 0.f}, lo[2] = {0.f, 0.f};
   float chi[2] = {0.f, 0.f}, clo[2] = {0.f, 0.f};   // FWD_BOTH: cs
+  float top = 0.f;
 
   for (int r0 = 0; r0 < total; r0 += KW) {
     __syncthreads();   // the previous group is done with s_px
@@ -971,7 +977,7 @@ __device__ __forceinline__ void fwd_block(const FwdArgs<KW, NL>& a,
 
     // Sums of at most KW values, then one TwoSum per group of rows.
     float g[2] = {0.f, 0.f}, gc[2] = {0.f, 0.f};
-    #pragma unroll
+    #pragma unroll (WIDE ? 1 : KW)
     for (int s = 0; s < KW; ++s) {
       const int r = r0 + s;
       if (r >= total) break;   // block-uniform
@@ -1027,6 +1033,7 @@ __device__ __forceinline__ void fwd_block(const FwdArgs<KW, NL>& a,
         float v;
         if (MODE == FWD_CS) {
           v = WIDE ? A2 / B2 : quot(A2, B2);
+          if (TRACK) top = fmaxf(top, fabsf(B2));
         } else {
           float A1 = fmaf(2.0f * (m[0] + a.shift), m[1] + a.shift, a.C1);
           float B1 = fmaf(du, du, A1);
@@ -1034,8 +1041,12 @@ __device__ __forceinline__ void fwd_block(const FwdArgs<KW, NL>& a,
             A1 = lum ? A1 : 1.0f;
             B1 = lum ? B1 : 1.0f;
           }
-          v = ssim_quot<WIDE>(A1, A2, B1, B2);
-          if (MODE == FWD_BOTH) gc[q] = __fadd_rn(gc[q], WIDE ? A2 / B2 : quot(A2, B2));
+          v = WIDE ? (A1 / B1) * (A2 / B2) : quot(A1 * A2, B1 * B2);
+          if (TRACK) top = fmaxf(top, fabsf(B1 * B2));
+          if (MODE == FWD_BOTH) {
+            gc[q] = __fadd_rn(gc[q], WIDE ? A2 / B2 : quot(A2, B2));
+            if (TRACK) top = fmaxf(top, fabsf(B2));
+          }
         }
         g[q] = __fadd_rn(g[q], v);
         if (MODE == FWD_MAP) {
@@ -1055,6 +1066,7 @@ __device__ __forceinline__ void fwd_block(const FwdArgs<KW, NL>& a,
   if (MODE == FWD_BOTH)
     *sum_cs = (ok0 ? static_cast<double>(chi[0]) + static_cast<double>(clo[0]) : 0.0) +
               (ok1 ? static_cast<double>(chi[1]) + static_cast<double>(clo[1]) : 0.0);
+  return top;
 }
 
 template <typename T, int MODE, int KW, int NL>
@@ -1070,12 +1082,11 @@ __global__ __launch_bounds__(FTHR, MODE == FWD_CS ? 4 : 5) void ssim_fwd_kernel(
   __shared__ float4 s_px[KW][FTHR + KW / 2];   // (x0, y0, x1, y1) of a sample pair
   __shared__ double s_warp[64];
   double v = 0.0, c = 0.0;
-  // Samples 1e9 times the data range overflow a denominator: start over then
+  // Samples 1e9 times the data range are too much for `quot`: start over then
   bool wide = a.wide;
   if (!wide) {
-    fwd_block<T, MODE, KW, NL, false>(a, s_px, &v, &c);
-    if (std::is_same<T, float>::value || std::is_same<T, bf16_t>::value)
-      wide = __syncthreads_or(!(v + c == v + c));
+    const float top = fwd_block<T, MODE, KW, NL, false>(a, s_px, &v, &c);
+    if (UNBOUNDED<T>) wide = __syncthreads_or(!(top < QUOT_MAX) || !(v + c == v + c));
   }
   if (wide) fwd_block_wide<T, MODE, KW, NL>(a, s_px, &v, &c);
 
@@ -1618,7 +1629,7 @@ __device__ __forceinline__ float2 gmsd_pair(const T* p, int W, int Wd, int c, bo
   }
 }
 
-struct GmsdConst { float k2, eps, T; };   // k2: of a squared Prewitt sum
+struct GmsdConst { float u, k2, eps, T; };   // units of a Prewitt sum, and of its square
 
 // sum(q) and sum(q^2) of columns c0 and, if `two`, c0 + 1. `total`: input rows.
 template <typename T, bool DOWN, bool WIDE>
@@ -1661,7 +1672,8 @@ __device__ __forceinline__ void gmsd_columns(const T* xp, const T* yp, int W, in
           const float dx = ((u[0][q] - u[0][q + 2]) + (u[1][q] - u[1][q + 2])) +
                            (u[2][q] - u[2][q + 2]);
           const float dy = mid + d[3 * q];
-          g[im][q] = fmaf(fmaf(dx, dx, dy * dy), k.k2, k.eps);
+          g[im][q] = WIDE ? (dx * k.u) * (dx * k.u) + ((dy * k.u) * (dy * k.u) + k.eps)
+                          : fmaf(fmaf(dx, dx, dy * dy), k.k2, k.eps);
         }
       }
       #pragma unroll
@@ -3022,9 +3034,10 @@ FA_API int fa_cuda_gmsd(const void* x, const void* y, int dtype,
   // see the kernel: everything in units of T, when T is a sane number
   const bool scale = Tc >= 1e-12 && Tc <= 1e30;
   const double t = scale ? Tc : 1.0, u = downsample ? 1.0 / 12.0 : 1.0 / 3.0;
-  const GmsdConst k{static_cast<float>(u * u / t), static_cast<float>(eps / t),
-                    scale ? 1.0f : static_cast<float>(Tc)};
-  const GmsdConst plain{static_cast<float>(u * u), static_cast<float>(eps), static_cast<float>(Tc)};
+  const GmsdConst k{static_cast<float>(u / std::sqrt(t)), static_cast<float>(u * u / t),
+                    static_cast<float>(eps / t), scale ? 1.0f : static_cast<float>(Tc)};
+  const GmsdConst plain{static_cast<float>(u), static_cast<float>(u * u),
+                        static_cast<float>(eps), static_cast<float>(Tc)};
 
   FA_DISPATCH(dtype, {
     const scalar_t* xs = static_cast<const scalar_t*>(x);

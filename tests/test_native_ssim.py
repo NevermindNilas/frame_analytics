@@ -129,6 +129,36 @@ def test_nan_reaches_the_score(device):
     for fn in (fa.ssim, fa.ms_ssim):
         assert fn(x, y, data_range=1.0, reduction="none").isnan().tolist() == [False, True, False]
         assert fn(x, y, data_range=1.0).isnan()
+    # in the last row of an odd height only the first scale sees it
+    x, y, _ = pair((2, 1, 181, 190), F32, device)
+    x[1, 0, 180, 91] = float("nan")
+    assert fa.ms_ssim(x, y, data_range=1.0, reduction="none").isnan().tolist() == [False, True]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_denominators_near_the_float32_limit(device):
+    """CUDA's fast division gives 0 for a denominator of 2^126 and up."""
+    x, y, _ = pair((1, 1, 180, 191), F32, device)
+    for i in range(12):
+        s = 10 ** (9 + i * 0.13)
+        for fn in (fa.ssim, fa.ms_ssim):
+            close(fn(x * s, y * s, data_range=1.0), ref(fn, x * s, y * s, 1.0), 3e-6)
+        m = fa.ssim(x * s, y * s, data_range=1.0, return_map=True)
+        close(m, ref(fa.ssim, x * s, y * s, 1.0, return_map=True), 1e-4)
+        # float64 frames, float32 arithmetic
+        d = [t.double() * s for t in (x, y)]
+        close(fa.ssim(*d, data_range=1.0, dtype=F32), ref(fa.ssim, *d, 1.0), 3e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [U8, F16, BF16, F32])
+def test_extreme_data_range(device, dtype):
+    """C1 * C2 leaves float32: a black area gave 0 / 0."""
+    x, y, _ = pair((1, 1, 180, 191), dtype, device)
+    x[..., :60, :] = y[..., :60, :] = 0
+    for L in (1e-8, 1e-10, 1e-16, 1e11, 1e14):
+        for fn in (fa.ssim, fa.ms_ssim):
+            close(fn(x, y, data_range=L), ref(fn, x, y, L), 1e-6)
 
 
 def test_constant_images_on_cpu():

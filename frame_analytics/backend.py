@@ -308,15 +308,16 @@ import torch.autograd.forward_ad as _fwAD
 
 
 def _plain_autograd(*ts: torch.Tensor) -> bool:
-    """Can a native ``autograd.Function`` serve these tensors?
+    """Can a native kernel serve these tensors?
 
-    The fused Functions implement reverse mode only, on raw device pointers:
-    under ``torch.func`` (grad / vmap / jacrev ...) the inputs are functorch
-    wrappers they cannot see through, and under forward-mode AD there is no
-    jvp. Both must take the portable, all-torch path, which supports them.
+    The kernels read raw device pointers: under ``torch.func`` (grad / vmap /
+    jacrev ...) the inputs are functorch wrappers they cannot see through, and
+    under forward-mode AD they would drop the tangent. Both must take the
+    portable, all-torch path, which supports them.
     """
-    if any(_ft_wrapped(t) for t in ts):
-        return False
+    for t in ts:
+        if _ft_wrapped(t):
+            return False
     if _fwAD._current_level >= 0 and any(
             _fwAD.unpack_dual(t).tangent is not None for t in ts):
         return False
@@ -361,6 +362,7 @@ def _usable(x: torch.Tensor, y: torch.Tensor) -> bool:
         and x.dtype == y.dtype
         and not grad_wanted
         and x.numel() > 0
+        and _plain_autograd(x, y)
     )
 
 
@@ -592,6 +594,8 @@ def try_mse_flat(x: torch.Tensor, y: torch.Tensor, *, per_image: bool,
     if not (x.is_contiguous() and y.is_contiguous()):
         return None
     if (x.requires_grad or y.requires_grad) and torch.is_grad_enabled():
+        return None
+    if not _plain_autograd(x, y):
         return None
     # For the scalar mean the split into images cancels out of sum/(n*per), so
     # n=1 is always right; only a per-image reduction needs the real batch.
