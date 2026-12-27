@@ -24,6 +24,7 @@ the C side allocate would break graph capture outright.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import warnings
 from typing import Any, Optional
@@ -72,10 +73,30 @@ _load_attempted = False
 _load_error: Optional[str] = None
 
 
+_threads = 0
+_on_threads: list = []      # told the pool's new size when it changes
+
+
+def _set_threads(cpu, n: int) -> None:
+    global _threads
+    size = cpu.fa_cpu_set_num_threads(int(n))
+    _threads = n
+    for told in _on_threads:
+        told(size)
+
+
+def sync_threads() -> None:
+    """Follow ``torch.set_num_threads``."""
+    n = torch.get_num_threads()
+    if n != _threads and _ext is not None:
+        _set_threads(_ext.cpu, n)
+
+
 def load(force: bool = False) -> Optional[_Native]:
     """Load (building first if necessary) and return the native libraries."""
     global _ext, _load_attempted, _load_error
     if _ext is not None and not force:
+        sync_threads()
         return _ext
     if _load_attempted and not force:
         return None
@@ -95,9 +116,8 @@ def load(force: bool = False) -> Optional[_Native]:
     try:
         _cabi.start_builds(cuda=want_cuda)
         native.cpu, native.cpu_origin, native.cpu_isa = _cabi.load_cpu()
-        # the pool is built on first use, so the thread count has to land
-        # before any kernel runs; there is no ATen to ask across a C boundary
-        native.cpu.fa_cpu_set_num_threads(int(torch.get_num_threads()))
+        # there is no ATen to ask for the thread count across a C boundary
+        _set_threads(native.cpu, torch.get_num_threads())
         _load_error = None
     except Exception as exc:  # pragma: no cover - environment dependent
         _ext = None
@@ -210,6 +230,44 @@ def _check(code: int, ext: _Native) -> None:
 _win_cache: dict = {}
 
 
+def _unit_taps(vals):
+    """Float32 taps, as a ctypes array, that sum to 1 as exactly as float32 can.
+
+    Rounding a normalised window tap by tap leaves its sum off by a few 1e-8.
+    Over a constant area ``v`` that turns the variance into ``v^2`` times the
+    error instead of 0, and SSIM divides it by a small constant: enough to bias
+    the score of clipped or flat content. The residue is handed from the centre
+    outwards, each tap taking what its own precision can hold, so none moves by
+    more than the residue itself, about the rounding of the centre tap.
+    """
+    f32 = lambda v: ctypes.c_float(v).value
+    k = len(vals)
+    w = [f32(v) for v in vals]
+    rest = 1.0 - math.fsum(w)
+    if w == w[::-1] and abs(rest) < 1e-6:
+        for j in range((k - 1) // 2, -1, -1):
+            pair = 1 if j == k - 1 - j else 2
+            new = f32(w[j] + rest / pair)
+            rest -= pair * (new - w[j])
+            w[j] = w[k - 1 - j] = new
+    return (ctypes.c_float * k)(*w)
+
+
+def _host_taps(win: torch.Tensor):
+    """Address of the window's taps as host float32, which the forward kernels
+    read (the CUDA ones pass them on as launch parameters).
+
+    ``gaussian_window_1d`` attaches its values when it builds the window, so nothing
+    is read back from the device here -- a sync, and illegal in a CUDA graph
+    capture. Any other window is read once and remembered on the tensor.
+    """
+    taps = getattr(win, "_fa_taps", None)
+    if taps is None:
+        vals = getattr(win, "_fa_host", None) or win.detach().tolist()
+        taps = win._fa_taps = _unit_taps(vals)
+    return ctypes.addressof(taps)
+
+
 @torch.inference_mode(False)  # cached: must stay usable under autograd
 def _win_f32(win: torch.Tensor) -> torch.Tensor:
     """The window as contiguous float32, without recasting it every call.
@@ -250,15 +308,16 @@ import torch.autograd.forward_ad as _fwAD
 
 
 def _plain_autograd(*ts: torch.Tensor) -> bool:
-    """Can a native ``autograd.Function`` serve these tensors?
+    """Can a native kernel serve these tensors?
 
-    The fused Functions implement reverse mode only, on raw device pointers:
-    under ``torch.func`` (grad / vmap / jacrev ...) the inputs are functorch
-    wrappers they cannot see through, and under forward-mode AD there is no
-    jvp. Both must take the portable, all-torch path, which supports them.
+    The kernels read raw device pointers: under ``torch.func`` (grad / vmap /
+    jacrev ...) the inputs are functorch wrappers they cannot see through, and
+    under forward-mode AD they would drop the tangent. Both must take the
+    portable, all-torch path, which supports them.
     """
-    if any(_ft_wrapped(t) for t in ts):
-        return False
+    for t in ts:
+        if _ft_wrapped(t):
+            return False
     if _fwAD._current_level >= 0 and any(
             _fwAD.unpack_dual(t).tangent is not None for t in ts):
         return False
@@ -302,6 +361,8 @@ def _usable(x: torch.Tensor, y: torch.Tensor) -> bool:
         x.dtype in _SUPPORTED
         and x.dtype == y.dtype
         and not grad_wanted
+        and x.numel() > 0
+        and _plain_autograd(x, y)
     )
 
 
@@ -534,6 +595,8 @@ def try_mse_flat(x: torch.Tensor, y: torch.Tensor, *, per_image: bool,
         return None
     if (x.requires_grad or y.requires_grad) and torch.is_grad_enabled():
         return None
+    if not _plain_autograd(x, y):
+        return None
     # For the scalar mean the split into images cancels out of sum/(n*per), so
     # n=1 is always right; only a per-image reduction needs the real batch.
     n = x.size(0) if (per_image and nd == 4) else 1
@@ -549,7 +612,8 @@ def try_mse_flat(x: torch.Tensor, y: torch.Tensor, *, per_image: bool,
                                per_image=per_image, psnr_bias=bias)
         return None
     except Exception as exc:
-        _warn_once(exc)
+        if x.numel():   # an empty batch is no failure
+            _warn_once(exc)
         return None
 
 
@@ -655,9 +719,8 @@ def ssim_fused(x: torch.Tensor, y: torch.Tensor, win: torch.Tensor,
     """
     ext = load()
     x, y = _contig(x), _contig(y)
-    winf = _win_f32(win)
     n, c, h, w = x.shape
-    k = int(winf.numel())
+    k = int(win.numel())
     hout, wout = h - k + 1, w - k + 1
     bpp = _ssim_workspace(ext, h, w, k)
 
@@ -668,7 +731,7 @@ def ssim_fused(x: torch.Tensor, y: torch.Tensor, win: torch.Tensor,
                        dtype=torch.float32) if want_map else None
 
     _check(ext.cuda.fa_cuda_ssim(
-        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, c, h, w, _ptr(winf), k,
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, c, h, w, _host_taps(win), k,
         float(shift), float(C1), float(C2), _ptr(smap), _ptr(partial), bpp,
         _ptr(per_image), _ptr(total), _dev(x), _stream(x)), ext)
     return [per_image, total, smap] if want_map else [per_image, total]
@@ -716,9 +779,8 @@ def try_ssim(x: torch.Tensor, y: torch.Tensor, *, win_size: int, sigma: float,
 
     from .functional import gaussian_window_1d
 
-    # Built directly on the target device and cached there. Materialising it on
-    # the host and copying per call would add an H2D transfer to every
-    # invocation -- and would make the call illegal inside a CUDA graph capture.
+    # Cached: nothing here may touch the device, or the call would be illegal
+    # inside a CUDA graph capture.
     win = _win_f32(gaussian_window_1d(win_size, sigma, device=x.device,
                                       dtype=torch.float32))
     n, c = int(x.shape[0]), int(x.shape[1])
@@ -744,31 +806,32 @@ def try_ssim(x: torch.Tensor, y: torch.Tensor, *, win_size: int, sigma: float,
                 total = _f64(x.device)
             _check(ext.cuda.fa_cuda_ssim(
                 _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, c, h, w,
-                _ptr(win), win_size, float(shift), float(C1), float(C2),
+                _host_taps(win), win_size, float(shift), float(C1), float(C2),
                 _ptr(smap), _ptr(partial), bpp, _ptr(per_image), _ptr(total),
                 _dev(x), _stream(x)), ext)
             if return_map:
                 return smap.to(dtype)
             return per_image if reduction == "none" else total
 
-        per_plane = torch.empty((n * c,), dtype=torch.float64)
+        per_plane = (ctypes.c_double * (n * c))()
         smap = torch.empty((n, c, hout, wout),
                            dtype=torch.float32) if return_map else None
         _check(ext.cpu.fa_cpu_ssim(
             _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, c, h, w,
-            _ptr(win), win_size, float(shift), float(C1), float(C2),
-            _ptr(smap), _ptr(per_plane)), ext)
+            _host_taps(win), win_size, float(shift), float(C1), float(C2),
+            _ptr(smap), ctypes.addressof(per_plane)), ext)
     except Exception as exc:
         _warn_once(exc)
         return None
 
     if return_map:
         return smap.to(dtype)
-    # scalar reductions stay in float64 to match the portable path
-    per_image = per_plane.view(n, c).sum(dim=1) / (npix * c)
+    # Scalar reductions stay in float64 to match the portable path. Plain Python
+    # arithmetic: torch ops on a few numbers cost more than a small frame does.
+    per_image = [sum(per_plane[i:i + c]) / (npix * c) for i in range(0, n * c, c)]
     if reduction == "none":
-        return per_image
-    return per_image.mean()
+        return torch.tensor(per_image, dtype=torch.float64)
+    return torch.tensor(sum(per_image) / n, dtype=torch.float64)
 
 
 # --------------------------------------------------------------------------- #
@@ -795,9 +858,9 @@ def ssim_cs_autograd_available(x: torch.Tensor, y: torch.Tensor,
     )
 
 
-def _ssim_cs_cuda(ext: _Native, x, y, winf, shift, C1, C2):
+def _ssim_cs_cuda(ext: _Native, x, y, win, shift, C1, C2):
     n, c, h, w = x.shape
-    k = int(winf.numel())
+    k = int(win.numel())
     planes = n * c
     bpp = _ssim_workspace(ext, h, w, k)
     partial = _f64(x.device, planes, bpp)
@@ -805,7 +868,7 @@ def _ssim_cs_cuda(ext: _Native, x, y, winf, shift, C1, C2):
     out_s = _f64(x.device, planes)
     out_cs = _f64(x.device, planes)
     _check(ext.cuda.fa_cuda_ssim_cs(
-        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, c, h, w, _ptr(winf), k,
+        _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, c, h, w, _host_taps(win), k,
         float(shift), float(C1), float(C2), _ptr(partial), _ptr(partial_cs),
         bpp, _ptr(out_s), _ptr(out_cs), _dev(x), _stream(x)), ext)
     return out_s, out_cs
@@ -814,7 +877,7 @@ def _ssim_cs_cuda(ext: _Native, x, y, winf, shift, C1, C2):
 def ssim_cs_forward(x, y, win, shift, C1, C2):
     """``(ssim, cs)`` plane means from the differentiable native path."""
     ext = load()
-    return _ssim_cs_cuda(ext, x.contiguous(), y.contiguous(), _win_f32(win),
+    return _ssim_cs_cuda(ext, x.contiguous(), y.contiguous(), win,
                          shift, C1, C2)
 
 
@@ -903,18 +966,17 @@ def try_ssim_cs(x: torch.Tensor, y: torch.Tensor, *, win: torch.Tensor,
     n, c = int(x.shape[0]), int(x.shape[1])
     try:
         x, y = _contig(x), _contig(y)
-        winf = _win_f32(win)
         if x.is_cuda:
             if not ext.has_cuda:
                 return None
-            s, cs = _ssim_cs_cuda(ext, x, y, winf, shift, C1, C2)
+            s, cs = _ssim_cs_cuda(ext, x, y, win, shift, C1, C2)
         else:
             h, w = int(x.shape[-2]), int(x.shape[-1])
             s = torch.empty((n * c,), dtype=torch.float64)
             cs = torch.empty((n * c,), dtype=torch.float64)
             _check(ext.cpu.fa_cpu_ssim_cs(
                 _ptr(x), _ptr(y), _DTYPE_CODE[x.dtype], n, c, h, w,
-                _ptr(winf), k, float(shift), float(C1), float(C2),
+                _host_taps(win), k, float(shift), float(C1), float(C2),
                 _ptr(s), _ptr(cs)), ext)
     except Exception as exc:
         _warn_once(exc)
@@ -927,13 +989,13 @@ def try_ssim_cs(x: torch.Tensor, y: torch.Tensor, *, win: torch.Tensor,
 # --------------------------------------------------------------------------- #
 
 
-def _ms_workspace(ext: _Native, h: int, w: int, k: int, planes: int, m: int):
-    key = ("ms", h, w, k, planes, m)
+def _ms_workspace(ext: _Native, code: int, h: int, w: int, k: int, planes: int, m: int):
+    key = ("ms", code, h, w, k, planes, m)
     hit = _ws_cache.get(key)
     if hit is None:
         pf = ctypes.c_int64(0)
         mb = ctypes.c_int(0)
-        _check(ext.cuda.fa_cuda_ms_ssim_workspace(h, w, k, planes, m,
+        _check(ext.cuda.fa_cuda_ms_ssim_workspace(code, h, w, k, planes, m,
                                                   ctypes.byref(pf),
                                                   ctypes.byref(mb)), ext)
         hit = (int(pf.value), int(mb.value))
@@ -965,28 +1027,31 @@ def try_ms_ssim(x: torch.Tensor, y: torch.Tensor, *, win: torch.Tensor,
     h, w = int(x.shape[-2]), int(x.shape[-1])
     try:
         x, y = _contig(x), _contig(y)
-        winf = _win_f32(win)
         code = _DTYPE_CODE[x.dtype]
         if x.is_cuda:
             if not ext.has_cuda:
                 return None
             planes = n * c
-            pf, mb = _ms_workspace(ext, h, w, k, planes, m)
-            pyr = (torch.empty((pf,), device=x.device, dtype=torch.float32)
+            u8 = x.dtype == torch.uint8
+            if u8 and m > 5:
+                return None  # the fixed-point pyramid holds four pooled levels
+            pf, mb = _ms_workspace(ext, code, h, w, k, planes, m)
+            pyr = (torch.empty((pf,), device=x.device,
+                               dtype=torch.int16 if u8 else torch.float32)
                    if pf else None)
-            # partial, partial_cs, s_all, cs_all: one float64 allocation,
-            # carved up by pointer arithmetic rather than four tensors
+            # partial, s_all, cs_all: one float64 allocation, carved up by
+            # pointer arithmetic rather than three tensors
             nb = planes * mb
-            scratch = _f64(x.device, 2 * nb + 2 * m * planes)
+            scratch = _f64(x.device, nb + 2 * m * planes)
             base = scratch.data_ptr()
             out = _f64(x.device, n) if per_image else _f64(x.device)
             if weights_t.dtype != torch.float64 or not weights_t.is_contiguous():
                 return None
             _check(ext.cuda.fa_cuda_ms_ssim(
-                _ptr(x), _ptr(y), code, n, c, h, w, _ptr(winf), k,
+                _ptr(x), _ptr(y), code, n, c, h, w, _host_taps(win), k,
                 float(shift), float(C1), float(C2), m, _ptr(weights_t),
-                _ptr(pyr), base, base + 8 * nb, mb,
-                base + 16 * nb, base + 16 * nb + 8 * m * planes,
+                _ptr(pyr), base, None, mb,
+                base + 8 * nb, base + 8 * nb + 8 * m * planes,
                 _ptr(out) if per_image else None,
                 None if per_image else _ptr(out),
                 _dev(x), _stream(x)), ext)
@@ -994,7 +1059,7 @@ def try_ms_ssim(x: torch.Tensor, y: torch.Tensor, *, win: torch.Tensor,
         out = torch.empty((n,) if per_image else (), dtype=torch.float64)
         wts = (ctypes.c_double * m)(*weights)
         _check(ext.cpu.fa_cpu_ms_ssim(
-            _ptr(x), _ptr(y), code, n, c, h, w, _ptr(winf), k,
+            _ptr(x), _ptr(y), code, n, c, h, w, _host_taps(win), k,
             float(shift), float(C1), float(C2), m, ctypes.addressof(wts),
             _ptr(out) if per_image else None,
             None if per_image else _ptr(out)), ext)

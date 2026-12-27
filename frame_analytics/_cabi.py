@@ -43,7 +43,7 @@ _PKG = Path(__file__).resolve().parent
 _CSRC = _PKG / "csrc"
 _LIBDIR = _PKG / "lib"
 
-FA_ABI_VERSION = 4
+FA_ABI_VERSION = 5
 
 # Mirrors the codes in fa_abi.h.
 FA_OK = 0
@@ -275,9 +275,10 @@ def _no_recip_flags(cxx: str) -> List[str]:
     it only ever showed up on Linux. The flag is spelled differently by the
     two compilers (Clang rejects GCC's ``-mno-recip``; GCC silently ignores
     Clang's ``-mrecip=none``), so ask which one this is. Anything else, or a
-    non-x86 target, gets nothing.
+    non-x86 target, gets nothing. A Mac always asks: an arm64 one also builds
+    the x86_64 half of the wheel, and Clang takes the flag for both.
     """
-    if not _is_x86() or sys.platform == "darwin":
+    if not _is_x86() and sys.platform != "darwin":
         return []
     hit = _recip_flag_cache.get(cxx)
     if hit is None:
@@ -313,7 +314,7 @@ def cpu_compile_command(source: Path, out: Path, avx2: bool,
            "-fvisibility=hidden", "-DNDEBUG"]
     if avx2:
         cmd += ["-mavx2", "-mfma"]
-    if _is_x86() and sys.platform != "darwin":
+    if _is_x86() or sys.platform == "darwin":
         cmd.append(_NO_RECIP)   # resolved by _run_build, see _NO_RECIP
     if sys.platform == "darwin":
         # FA_MACOS_ARCHS lets CI emit one universal2 binary from a single
@@ -524,7 +525,7 @@ def _bind_cuda(lib: ctypes.CDLL) -> ctypes.CDLL:
               _P, _P, _P, _I, _P], _I),
         "fa_cuda_pool2_pair": ([_P, _P, _I, _I, _I, _I, _P, _P, _I, _P], _I),
         "fa_cuda_blur_same": ([_P, _P, _I, _I, _I, _P, _I, _I, _P], _I),
-        "fa_cuda_ms_ssim_workspace": ([_I, _I, _I, _I, _I, _P, _P], _I),
+        "fa_cuda_ms_ssim_workspace": ([_I, _I, _I, _I, _I, _I, _P, _P], _I),
         "fa_cuda_ms_ssim":
             ([_P, _P, _I, _I, _I, _I, _I, _P, _I, _D, _D, _D, _I, _P, _P, _P, _P,
               _I, _P, _P, _P, _P, _I, _P], _I),
@@ -549,6 +550,7 @@ def _bind_cuda(lib: ctypes.CDLL) -> ctypes.CDLL:
 
 
 def _check_abi(lib: ctypes.CDLL, getter: str, origin: Path) -> None:
+    """Before binding: an older library lacks the newer entry points."""
     got = getattr(lib, getter)()
     if got != FA_ABI_VERSION:
         raise RuntimeError(
@@ -622,8 +624,9 @@ def load_cpu():
         if baseline_path is None:
             baseline_path = _build_core_cpu(False)
             origin = "jit"
-    lib = _bind_cpu(_dlopen(baseline_path))
+    lib = _dlopen(baseline_path)
     _check_abi(lib, "fa_cpu_abi_version", baseline_path)
+    _bind_cpu(lib)
     isa = "baseline"
 
     if _is_x86() and _wants_avx2() and lib.fa_cpu_has_avx2():
@@ -633,8 +636,9 @@ def load_cpu():
             if avx_path is None:
                 avx_path = _build_core_cpu(True)
                 avx_origin = "jit"
-            avx = _bind_cpu(_dlopen(avx_path))
+            avx = _dlopen(avx_path)
             _check_abi(avx, "fa_cpu_abi_version", avx_path)
+            _bind_cpu(avx)
             lib, origin, isa = avx, avx_origin, "avx2"
         except Exception:
             # the baseline build is already loaded and correct; a missing or
@@ -661,9 +665,9 @@ def load_cuda():
         if path is None:
             path = _build_core_cuda()
             origin = "jit"
-    lib = _bind_cuda(_dlopen(path))
+    lib = _dlopen(path)
     _check_abi(lib, "fa_cuda_abi_version", path)
-    return lib, origin
+    return _bind_cuda(lib), origin
 
 
 # --------------------------------------------------------------------------- #

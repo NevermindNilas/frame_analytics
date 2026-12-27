@@ -323,7 +323,8 @@ Worst abs. error vs float64 reference, over CPU and CUDA, native and portable:
 | LPIPS | 2.1e-08 (float32) / 3.1e-10 (float64) |
 
 GMSD's similarity map is float32, so deviations below ~1e-7 measure rounding,
-not the images (`gmsd(x, x)` ≈ 3e-08, not 0). A typical GMSD is ~0.03.
+not the images (`gmsd(x, x)` is exactly 0 from the native kernels, ≈ 3e-08
+from the portable path). A typical GMSD is ~0.03.
 
 ### SSIMULACRA 2 against libjxl
 

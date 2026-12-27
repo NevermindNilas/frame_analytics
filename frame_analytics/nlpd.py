@@ -1,6 +1,8 @@
 """Normalized Laplacian Pyramid Distance (NLPD) -- Hepburn/RGB lineage.
 
-Final package module (torch-only). Shared input front end comes from
+Forward-only float32 calls run the fused kernels ``csrc/iqa/nlpd.cu`` /
+``csrc/iqa/nlpd.cpp``; gradients, ``dtype=torch.float64`` and hosts without the
+kernels take the PyTorch path below. Shared input front end comes from
 :mod:`frame_analytics.functional` (:func:`_prep`, :func:`_apply_luma`,
 :func:`_work_dtype`, :func:`_no_autocast`, :func:`_maybe_compile`); no
 local duplicates. ``torch.compile`` uses the shared eager-fallback wrapper;
@@ -16,6 +18,7 @@ per-level RMSE pooled with the L0.6 norm across levels. Lower is better,
 
 from __future__ import annotations
 
+import ctypes
 import math
 import types
 import warnings
@@ -24,6 +27,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _functional
 from .functional import (
     _apply_luma,
@@ -228,6 +232,37 @@ def _dn_sq_diff(zx, zy, denx, deny):
     return d * d
 
 
+# --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/nlpd.cu, csrc/iqa/nlpd.cpp
+# --------------------------------------------------------------------------- #
+
+_taps_cache: dict = {}
+
+
+def _host_taps(L: float) -> ctypes.Array:
+    """The ``levels x (N, W, E, S, sigma * L)`` table: with sigma
+    in the input's units the kernels need not scale the pixels."""
+    key = (L, _HEPBURN_DN_3X3, _HEPBURN_SIGMAS)
+    t = _taps_cache.get(key)
+    if t is None:
+        if len(_taps_cache) > 256:
+            _taps_cache.clear()
+        v = [e for p, s in zip(_HEPBURN_DN_3X3, _HEPBURN_SIGMAS)
+             for e in (p[0][1], p[1][0], p[1][2], p[2][1], s * L)]
+        t = _taps_cache[key] = (ctypes.c_double * len(v))(*v)
+    return t
+
+
+def _native(x4, y4, L: float, levels: int, out_shape: tuple) -> torch.Tensor:
+    """Per-image NLPD, float64."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(out_shape, dtype=torch.float64, device=x4.device)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "nlpd", "ppi iiii lll i pp", x4, y4, code, *shape, *strides, levels,
+        _host_taps(L), out)
+    return out
+
+
 def nlpd(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -263,6 +298,16 @@ def nlpd(
             f"nlpd: {h}x{w} fits {s} level(s) with bands >= {_MIN_BAND}px; "
             f"clamping requested scales={scales} to {s}",
             RuntimeWarning, stacklevel=2)
+
+    # a side under 8 px (a single level) can need replicate padding; the kernels
+    # scale sigma by L, which has to stay a float32
+    if min(h, w) >= _MIN_BAND and 1e-30 < L < 1e30 and _iqa_native.usable(x4, y4, wdt):
+        single = n == 1 and reduction == "mean"
+        try:
+            per_image = _native(x4, y4, L, s, () if single else (n,))
+            return per_image if single or reduction == "none" else per_image.mean()
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("nlpd", exc)
 
     xf = (x4.to(wdt) / L).contiguous()
     yf = (y4.to(wdt) / L).contiguous()

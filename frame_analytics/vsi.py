@@ -1,6 +1,9 @@
 """VSI: visual saliency-induced index (Zhang, Shen & Li, TIP 2014).
 
-Built on :mod:`frame_analytics.functional` helpers. Preserved spec points
+Scoring without gradients runs in one native kernel per device
+(``csrc/iqa/vsi.cu``, ``vsi.cpp``). The PyTorch formulation in this module,
+built on :mod:`frame_analytics.functional`, is their reference and serves
+gradients, float64 and installations without a compiler. Preserved spec points
 from ``proposals/vsi.py``: full SDSP saliency (256x256, Lab, log-Gabor,
 centre + warm-colour bias), LMN opponent colour, Scharr ``/16`` gradient
 modulus on decimated L, ``C_VS=1.27`` / ``C_GM=386`` / ``C_CH=130``,
@@ -10,6 +13,8 @@ modulus on decimated L, ``C_VS=1.27`` / ``C_GM=386`` / ``C_CH=130``,
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import math
 import warnings
 from typing import Optional
@@ -17,6 +22,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_fft, _iqa_native
 from . import functional as _fn
 
 __all__ = ["vsi", "sdsp_saliency"]
@@ -254,6 +260,65 @@ def _box_decimate(t: torch.Tensor, f: int) -> torch.Tensor:
     return t if f <= 1 else F.avg_pool2d(t, f, stride=f)
 
 
+def _axis_tables(n: int, f: int):
+    """The bilinear resize of the 256 saliency nodes to ``n`` samples, float64.
+
+    ``cells[c]``: first and last sample position between nodes ``c`` and
+    ``c + 1`` (first > last: none). ``dec[o]``: the mean of samples ``o * f
+    ... o * f + f - 1`` as a first node and the weights of the four from it.
+    """
+    S = _SALIENCY_SIZE
+    num = ((2 * torch.arange(n) + 1) * S - n).clamp_min(0)
+    i, t = num // (2 * n), (num % (2 * n)).double() / (2 * n)
+    t = torch.where(i >= S - 1, 1.0, t)                   # past the last node: on it
+    i = i.clamp_max(S - 2)
+    cells = torch.stack([torch.full((S - 1,), 2.0, dtype=torch.float64),
+                         torch.full((S - 1,), -1.0, dtype=torch.float64)], dim=1)
+    cells[:, 0].scatter_reduce_(0, i, t, "amin")
+    cells[:, 1].scatter_reduce_(0, i, t, "amax")
+    m = n // f
+    i, t = i[:m * f].view(m, f), t[:m * f].view(m, f)
+    first = i[:, :1].clamp_max(S - 4)
+    if int((i[:, -1:] + 1 - first).max()) > 3:
+        raise _iqa_native.Declined("decimation window spans more than four nodes")
+    w = torch.zeros(m, 4, dtype=torch.float64)
+    w.scatter_add_(1, i - first, (1.0 - t) / f)
+    w.scatter_add_(1, i - first + 1, t / f)
+    return cells, torch.cat([first.double(), w], dim=1)
+
+
+@functools.lru_cache(maxsize=64)
+@torch.inference_mode(False)
+def _plan(code: int, shape: tuple, strides: tuple, device, luma, L: float):
+    n, c, h, w = shape
+    f = max(1, int(round(min(h, w) / 256.0)))
+    if c == 1:
+        rows = [(1.0, 0.0, 0.0, 0.0)] * 3
+    elif luma is not None:
+        r, g, b, off = _fn.LUMA_COEFFS[luma]
+        rows = [(r, g, b, off * L)] * 3
+    else:
+        rows = [(1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0)]
+    lmn = [sum(m[i] * rows[i][j] for i in range(3)) * 255.0 / L for m in _LMN for j in range(4)]
+    k = (ctypes.c_double * 12)(*lmn)
+    q = (ctypes.c_double * 12)(*[v / L for r in rows for v in r])
+    B = _SALIENCY_SIZE // 4
+    d = torch.arange(1, _SALIENCY_SIZE + 1, dtype=torch.float64) - _SALIENCY_SIZE / 2.0
+    (cells_y, dec_y), (cells_x, dec_x) = _axis_tables(h, f), _axis_tables(w, f)
+    cpu = torch.device("cpu")
+    tables = torch.cat([t.reshape(-1).double() for t in (
+        _iqa_fft.roots(_SALIENCY_SIZE, cpu, 16), _log_gabor(cpu, torch.float64)[:B + 1, :B + 1],
+        torch.exp(-(d * d) / _SIGMA_D ** 2), cells_y, cells_x, dec_y, dec_x)])
+    return _iqa_fft.Plan("vsi", "i iiii lll i pp p", (code, *shape, *strides, f, k, q,
+                                                      tables.to(device=device, dtype=torch.float32)))
+
+
+def _native(x4, y4, L: float, luma) -> torch.Tensor:
+    """Per-image VSI, ``(N,)`` float64 (``csrc/iqa/vsi.*``)."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    return _plan(code, shape, strides, x4.device, luma, L)(x4, y4, shape[0])
+
+
 def vsi(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -283,13 +348,25 @@ def vsi(
     if x4.shape[1] not in (1, 3):
         raise ValueError(f"VSI needs a 1- or 3-channel image; got {tuple(x.shape)}")
     wdt = _fn._work_dtype(x4, dtype)
+    mode = None
     if luma not in (None, False) and x4.shape[1] == 3:
-        x4, y4 = _fn._apply_luma(x4, y4, _fn._resolve_luma(luma), L, wdt)
-    if x4.shape[1] == 1:
+        mode = _fn._resolve_luma(luma)
+    if x4.shape[1] == 1 or mode is not None:
         warnings.warn(
             "VSI is defined on RGB; the 1-channel input was repeated to 3 channels "
             "(PIQ-style)."
         )
+    if _iqa_native.usable(x4, y4, wdt):
+        try:
+            per_image = _native(x4, y4, L, mode)
+            if reduction == "none":
+                return per_image
+            return per_image.mean() if len(per_image) > 1 else per_image.view(())
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("VSI", exc)
+    if mode is not None:
+        x4, y4 = _fn._apply_luma(x4, y4, mode, L, wdt)
+    if x4.shape[1] == 1:
         x4 = x4.repeat(1, 3, 1, 1)
         y4 = y4.repeat(1, 3, 1, 1)
     n, _, h, w = x4.shape
