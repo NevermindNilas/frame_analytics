@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import math
 import sys
 import warnings
 from pathlib import Path
@@ -131,10 +133,23 @@ def test_batch_crop_and_reductions(dev, native):
 
 
 @pytest.mark.parametrize("dev", DEVICES)
-def test_nan_reaches_the_score(dev, native):
-    x, y = (t / 255.0 for t in pair(1, 64, 80, dev))
-    y[0, 1, 30, 40] = float("nan")
-    assert fa.butteraugli(x, y).isnan() and fa.butteraugli(x, y, pnorm=3).isnan()
+@pytest.mark.parametrize("size", [(64, 80), (12, 30), (5, 30)])
+def test_nan_reaches_the_score(dev, size, native):
+    x, y = (t / 255.0 for t in pair(1, *size, dev))
+    y[0, 1, 3, 20] = float("nan")
+    for off in (False, True):
+        with _iqa_native.disabled() if off else contextlib.nullcontext():
+            assert fa.butteraugli(x, y, return_map=True).isnan().any()
+            for p in (None, 3, 2.5):
+                assert fa.butteraugli(x, y, pnorm=p).isnan()
+            both = mod._max_and_3norm(x, y)
+            assert both[0].isnan() and both[1].isnan()
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_negative_xmul(dev):
+    x, y = (t / 255.0 for t in pair(1, 40, 50, dev))
+    close(fa.butteraugli(x, y, xmul=-3.0), truth(x, y, xmul=-3.0), 1e-4)
 
 
 @pytest.mark.parametrize("dev", DEVICES)
@@ -144,6 +159,18 @@ def test_far_out_of_range(dev, native):
     close(fa.butteraugli(x, y), truth(x, y))
     norm = fa.butteraugli(x, y, pnorm=3)      # its 12th powers may leave float32
     assert norm.isinf() or abs(norm / truth(x, y, pnorm=3) - 1) < 3e-5
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_powers_that_just_fit(dev, native):
+    """Float32 holds the 4p-th power of every pixel, but not the sum of a few."""
+    x = torch.full((1, 3, 100, 120), 90, dtype=torch.uint8, device=dev)
+    y = x + 60
+    top = float(fa.butteraugli(x, y, data_range=255.0))
+    kw = dict(data_range=255.0, pnorm=0.25 * math.log(1e38) / math.log(top))
+    got = fa.butteraugli(x, y, **kw)
+    assert got.isfinite()
+    close(got, truth(x, y, **kw), 1e-4)
 
 
 def test_baseline_isa_agrees(monkeypatch):

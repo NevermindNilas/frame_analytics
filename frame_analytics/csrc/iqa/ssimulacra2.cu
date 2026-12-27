@@ -40,7 +40,7 @@ struct Level {
   int tile_h;
   int cols, blocks;   // tiles per row, per image
   int first;          // index of its first tile within an image
-  int64_t off;           // of the linear planes, in floats
+  int64_t off;        // of the linear planes, in floats
   double inv_px;      // 1 / (h * w)
   __host__ __device__ int64_t at(int n, int img, int c, int y, int x) const {
     return off + (((static_cast<int64_t>(n) * 2 + img) * 3 + c) * h + y) * ws + x;
@@ -351,7 +351,6 @@ __device__ __forceinline__ double root4(double t) {
   const double y2 = static_cast<double>(y) * y;
   return y + static_cast<double>(static_cast<float>(fma(-y2, y2, t)) / (4.0f * y * y * y));
 }
-
 
 // Warp i sums value i of every scale; then one thread per norm.
 __global__ void combine_kernel(const float2* __restrict__ partial, Plan p, Weights wt,

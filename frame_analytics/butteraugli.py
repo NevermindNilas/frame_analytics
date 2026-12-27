@@ -435,13 +435,19 @@ def _combine_fused(s0, s1, asym, xmul):
     return _combine(s0, s1, asym, xmul, _malta_fused)
 
 
+def _nan_stays(out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """The ``_safe_*`` roots and powers map NaN to 0, which here would score a
+    broken frame as a perfect one."""
+    return torch.where(x.isnan(), x, out)
+
+
 def _finish(full: torch.Tensor, half: Optional[torch.Tensor]) -> torch.Tensor:
     """Root of the full-size map, plus ``AddSupersampled2x`` of the half one."""
-    d = _safe_sqrt(full)
+    d = _nan_stays(_safe_sqrt(full), full)
     if half is None:
         return d
     h, w = d.shape[-2], d.shape[-1]
-    u = _safe_sqrt(half)
+    u = _nan_stays(_safe_sqrt(half), half)
     u = u.unsqueeze(-1).expand(*u.shape, 2).flatten(-2)[..., :w]
     u = u.unsqueeze(-2).expand(*u.shape[:-1], 2, w).flatten(-3, -2)[..., :h, :]
     return 0.85 * d + 0.5 * u
@@ -507,12 +513,12 @@ def _pnorm(d: torch.Tensor, p: float) -> torch.Tensor:
     if p == 3.0:
         a = v * v * v
     else:
-        a = _safe_positive_power(v, p)
+        a = _nan_stays(_safe_positive_power(v, p), v)
     b = a * a
     total = 0.0
     for q, t in ((p, a), (2.0 * p, b), (4.0 * p, b * b)):
         m = t.sum(-1, dtype=torch.float64).sum(-1) / (v.shape[1] * v.shape[2])
-        total = total + _safe_positive_power(m, 1.0 / q)
+        total = total + _nan_stays(_safe_positive_power(m, 1.0 / q), m)
     return total / 3.0
 
 
@@ -631,7 +637,8 @@ def butteraugli(
     h, w = x4.shape[-2:]
     bh, bw = max(8 - h, 0), max(8 - w, 0)                   # ButteraugliDiffmapSmall
     d = None
-    if _iqa_native.usable(x4, y4, wdt):
+    # (a negative xmul can take the squared map below zero, which only _finish clamps)
+    if args[2] >= 0 and _iqa_native.usable(x4, y4, wdt):
         try:
             x8, y8 = x4, y4
             if bh or bw:

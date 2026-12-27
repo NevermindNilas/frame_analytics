@@ -294,7 +294,7 @@ void tile(const Job& J, bool halved, const Rect& q, const T* const* src, const f
     g_mask[i] = J.mask.gain(x, W);
   }
 
-  VSum total[3];
+  VSum total[2];
   vf top(0.0f), fine = vf(0.0f) <= vf(0.0f);
   const float* v[2 * R_LF + 1];
   const auto in = [&](int y, int e) { return y >= std::max(0, y0 - e) && y < std::min(H, y1 + e); };
@@ -583,11 +583,11 @@ void tile(const Job& J, bool halved, const Rect& q, const T* const* src, const f
         fine = mask_and(fine, d >= vf(0.0f));
       } else {
         const vf p1 = J.pw == 3.0f ? d * d * d
-                                   : mask_and(d > vf(0.0f), vpow(vmax(d, vf(1e-30f)), vf(J.pw)));
+                                   : select(d > vf(0.0f), vpow(vmax(d, vf(1e-30f)), vf(J.pw)), d);   // 0, NaN stay
         const vf p2 = p1 * p1;
         total[0].add(p1);
         total[1].add(p2);
-        total[2].add(p2 * p2);
+        out.sum[2] += hsum(p2 * p2);      // a sum may not fit float32 where its terms do
       }
     }
   }
@@ -598,7 +598,7 @@ void tile(const Job& J, bool halved, const Rect& q, const T* const* src, const f
     out.sum[0] = *std::max_element(t, t + VL);
     if (movemask(fine) != (1 << VL) - 1) out.sum[0] = NAN;
   } else {
-    for (int k = 0; k < 3; ++k) out.sum[k] = total[k].sum();
+    for (int k = 0; k < 2; ++k) out.sum[k] = total[k].sum();
   }
 }
 

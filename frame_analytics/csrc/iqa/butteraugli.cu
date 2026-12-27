@@ -24,6 +24,12 @@
 #include <atomic>
 #include <cmath>
 
+#if defined(_MSC_VER)
+#define FA_EXPECT(E, V) (E)
+#else
+#define FA_EXPECT(E, V) __builtin_expect(E, V)
+#endif
+
 namespace fa {
 namespace iqa {
 namespace {
@@ -229,7 +235,7 @@ __global__ __launch_bounds__(low_columns<TW>() * 64) void low_kernel(
     const int r = t / (CM / 2), c = t - r * (CM / 2);
     const int iy = y0 - R_LF - 2 + 4 * i + (r & 1) * 2, ix = x0 - R_LF - 2 + 2 * c;
     const T* f = r >> 1 ? y : x;
-    if (!side.value && __builtin_expect(!near_y(i), 1)) {
+    if (!side.value && FA_EXPECT(!near_y(i), 1)) {
       f += iy * sh.sh + ix;
 #pragma unroll
       for (int e = 0; e < 2; ++e)
@@ -238,13 +244,13 @@ __global__ __launch_bounds__(low_columns<TW>() * 64) void low_kernel(
       return;
     }
     const int m0 = mirror(ix, p.w), m1 = mirror(ix + 1, p.w);
-    if (side.value && __builtin_expect(single, 0)) {
+    if (side.value && FA_EXPECT(single, 0)) {
 #pragma unroll
       for (int e = 0; e < 2; ++e) {
         const T* g = f + mirror(iy + e, p.h) * sh.sh;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
-          const T a[2] = {g[k * sh.sc + m0], g[k * sh.sc + m1]};
+          alignas(raw_t) const T a[2] = {g[k * sh.sc + m0], g[k * sh.sc + m1]};
           raw[e][k] = *reinterpret_cast<const raw_t*>(a);
         }
       }
@@ -268,7 +274,7 @@ __global__ __launch_bounds__(low_columns<TW>() * 64) void low_kernel(
       float2* o = reinterpret_cast<float2*>(s.m[(r >> 1) * 3][(4 * i + (r & 1) * 2 + e) & 7]) + c;
 #pragma unroll
       for (int k = 0; k < 3; ++k) {
-        T a[2];
+        alignas(raw_t) T a[2];
         *reinterpret_cast<raw_t*>(a) = side.value ? turned(raw[e][k], turn) : raw[e][k];
         v[e][k] = make_float2(light(a, 0, p, s.lut), light(a, 1, p, s.lut));
       }
@@ -688,7 +694,7 @@ __global__ __launch_bounds__(BW * 32) void bands_kernel(const Plan p, const Scal
   const auto across = [&](int t, int i, float (&raw)[24]) {
     const int pl = t < 4 * NR ? t / NR : 4, c = t - pl * NR;
     const int bw = pl < 4 ? NU / 8 : NE / 8, row = c / bw, bq = c - row * bw;
-    if (__builtin_expect(at_side || near_y(i), 0)) {
+    if (FA_EXPECT(at_side || near_y(i), 0)) {
       const int iy = y0 + 4 * i + row, bx = x0 - 16 + (pl < 4 ? 0 : 8) + 8 * bq;
       const bool in_y = iy >= 0 && iy < g.h;
 #pragma unroll
@@ -726,7 +732,7 @@ __global__ __launch_bounds__(BW * 32) void bands_kernel(const Plan p, const Scal
     float gx[2];
     load2<1>(s.g_hf + 2 * qc, gx);
     float gy = 1.0f;
-    if (__builtin_expect(near_y(i), 0)) gy = in_y ? p.hf.gain(iy, g.h) : 0.0f;
+    if (FA_EXPECT(near_y(i), 0)) gy = in_y ? p.hf.gain(iy, g.h) : 0.0f;
     float hx[2][2], hy[2][2], mx[2], my[2], ac[2];
 #pragma unroll
     for (int a = 0; a < 2; ++a) {
@@ -782,7 +788,7 @@ __global__ __launch_bounds__(BW * 32) void bands_kernel(const Plan p, const Scal
     float gx[2];
     load2<1>(s.g_uhf + 2 * qc, gx);
     float gy = 1.0f;
-    if (__builtin_expect(near_y(i), 0)) gy = in_y ? p.uhf.gain(iy, g.h) : 0.0f;
+    if (FA_EXPECT(near_y(i), 0)) gy = in_y ? p.uhf.gain(iy, g.h) : 0.0f;
     float act[2][2], md[4][2], l2[2];
 #pragma unroll
     for (int a = 0; a < 2; ++a) {
@@ -864,7 +870,7 @@ __global__ __launch_bounds__(BW * 32) void bands_kernel(const Plan p, const Scal
     float gx[4];
     load4<1>(s.g_mask + 4 * qc, gx);
     float gy = 1.0f;
-    if (__builtin_expect(near_y(i), 0)) gy = p.mask.gain(iy, g.h);
+    if (FA_EXPECT(near_y(i), 0)) gy = p.mask.gain(iy, g.h);
     float oa[4], om[4];
 #pragma unroll
     for (int a = 0; a < 4; ++a) {
@@ -1037,11 +1043,11 @@ __device__ __forceinline__ void quad(const float* __restrict__ dc, const float* 
 }
 
 // The map, the half scale's mixed in: a block makes its part of that first.
-// partial: 6 floats per block, (hi, lo) of three power sums or the maximum.
+// partial: 3 doubles per block, the power sums, or the maximum in the first.
 template <int MODE>
 __global__ void finish_kernel(const Scale sa, const Scale sb, bool two, float pw, float* __restrict__ map,
-                              float2* __restrict__ partial, int blocks) {
-  __shared__ float2 sm[3][4];
+                              double* __restrict__ partial, int blocks) {
+  __shared__ double sm[3 * 32];
   __shared__ float4 hm[FH / 2][FW / 8];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int n = blockIdx.z, ix = blockIdx.x * FW + 4 * lane;
@@ -1062,7 +1068,8 @@ __global__ void finish_kernel(const Scale sa, const Scale sb, bool two, float pw
   const Size g = {sa.h, sa.w, sa.ws};
   const int64_t plane = row_at(g, n, 0);
   float top = 0.0f;
-  FF sum[3] = {};
+  FF sum[2] = {};
+  double high = 0.0;      // of the 4p-th powers, which may just fit float32 where a sum does not
   if (ix < g.w) {
     for (int k = 0; k < FH / 4; ++k) {
       const int r = warp * (FH / 4) + k, iy = blockIdx.y * FH + r;
@@ -1088,7 +1095,7 @@ __global__ void finish_kernel(const Scale sa, const Scale sb, bool two, float pw
           const float a = pw == 3.0f ? o[c] * o[c] * o[c] : powf(o[c], pw), b = a * a;
           sum[0].add(a);
           sum[1].add(b);
-          sum[2].add(b * b);
+          high += b * b;
         }
       }
     }
@@ -1101,38 +1108,27 @@ __global__ void finish_kernel(const Scale sa, const Scale sb, bool two, float pw
       const float t = __shfl_down_sync(0xffffffffu, top, off);
       top = t > top || t != t ? t : top;
     }
-    if (lane == 0) sm[0][warp].x = top;
+    if (lane == 0) sm[warp] = top;
     __syncthreads();
     if (threadIdx.x == 0) {
 #pragma unroll
       for (int k = 1; k < 4; ++k) {
-        const float t = sm[0][k].x;
+        const float t = static_cast<float>(sm[k]);
         top = t > top || t != t ? t : top;
       }
-      partial[0] = make_float2(top, 0.0f);
+      partial[0] = top;
     }
   } else {
+    double v[3] = {sum[0].value(), sum[1].value(), high};
+    block_sum(v, sm);
+    if (threadIdx.x == 0)
 #pragma unroll
-    for (int k = 0; k < 3; ++k) {
-      const FF t = warp_sum(sum[k]);
-      if (lane == 0) sm[k][warp] = make_float2(t.hi, t.lo);
-    }
-    __syncthreads();
-    if (threadIdx.x < 3) {
-      const int k = threadIdx.x;
-      FF t = {sm[k][0].x, sm[k][0].y};
-#pragma unroll
-      for (int a = 1; a < 4; ++a) {
-        t.lo = __fadd_rn(t.lo, sm[k][a].y);
-        t.add(sm[k][a].x);
-      }
-      partial[k] = make_float2(t.hi, t.lo);
-    }
+      for (int k = 0; k < 3; ++k) partial[k] = v[k];
   }
 }
 
 // One block per image: the maximum, or the mean of the three norms.
-__global__ void score_kernel(const float2* __restrict__ partial, int blocks, double px, float pw,
+__global__ void score_kernel(const double* __restrict__ partial, int blocks, double px, float pw,
                              double* __restrict__ out) {
   __shared__ double smem[3 * 32];
   const int tid = threadIdx.x;
@@ -1140,7 +1136,7 @@ __global__ void score_kernel(const float2* __restrict__ partial, int blocks, dou
   if (pw == 0.0f) {
     float top = 0.0f;
     for (int b = tid; b < blocks; b += blockDim.x) {
-      const float t = partial[b * 3].x;
+      const float t = static_cast<float>(partial[b * 3]);
       top = t > top || t != t ? t : top;
     }
 #pragma unroll
@@ -1160,7 +1156,7 @@ __global__ void score_kernel(const float2* __restrict__ partial, int blocks, dou
   double v[3] = {0.0, 0.0, 0.0};
   for (int b = tid; b < blocks; b += blockDim.x)
 #pragma unroll
-    for (int k = 0; k < 3; ++k) v[k] += FF{partial[b * 3 + k].x, partial[b * 3 + k].y}.value();
+    for (int k = 0; k < 3; ++k) v[k] += partial[b * 3 + k];
   block_sum(v, smem);
   if (tid == 0) {
     double t = 0.0;
@@ -1407,7 +1403,7 @@ FA_API int fa_iqa_cuda_butteraugli(const void* x, const void* y, int dtype, int 
   const bool big_bands = dev.shared >= (int)sizeof(BandShared<60>);
   const float* table = static_cast<const float*>(lut);
   float* const f = static_cast<float*>(work) + front;
-  float2* partial = reinterpret_cast<float2*>(f + planes * chunk + OUT_FLOATS);
+  double* partial = reinterpret_cast<double*>(f + planes * chunk + OUT_FLOATS);
   const auto scale = [&](const Plan& p, float* at, int64_t size) {
     size *= chunk;
     return Scale{at, at + 5 * size, at + 6 * size, at + 7 * size, p.h, p.w, p.ws, 0, 0, 0};
@@ -1435,7 +1431,7 @@ FA_API int fa_iqa_cuda_butteraugli(const void* x, const void* y, int dtype, int 
                                     : run_bands<28>(full, a, b, m, dev.sms, device, st);
     if (rc != FA_OK) return rc;
     const dim3 grid(div_up(W, FW), div_up(H, FH), m);
-    float2* const sums = partial + int64_t(3) * n0 * fb;
+    double* const sums = partial + int64_t(3) * n0 * fb;
     if (want_map)
       finish_kernel<OUT_MAP><<<grid, 128, 0, st>>>(
           a, b, two, 0.0f, static_cast<float*>(out) + n0 * static_cast<int64_t>(H) * W, nullptr, fb);
