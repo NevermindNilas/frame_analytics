@@ -10,15 +10,15 @@ import torch
 from . import _iqa_native
 
 
-def roots(n: int, device: torch.device, r1: int = 0) -> torch.Tensor:
-    """``exp(-2 pi i k / n)``, k < n, as ``(n, 2)`` float32. With ``r1`` laid
+def roots(n: int, device: torch.device, r1: int = 0, dtype=torch.float32) -> torch.Tensor:
+    """``exp(-2 pi i k / n)``, k < n, as ``(n, 2)`` reals. With ``r1`` laid
     out for a CUDA kernel of the two radices ``r1`` and ``r2 = n / r1``: the
     root of ``i * j`` at ``j * r2 + i``."""
     k = torch.arange(n, dtype=torch.float64)
     if r1:
         k = (torch.arange(r1).view(-1, 1) * torch.arange(n // r1)).reshape(-1).double()
     a = -2.0 * math.pi * k / n
-    return torch.stack([a.cos(), a.sin()], dim=1).to(device=device, dtype=torch.float32)
+    return torch.stack([a.cos(), a.sin()], dim=1).to(device=device, dtype=dtype)
 
 
 class Plan:

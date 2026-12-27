@@ -11,6 +11,8 @@
 //
 // The way to the spectrum is float64. Pictures of flat areas have coefficients
 // that are zero, and log(1e-8 + |X|) sees float32 rounding noise in their place.
+// The luma has some of it too: if a coefficient turns out that small, which none
+// of an ordinary picture is, the spectrum is made again from a float64 luma.
 
 #include "spectral_cpu.h"
 
@@ -55,6 +57,11 @@ struct Job {
   const FftD *dh, *dw;                         // forward
   const Fft *fh, *fw;                          // back
   std::vector<Taps> down_y, down_x, up_y, up_x;
+  const void *x, *y;                           // the input, for exact_luma
+  int dtype;
+  int64_t sn;
+  Front F;
+  double k[4];                                 // luma: r, g, b, constant
   float* planes;                               // [image][plane][y][PAD + x], edges repeated once
   float* sal;                                  // [image][hs + 1][x], normalised
   float* row(int im, int p, int y) const {
@@ -87,8 +94,36 @@ FA_INLINE void resize_lanes(const V* FA_RESTRICT in, const std::vector<Taps>& ta
   }
 }
 
+// The decimated luma in float64, straight from the input: out[y][x].
+template <typename T>
+void exact_luma(const T* p, const Front& F, const double* k, double* FA_RESTRICT out) {
+  typedef typename std::conditional<std::is_same<T, unsigned char>::value, uint32_t, double>::type A;
+  const int f = F.f;
+  Buf<A> sums(static_cast<size_t>(F.w) * f);
+  A* FA_RESTRICT acc = sums.data();
+  for (int y = 0; y < F.h; ++y, out += F.w) {
+    for (int x = 0; x < F.w; ++x) out[x] = k[3];
+    for (int c = 0; c < F.c; ++c) {
+      const double kc = k[c] / (static_cast<double>(f) * f);
+      for (int x = 0; x < F.W; ++x) acc[x] = 0;
+      for (int j = 0; j < f; ++j) {
+        const T* FA_RESTRICT r = p + c * F.sc + std::min(y * f + j, F.H - 1) * F.sh;
+        for (int x = 0; x < F.W; ++x) acc[x] = static_cast<A>(acc[x] + r[x]);
+      }
+      for (int x = F.W; x < F.w * f; ++x) acc[x] = acc[F.W - 1];
+      for (int x = 0; x < F.w; ++x) {
+        A s = 0;
+        for (int i = 0; i < f; ++i) s += acc[x * f + i];
+        out[x] += kc * static_cast<double>(s);
+      }
+    }
+  }
+}
+
 // The half spectrum of the quarter-size luma: |X| in amp, X / |X| in Fr, Fi [y][k].
-void spectrum(const Job& J, int im, vd* tmp, int64_t wp, float* Fr, float* Fi, float* amp) {
+// exact: the luma to take instead of the plane, or null. True if there are
+// coefficients that may be the plane's rounding noise.
+bool spectrum(const Job& J, int im, const double* exact, vd* tmp, int64_t wp, float* Fr, float* Fi, float* amp) {
   const int hs = J.hs, ws = J.ws, hw = ws / 2 + 1, n1 = std::max(hs, ws);
   // a level most samples are near goes, and returns as the DC coefficient
   float lv[5];
@@ -105,7 +140,14 @@ void spectrum(const Job& J, int im, vd* tmp, int64_t wp, float* Fr, float* Fi, f
     for (int part = 0; part < 2; ++part) {
       const Taps* t[8];
       for (int l = 0; l < 8; ++l) t[l] = y + 2 * l + part < hs ? &J.down_y[y + 2 * l + part] : nullptr;
-      for (int x = 0; x < J.w; x += 8) {
+      for (int x = 0; exact && x < J.w; ++x) {
+        double v[VL] = {0.0};
+        for (int l = 0; l < 8; ++l)
+          for (int k = 0; t[l] && k < 4; ++k)
+            v[l] += t[l]->w[k] * (exact[static_cast<int64_t>(t[l]->i[k]) * J.w + x] - mid);
+        line[x] = vd::load(v);
+      }
+      for (int x = 0; !exact && x < J.w; x += 8) {
         vd v[8];
         for (int i = 0; i < 8; ++i) v[i] = vd(0.0);
         for (int k = 0; k < 4; ++k) {
@@ -149,6 +191,7 @@ void spectrum(const Job& J, int im, vd* tmp, int64_t wp, float* Fr, float* Fi, f
   // Below this a coefficient is float64 rounding noise, and its phase is that
   // of zero. Far below 1e-8, so the amplitude does not matter.
   const vf noise(static_cast<float>(std::min(1e-9, 1e-14 * std::sqrt(sq))));
+  vf least(3.4e38f);
   for (int k = 0; k < hw; k += 8) {
     const cd* in = half + static_cast<int64_t>(k / 8) * hs;
     const cd* r = J.dh->run<false>([in](int i) -> const cd& { return in[i]; }, a, b);
@@ -157,11 +200,18 @@ void spectrum(const Job& J, int im, vd* tmp, int64_t wp, float* Fr, float* Fi, f
       if (k == 0 && y == 0) v.r = v.r + vd::first(static_cast<double>(mid) * hs * ws);
       const vd a = vsqrt(fmadd(v.r, v.r, v.i * v.i));
       const vf m = a.narrow(), on = m > noise;
+      least = vmin(least, m);
       mask_and(on, m).store(amp + y * wp + k);
       select(on, (v.r / a).narrow(), vf(1.0f)).store(Fr + y * wp + k);      // of zero: (1, 0)
       mask_and(on, (v.i / a).narrow()).store(Fi + y * wp + k);
     }
   }
+  // The plane's rounding error in a coefficient is some 2^-24 of the root of this.
+  // Those of pictures, blurred ones included, stay above 256 times as much.
+  const double all = sq + static_cast<double>(mid) * mid * hs * ws;
+  float l8[VL];
+  least.store(l8);
+  return sq > 0.0 && *std::min_element(l8, l8 + VL) < std::sqrt(all) * (256.0 / (1 << 24));
 }
 
 void saliency(const Job& J, int im) {
@@ -179,7 +229,16 @@ void saliency(const Job& J, int im) {
   float *small = take(plane) + 8, *Fr = take(plane) + 8, *Fi = take(plane) + 8, *la = take(plane) + 8;
   float *Vr = take(plane) + 8, *Vi = take(plane) + 8, *blur = take(plane) + 8;
   float* amp = small;
-  spectrum(J, im, reinterpret_cast<vd*>(tmp), wp, Fr, Fi, amp);
+  if (spectrum(J, im, nullptr, reinterpret_cast<vd*>(tmp), wp, Fr, Fi, amp)) {
+    Buf<double> luma(static_cast<size_t>(J.h) * J.w);
+    switch (J.dtype) {
+#define FA_CASE(CODE, T) \
+      case CODE: exact_luma(static_cast<const T*>(im & 1 ? J.y : J.x) + (im / 2) * J.sn, J.F, J.k, luma.data()); break;
+      FA_CASE(FA_U8, unsigned char) FA_CASE(FA_F16, half_t) FA_CASE(FA_BF16, bf16_t) FA_CASE(FA_F32, float)
+#undef FA_CASE
+    }
+    spectrum(J, im, luma.data(), reinterpret_cast<vd*>(tmp), wp, Fr, Fi, amp);
+  }
   cv *a = reinterpret_cast<cv*>(tmp), *b = a + n1, *c = b + n1;
   for (int y = 0; y < hs; ++y)
     for (int k = 0; k < hw; k += 8)
@@ -342,6 +401,12 @@ int run(const void* x, const void* y, int dtype, int N, int C, int H, int W, int
   for (int d = 0; d < J.h; ++d) J.up_y.push_back(resize_taps(d, hs + 1, J.h, cubic));
   for (int d = 0; d < J.w; ++d) J.up_x.push_back(resize_taps(d, ws + 1, J.w, cubic));
   const Front F = make_front(C, H, W, sc, sh, f, 0, EDGE_CLAMP, J.h, J.w, J.P, k);
+  J.x = x;
+  J.y = y;
+  J.dtype = dtype;
+  J.sn = sn;
+  J.F = F;
+  std::copy(k, k + 4, J.k);
 
   const size_t np = static_cast<size_t>(J.I) * J.P * J.h * J.pitch;
   Buf<float> mem(np + static_cast<size_t>(J.I) * (hs + 1) * J.spitch);
