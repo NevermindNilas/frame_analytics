@@ -327,6 +327,7 @@ __global__ __launch_bounds__(PT) void pool_kernel(const float* __restrict__ map,
   }
   __syncthreads();
   if (mean[0] == 0.0f) return;
+  __threadfence();        // and no sum is read before the count that covers it
   s[0] = 0.0f;
   for (int i = tid; i < static_cast<int>(gridDim.x); i += PT)
     s[0] += *static_cast<const volatile float*>(d + i);
