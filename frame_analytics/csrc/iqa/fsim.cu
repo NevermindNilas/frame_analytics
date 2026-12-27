@@ -225,9 +225,13 @@ struct Found {                // one per map
   float lo, hi;               // the bracket
 };
 
+// Every block runs the code of a selection just once: what counts is its length,
+// for each line of it comes from the L2 cache. Hence no unrolling where the
+// compiler would, and one loop for all passes over the values.
+
 // Ranks r <= t (0-based) within a histogram of which every thread holds PER bins,
-// in order: bins -> res[0], res[1], entries before that of r -> res[2], entries
-// in it -> res[3].
+// in order: bins -> res[0], res[1] (-1: t is beyond), entries before that of r ->
+// res[2].
 template <int PER>
 __device__ __forceinline__ void find_ranks(const unsigned int (&hist)[PER], unsigned int r, unsigned int t,
                                            unsigned int* warp_sum, unsigned int* res) {
@@ -242,129 +246,88 @@ __device__ __forceinline__ void find_ranks(const unsigned int (&hist)[PER], unsi
     if (lane >= off) inc += v;
   }
   if (lane == 31) warp_sum[wid] = inc;
-  if (tid == 0) res[0] = res[1] = res[2] = res[3] = 0;
+  if (tid == 0) res[1] = 0xffffffffu;
   __syncthreads();
+#pragma unroll 1
   for (int i = 0; i < wid; ++i) inc += warp_sum[i];
-  unsigned int before = inc - own;
-  if ((r >= before && r < inc) || (t >= before && t < inc)) {
+  const unsigned int before = inc - own;
+  unsigned int upto = before, under = before, br = 0, bt = 0;
 #pragma unroll
-    for (int i = 0; i < PER; ++i) {
-      const unsigned int next = before + hist[i];
-      if (r >= before && r < next) {
-        res[0] = tid * PER + i;
-        res[2] = before;
-        res[3] = hist[i];
-      }
-      if (t >= before && t < next) res[1] = tid * PER + i;
-      before = next;
-    }
+  for (int i = 0; i < PER; ++i) {
+    upto += hist[i];
+    if (upto <= r) under = upto;
+    br += upto <= r;
+    bt += upto <= t;
   }
+  if (r >= before && r < inc) {
+    res[0] = tid * PER + br;
+    res[2] = under;
+  }
+  if (t >= before && t < inc) res[1] = tid * PER + bt;
   __syncthreads();
 }
 
-constexpr int FEW = 64;       // so many are compared each with each
+constexpr int SEL_T = 256, SEL_G = 16;       // threads, samples of a part per thread
+constexpr int KEPT = 28;                     // values a thread holds during a selection
 struct Digits {               // shared scratch of a selection
-  unsigned int hist[DIGITS], warp[32], res[4];
-  int gathered;
-  float few[FEW];
-  float2 least[32];
+  unsigned int hist[DIGITS], warp[SEL_T / 32], res[3];
+  float bracket[2];
 };
 
-__device__ __forceinline__ float2 min_max(float2 v, float2* smem) {      // block-wide, on every thread
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    v.x = fminf(v.x, __shfl_down_sync(0xffffffffu, v.x, off));
-    v.y = fmaxf(v.y, __shfl_down_sync(0xffffffffu, v.y, off));
-  }
-  if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = v;
-  __syncthreads();
-  for (int i = 0; i < static_cast<int>(blockDim.x >> 5); ++i) v = {fminf(v.x, smem[i].x), fmaxf(v.y, smem[i].y)};
-  __syncthreads();
-  return v;
-}
-
-// Values to select from, read again in every pass. The fence of the ticket that
-// made this block the last one lets it see what the others wrote.
-constexpr int SEL_T = 256, SEL_G = 16;       // threads, loads in flight per thread
-struct Stored {
-  const float* p;
-  int n;
-  template <class F> __device__ __forceinline__ void each(const F& f) const {
-    for (int64_t i = threadIdx.x; i < n; i += SEL_T * SEL_G) {
-      float v[SEL_G];
-#pragma unroll
-      for (int g = 0; g < SEL_G; ++g) v[g] = i + g * SEL_T < n ? p[i + g * SEL_T] : __int_as_float(0x7fc00000);
-#pragma unroll
-      for (int g = 0; g < SEL_G; ++g) f(v[g]);
-    }
-  }
-};
-
-// Histogram of the values in [lo, hi], as many leading bits of their distance
-// from lo as fit (values >= 0 order like their bit patterns).
-__device__ __forceinline__ int digit_histogram(const Stored& values, unsigned int lo, unsigned int hi, Digits& s) {
-  const int shift = max(0, 32 - __clz(hi - lo) - 11);
-  for (int i = threadIdx.x; i < DIGITS; i += SEL_T) s.hist[i] = 0;
-  __syncthreads();
-  values.each([&](float v) {
-    const unsigned int u = __float_as_uint(v);
-    if (u >= lo && u <= hi) atomicAdd(&s.hist[(u - lo) >> shift], 1u);
-  });
-  __syncthreads();
-  return shift;
-}
-
-// The value of rank r among `values`, all of them in [lo, hi], and the one of
-// rank r + 1 (which exists).
-__device__ __forceinline__ float2 select_rank(const Stored& values, unsigned int r, float flo, float fhi,
+// The values of ranks r and r + 1 (which exist) among p[0 ... n), all of them in
+// [flo, fhi]: values >= 0 order like their bit patterns, of which every pass finds
+// the leading eleven bits that are still open. The fence of the ticket that made
+// this block the last one lets it see what the others wrote.
+__device__ __forceinline__ float2 select_rank(const float* p, int n, unsigned int r, float flo, float fhi,
                                               Digits& s) {
   constexpr int PER = DIGITS / SEL_T;
   const int tid = threadIdx.x;
   unsigned int lo = __float_as_uint(flo), hi = __float_as_uint(fhi);
-  for (;;) {                                 // until few are left, or equal ones only
-    const int shift = digit_histogram(values, lo, hi, s);
+  float v[KEPT];
+  for (bool first = true;; first = false) {
+    const int shift = max(0, 32 - __clz(hi - lo) - 11);
+#pragma unroll 1
+    for (int i = tid; i < DIGITS; i += SEL_T) s.hist[i] = 0;
+    __syncthreads();
+    unsigned int above = 0x7f800000u;        // the least value beyond hi
+#pragma unroll 1
+    for (int64_t i = tid; i < n; i += SEL_T * KEPT) {
+      if (first || n > KEPT * SEL_T) {
+        const float* q = p + i;
+        const int64_t end = n - i;
+#pragma unroll
+        for (int g = 0; g < KEPT; ++g) v[g] = g * SEL_T < end ? q[g * SEL_T] : __int_as_float(0x7fc00000);
+      }
+#pragma unroll
+      for (int g = 0; g < KEPT; ++g) {
+        const unsigned int u = __float_as_uint(v[g]);
+        if (u - lo <= hi - lo) atomicAdd(&s.hist[(u - lo) >> shift], 1u);
+        else if (u > hi) above = min(above, u);
+      }
+    }
+    __syncthreads();
     unsigned int bins[PER];
 #pragma unroll
     for (int i = 0; i < PER; ++i) bins[i] = s.hist[tid * PER + i];
-    find_ranks(bins, r, r, s.warp, s.res);
-    lo += s.res[0] << shift;
-    hi = lo + ((1u << shift) - 1u);
-    r -= s.res[2];
-    if (shift == 0 || s.res[3] <= FEW) break;
-  }
-  const unsigned int left = s.res[3];
-  __syncthreads();
-  float2 at = {__uint_as_float(lo), __uint_as_float(lo)};
-  if (lo != hi) {
-    if (tid == 0) s.gathered = 0;
-    __syncthreads();
-    values.each([&](float v) {
-      const unsigned int u = __float_as_uint(v);
-      if (u >= lo && u <= hi) s.few[atomicAdd(&s.gathered, 1) & (FEW - 1)] = v;
-    });
-    __syncthreads();
-    if (tid < static_cast<int>(left)) {
-      const float v = s.few[tid];
-      unsigned int less = 0, upto = 0;
-      for (unsigned int i = 0; i < left; ++i) {
-        less += s.few[i] < v;
-        upto += s.few[i] <= v;
-      }
-      if (r >= less && r < upto) s.least[0].x = v;
-      if (r + 1 >= less && r + 1 < upto) s.least[0].y = v;
+    find_ranks(bins, r, r + 1, s.warp, s.res);
+    const unsigned int at = s.res[0], next = s.res[1], under = s.res[2];
+    if (shift == 0) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) above = min(above, __shfl_down_sync(0xffffffffu, above, off));
+      if ((tid & 31) == 0) s.warp[tid >> 5] = above;
+      __syncthreads();
+#pragma unroll 1
+      for (int i = 0; i < SEL_T / 32; ++i) above = min(above, s.warp[i]);
+      return {__uint_as_float(lo + at), __uint_as_float(next == 0xffffffffu ? above : lo + next)};
     }
     __syncthreads();
-    at = s.least[0];
-    __syncthreads();
+    lo += at << shift;
+    hi = lo + ((1u << shift) - 1u);
+    r -= under;
   }
-  if (r + 1 < left) return at;
-  const float top = __uint_as_float(hi);
-  float best = __int_as_float(0x7f800000);
-  values.each([&](float v) { if (v > top && v < best) best = v; });
-  return {at.x, min_max({best, 0.0f}, s.least).x};
 }
 
-constexpr int SAMPLE = 8192, SPREAD = 181;    // +-4 standard deviations of the sample median's rank
+constexpr int SAMPLE = 8192, SPREAD = 160;    // +-3.5 standard deviations of the sample median's rank
 
 // n words another block has just written, into shared memory: one request to the
 // L2 cache a word, not one from every warp of every block waiting for them.
@@ -418,8 +381,8 @@ __device__ __forceinline__ void select_task(int map, int part, int parts, int ma
   for (int g = 0; g < SEL_G; ++g) v[g] = base + g < n ? q[base + g] : __int_as_float(0x7fc00000);
   if (tid == 0) count = 0;
   wait_step(f.counters + 1, maps);
-  fetch_shared(&dig.least[0].x, &f.found[map].lo, 2);
-  const float lo = dig.least[0].x, hi = dig.least[0].y;
+  fetch_shared(dig.bracket, &f.found[map].lo, 2);
+  const float lo = dig.bracket[0], hi = dig.bracket[1];
   int below = 0, mine = 0;
 #pragma unroll
   for (int g = 0; g < SEL_G; ++g) {
@@ -454,12 +417,9 @@ __device__ __forceinline__ void select_task(int map, int part, int parts, int ma
   const volatile Found* found = f.found + map;
   const int under = found->below, in = found->in;
   const int k1 = (n - 1) / 2, k2 = n / 2;
-  float2 mid;
-  if (k1 >= under && k2 < under + in && in <= cap) {
-    mid = select_rank(Stored{list, in}, k1 - under, lo, hi, dig);
-  } else {
-    mid = select_rank(Stored{q, n}, k1, 0.0f, __int_as_float(0x7fffffff), dig);
-  }
+  const bool hit = k1 >= under && k2 < under + in && in <= cap;
+  float2 mid = select_rank(hit ? list : q, hit ? in : n, hit ? k1 - under : k1, hit ? lo : 0.0f,
+                           hit ? hi : __int_as_float(0x7fffffff), dig);
   if (tid == 0) {
     if (k2 == k1) mid.y = mid.x;
     const double median = 0.5 * (static_cast<double>(mid.x) + static_cast<double>(mid.y));
@@ -576,7 +536,7 @@ finish_kernel(const float* __restrict__ planes, const float* __restrict__ energy
   }
   task -= maps;
   if (task < maps * parts) {
-    select_task(task / parts, task % parts, parts, maps, fine, d, f, mem.dig, count, first, flag);
+    select_task(maps - 1 - task / parts, task % parts, parts, maps, fine, d, f, mem.dig, count, first, flag);
     return;
   }
   task -= maps * parts;
