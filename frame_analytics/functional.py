@@ -412,7 +412,7 @@ def mse(
 
     fast = backend.try_mse(x4, y4, per_image=per_image, dtype=out_dtype)
     if fast is not None:
-        return fast
+        return fast.to(out_dtype)
     fast = _fused_pixel(x4, y4, _OP_MSE, 0.0, per_image, wdt, backend)
     if fast is not None:
         return fast.to(out_dtype)
@@ -478,7 +478,7 @@ def psnr(
         fast = backend.try_mse(x4, y4, per_image=reduction == "none",
                                dtype=out_dtype, psnr_bias=bias)
         if fast is not None:
-            return fast
+            return fast.to(out_dtype)
 
     m = mse(x4, y4, reduction=reduction, dtype=dtype, out_dtype=out_dtype)
     if eps:
@@ -520,6 +520,7 @@ def gaussian_window_1d(
     g = torch.exp(-(coords * coords) / (2.0 * sigma * sigma))
     g = g / g.sum()
     w = g.to(device=device, dtype=dtype)
+    w._fa_host = g.tolist()   # for backend._host_taps
     _window_cache[key] = w
     return w
 
@@ -1338,9 +1339,10 @@ def gmsd(
 
     Resolution floor: the similarity map is float32, whose spacing near 1.0 is
     ~6e-8, so a deviation below ~1e-7 is measuring rounding rather than the
-    image pair. ``gmsd(x, x)`` lands around 3e-08 rather than exactly 0 for
-    that reason. Pass ``dtype=torch.float64`` (which takes the portable path)
-    if you need to resolve that far down; a typical GMSD is ~0.03.
+    image pair. ``gmsd(x, x)`` is exactly 0 from the native kernels and around
+    3e-08 from the portable float32 path. Pass ``dtype=torch.float64`` (which
+    takes the portable path) if you need to resolve that far down; a typical
+    GMSD is ~0.03.
     """
     q, stats = _gmsd_common(x, y, data_range, T, eps, downsample, dtype, luma,
                             crop_border, reduction, return_map, backend_hint)
