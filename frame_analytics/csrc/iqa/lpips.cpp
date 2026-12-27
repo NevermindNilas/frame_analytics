@@ -7,7 +7,7 @@
 //   conv2       F(4x4, 5x5), the same eight points
 //   conv3..5    F(6x6, 3x3)
 //
-// or, on small images, F(3x3, 3x3) and F(2x2, 5x5).
+// or, on small images, F(3x3, 3x3) and, on tiny ones, F(2x2, 5x5).
 //
 // Tiles are multiplied three positions at a time, both images together: six rows
 // of the GEMM kernel. AlexNet's activations are 60-90% zeros and cluster by
@@ -675,9 +675,9 @@ class Frame {
   Buf<float> own_;
 };
 
-// M: outputs per axis of a tile of conv1 and conv3..5
+// Outputs per axis of a tile: m1 in conv1, m2 in conv2, M in conv3..5
 template <int M, typename T>
-int run(const T* x, const T* y, const Input& in, const Net& net, float* out) {
+int run(const T* x, const T* y, const Input& in, const Net& net, int m1, int m2, float* out) {
   const int N = in.n;
   const int h1 = (in.h + 4 - 11) / 4 + 1, w1 = (in.w + 4 - 11) / 4 + 1;
   const int h2 = (h1 - 3) / 2 + 1, w2 = (w1 - 3) / 2 + 1;
@@ -765,14 +765,14 @@ int run(const T* x, const T* y, const Input& in, const Net& net, float* out) {
     // reads up to pooled row 4 t + 5, which the patch after may complete
     const int a1 = bands && a ? std::min(p1.ny, std::max(4 * b - 2, 0) / 3 + p1.ring) : std::min(p1.ny, p1.ring);
     int rc = layer(p1, a, a1, static_cast<double>(h1) * w1, [&](int n, int ty, int g) {
-      return conv1_task<M>(x, y, in, net, h1, w1, p1, tg1, n, ty, g);
+      return (m1 == 3 ? conv1_task<3, T> : conv1_task<6, T>)(x, y, in, net, h1, w1, p1, tg1, n, ty, g);
     });
     if (rc != FA_OK) return rc;
     a = a1;
     int b1 = b;
     while (b1 < p2.ny && (a == p1.ny || (4 * b1 + 5) / 3 + 1 < a)) ++b1;
     rc = layer(p2, b, b1, static_cast<double>(h2) * w2, [&](int n, int ty, int g) {
-      return conv2_task<M == 3 ? 2 : 4>(p1, net, p2, tg2, N, n, ty, g);
+      return (m2 == 2 ? conv2_task<2> : conv2_task<4>)(p1, net, p2, tg2, N, n, ty, g);
     });
     b = b1;
     // likewise conv3: up to pooled row M (t + 1)
@@ -791,15 +791,17 @@ extern "C" {
 
 // consts: 10 host pointers, the transformed weights of conv1..conv5 and then
 // {bias, lin} per layer; frame_analytics/perceptual.py builds them once.
-// tile: 3 or 6, the outputs per axis the weights of conv1 and conv3..5 are for;
-// conv2's are for 2 with the former and 4 with the latter.
+// tile: three decimal digits, the outputs per axis the weights of conv1 (3 or 6),
+// conv2 (2 or 4) and conv3..5 (3 or 6) are for.
 // out: N floats.
 FA_API int fa_iqa_cpu_lpips(const void* x, const void* y, int dtype, int N, int C, int H, int W,
                             int64_t sn, int64_t sc, int64_t sh, double L, int tile,
                             const void* const* consts, float* out) {
   using namespace fa::iqa;
   if (N < 1 || C != 3 || H < 32 || W < 32) return FA_E_SHAPE;
-  if (!x || !y || !consts || !out || (tile != 3 && tile != 6)) return FA_E_ARG;
+  const int m1 = tile / 100, m2 = tile / 10 % 10, m3 = tile % 10;
+  if (!x || !y || !consts || !out || (m1 != 3 && m1 != 6) || (m2 != 2 && m2 != 4) || (m3 != 3 && m3 != 6))
+    return FA_E_ARG;
   // the last rows and columns the stride never reaches: a NaN there is no one's,
   // but every output of a tile sees all of the tile's input
   H = std::min(H, (H - 7) / 4 * 4 + 9);
@@ -822,7 +824,7 @@ FA_API int fa_iqa_cpu_lpips(const void* x, const void* y, int dtype, int N, int 
       in.n = std::min(step, N - n);
       const scalar_t* xn = static_cast<const scalar_t*>(x) + n * sn;
       const scalar_t* yn = static_cast<const scalar_t*>(y) + n * sn;
-      const int rc = tile == 3 ? run<3>(xn, yn, in, net, out + n) : run<6>(xn, yn, in, net, out + n);
+      const int rc = (m3 == 3 ? run<3, scalar_t> : run<6, scalar_t>)(xn, yn, in, net, m1, m2, out + n);
       if (rc != FA_OK) return rc;
     }
     return FA_OK;

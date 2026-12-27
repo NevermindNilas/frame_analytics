@@ -200,6 +200,18 @@ def test_small_and_large_tiles(n, h, w, monkeypatch):
         assert not fa.lpips(x.cuda(), x.cuda(), data_range=255.0, reduction="none").any()
 
 
+@pytest.mark.parametrize("tiles", [(3, 2, 3), (3, 4, 3), (6, 4, 6), (6, 2, 3), (3, 4, 6)])
+def test_cpu_tiles(tiles, monkeypatch):
+    """The CPU picks each layer's tiles by size; any choice is right at any size."""
+    if not _iqa_native.available(torch.empty(1)):
+        pytest.skip("no kernel library")
+    monkeypatch.setattr(perceptual, "_cpu_tiles", lambda *a: tiles)
+    for n, h, w in ((2, 131, 97), (1, 200, 333)):
+        x, y = _u8(*_pair(n, h, w))
+        _check("cpu", x, y, data_range=255.0)
+        assert not fa.lpips(x, x, data_range=255.0, reduction="none").any()
+
+
 def test_large_image_in_bands(dev):
     """Taller than what is processed at a time, on either device."""
     x, y = _u8(*_pair(1, 2900, 2200))

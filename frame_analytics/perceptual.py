@@ -422,32 +422,31 @@ def _cuda_fine(n: int, h: int, w: int) -> bool:
     return n * (tiles(2) - 4 * tiles(6)) <= _CUDA_FINE
 
 
-def _cpu_tile(n: int, h: int, w: int) -> int:
-    """Outputs per axis of a tile on the CPU, 3 or 6 (conv2: 2 or 4). The large
-    tiles multiply less but read 37 MiB more weights per pass, worth about 0.4
-    GMAC: too much for a small image on its own. They are also the less accurate
-    ones, which shows where few positions are averaged: below 256x256 images get
-    the small tiles however many there are."""
+def _cpu_tiles(n: int, h: int, w: int) -> tuple:
+    """Outputs per axis of a tile on the CPU: 3 or 6 in conv1, 2 or 4 in conv2, 3 or
+    6 in conv3..5. Large tiles multiply less and are less accurate, which shows
+    where few positions are averaged. conv2's always pay; from 128x128 on the
+    network is then still closer to float64 than direct convolution in float32.
+    conv3..5's read 35 MiB more weights per pass, worth about 0.3 GMAC: too much
+    for a small image."""
+    if h * w < 128 * 128:
+        return 3, 2, 3
     if h * w < 256 * 256:
-        return 3
+        return 3, 4, 3
     n = min(n, max(1, (1 << 21) // (h * w)))                 # images per pass, see lpips.cpp
-    h1, w1 = (h - 7) // 4 + 1, (w - 7) // 4 + 1
-    h2, w2 = (h1 - 1) // 2, (w1 - 1) // 2
-    h3, w3 = (h2 - 1) // 2, (w2 - 1) // 2
 
-    def tiles(rows, cols, m):
-        return -(-rows // m) * -(-cols // m)
-    # 48 x 64, 64 x 192 and (192 x 384 + 384 x 256 + 256 x 256) channels
-    extra = ((4 * 25 - 64) * 3072 * tiles(h1, w1, 6) + (4 * 36 - 64) * 12288 * tiles(h2, w2, 4)
-             + 237568 * (25 * tiles(h3, w3, 3) - 64 * tiles(h3, w3, 6)))
-    return 3 if 2 * n * extra < 400e6 else 6
+    def tiles(t):
+        return -(-((h - 15) // 16) // t) * -(-((w - 15) // 16) // t)
+    # 192 x 384 + 384 x 256 + 256 x 256 channels, two images
+    extra = 2 * 237568 * n * (25 * tiles(3) - 64 * tiles(6))
+    return (3, 4, 3) if extra < 300e6 else (6, 4, 6)
 
 
 @torch.inference_mode(False)
-def _cpu_consts(net: str, tile: int):
+def _cpu_consts(net: str, tiles: tuple):
     """:func:`_cuda_consts` for lpips.cpp: every layer in the Winograd domain, for
-    tiles of ``tile`` outputs per axis (conv2: 2 or 4)."""
-    key = _key(net, "native", tile)
+    ``tiles[i]`` outputs per axis. Sets of tiles share the layers they agree on."""
+    key = _key(net, "native", tiles)
     if key in _cache:
         return _cache[key]
     with _cache_lock:
@@ -458,17 +457,21 @@ def _cpu_consts(net: str, tile: int):
             _cache[key] = None
             return None
         packed, tables = [], []
-        for i in range(5):
-            w, b, lin = n64.buf(f"w{i}"), n64.buf(f"b{i}"), n64.buf(f"lin{i}").reshape(-1)
-            if i == 0:
-                # stride 4: a tap 4 j + phase belongs to channel (colour, phase)
-                w = F.pad(w, (0, 1, 0, 1)).reshape(64, 3, 3, 4, 3, 4)
-                w = w.permute(0, 1, 3, 5, 2, 4).reshape(64, 48, 3, 3)
-            small = (_WINO_A6, _WINO_B6) if i == 1 else (_WINO_A5, _WINO_B5)
-            m = _wino_weights(w, *(small if tile == 3 else (_WINO_A, _WINO_B)))
-            p, k, o = m.shape
-            packed.append(m.reshape(p, k, o // 16, 16).permute(0, 2, 1, 3).float().contiguous())
-            tables.append(torch.cat([b, lin]).float())
+        for i, tile in enumerate(tiles):
+            part = _key(net, "native layer", i, tile)
+            if part not in _cache:
+                w, b, lin = n64.buf(f"w{i}"), n64.buf(f"b{i}"), n64.buf(f"lin{i}").reshape(-1)
+                if i == 0:
+                    # stride 4: a tap 4 j + phase belongs to channel (colour, phase)
+                    w = F.pad(w, (0, 1, 0, 1)).reshape(64, 3, 3, 4, 3, 4)
+                    w = w.permute(0, 1, 3, 5, 2, 4).reshape(64, 48, 3, 3)
+                m = _wino_weights(w, *{2: (_WINO_A6, _WINO_B6), 3: (_WINO_A5, _WINO_B5)}.get(
+                    tile, (_WINO_A, _WINO_B)))
+                p, k, o = m.shape
+                _cache[part] = (m.reshape(p, k, o // 16, 16).permute(0, 2, 1, 3).float().contiguous(),
+                                torch.cat([b, lin]).float())
+            packed.append(_cache[part][0])
+            tables.append(_cache[part][1])
         tensors = packed + tables
         ptrs = (ctypes.c_void_p * 10)(*[t.data_ptr() for t in tensors])
         _cache[key] = (tensors, ptrs)
@@ -487,14 +490,14 @@ def _native(x4, y4, net, L):
     """Per-image LPIPS, ``(N,)`` float32, or None when there is no kernel for
     this device or trunk."""
     if not x4.is_cuda:
-        tile = _cpu_tile(x4.shape[0], x4.shape[2], x4.shape[3])
-        host = _cpu_consts(net, tile)
+        m1, m2, m3 = _cpu_tiles(x4.shape[0], x4.shape[2], x4.shape[3])
+        host = _cpu_consts(net, (m1, m2, m3, m3, m3))
         if host is None:
             return None
         x4, y4, code, (n, c, h, w), strides = _iqa_native.pair(x4, y4)
         out = torch.empty(n, dtype=torch.float32)
         _iqa_native.call(x4, "lpips", "ppi iiii lll di pp", x4, y4, code, n, c, h, w, *strides, L,
-                         tile, ctypes.addressof(host[1]), out)
+                         100 * m1 + 10 * m2 + m3, ctypes.addressof(host[1]), out)
         return out
     if torch.cuda.get_device_capability(x4.device)[0] < 8:   # mma.m16n8k16
         return None
