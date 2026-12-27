@@ -1,9 +1,11 @@
 """Visual Information Fidelity, pixel domain (VIFp, Sheikh & Bovik 2006).
 
-Final package module (torch-only). Shared input front end comes from
-:mod:`frame_analytics.functional`; no local duplicates. ``torch.compile``
-uses the shared eager-fallback wrapper; :func:`set_compile_enabled` is a
-passthrough to ``functional``.
+Forward scoring runs a fused kernel (``csrc/iqa/vifp.cu``, ``vifp.cpp``). The
+PyTorch formulation below is the reference it is tested against, the gradient
+and float64 path, and the fallback without a compiler. Shared input front end
+comes from :mod:`frame_analytics.functional`. ``torch.compile`` uses the
+shared eager-fallback wrapper; :func:`set_compile_enabled` is a passthrough to
+``functional``.
 
 Pixel-domain port of the LIVE ``vifp_mscale.m``: a 4-scale Gaussian pyramid
 stands in for the steerable-pyramid subbands. Exact per-scale windows
@@ -23,6 +25,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from . import _iqa_native
 from . import functional as _functional
 from .functional import (
     _apply_luma,
@@ -281,6 +284,28 @@ def _min_side(num_scales: int) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# native kernels: csrc/iqa/vifp.cu, csrc/iqa/vifp.cpp
+# --------------------------------------------------------------------------- #
+
+_NATIVE_MAX_SCALES = 4
+
+
+def _mean(v: torch.Tensor) -> torch.Tensor:
+    """``v.mean()``; for a single image that is a view, not a kernel."""
+    return v.mean() if v.shape[0] > 1 else v[0]
+
+
+def _native(x4, y4, sn, e_abs, e_rel, L, num_scales):
+    """Per-image VIFp, ``(N,)`` float64."""
+    x4, y4, code, shape, strides = _iqa_native.pair(x4, y4)
+    out = torch.empty(shape[0], dtype=torch.float64, device=x4.device)
+    run = _iqa_native.call_ws if x4.is_cuda else _iqa_native.call
+    run(x4, "vifp", "ppi iiii lll dddd i p", x4, y4, code, *shape, *strides,
+        sn, e_abs, e_rel, L, num_scales, out)
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # VIFp
 # --------------------------------------------------------------------------- #
 
@@ -319,8 +344,6 @@ def vifp(
 
     wdt = _work_dtype(x4, dtype)
     x4, y4 = _apply_luma(x4, y4, mode, L, wdt)
-    rx, ry = x4.to(wdt), y4.to(wdt)
-    dev = rx.device
 
     unit = (L / 255.0) ** 2
     sn = float(sigma_n_sq) * unit
@@ -331,6 +354,16 @@ def vifp(
         rel = 1e-5
     else:
         rel = 1e-2
+
+    if num_scales <= _NATIVE_MAX_SCALES and _iqa_native.usable(x4, y4, wdt):
+        try:
+            out = _native(x4, y4, sn, e, rel, L, num_scales)
+            return out if reduction == "none" else _mean(out)
+        except _iqa_native.Declined as exc:
+            _iqa_native.warn_once("VIFp", exc)
+
+    rx, ry = x4.to(wdt), y4.to(wdt)
+    dev = rx.device
 
     wins = [_gaussian_1d((1 << (num_scales - s)) + 1, device=dev, dtype=wdt)
             for s in range(num_scales)]
