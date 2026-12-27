@@ -186,6 +186,32 @@ def test_batch_matches_single(dev, only_native):
     assert (many[[0, 1, 17, n - 1]] - one).abs().max() < TOL
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("n,h,w", [(1, 35, 39), (2, 131, 97), (3, 200, 256), (1, 403, 333)])
+def test_small_and_large_tiles(n, h, w, monkeypatch):
+    """CUDA picks its tiles by size; either kind is right at any size."""
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("needs FP16 tensor cores that take FP32 sums")
+    x, y = _u8(*_pair(n, h, w))
+    for limit in (-(1 << 40), 1 << 40):
+        monkeypatch.setattr(perceptual, "_CUDA_FINE", limit)
+        assert perceptual._cuda_fine(n, h, w) == (limit > 0)
+        _check("cuda", x, y, data_range=255.0)
+        assert not fa.lpips(x.cuda(), x.cuda(), data_range=255.0, reduction="none").any()
+
+
+@pytest.mark.parametrize("tiles", [(3, 2, 3), (3, 4, 3), (6, 4, 6), (6, 2, 3), (3, 4, 6)])
+def test_cpu_tiles(tiles, monkeypatch):
+    """The CPU picks each layer's tiles by size; any choice is right at any size."""
+    if not _iqa_native.available(torch.empty(1)):
+        pytest.skip("no kernel library")
+    monkeypatch.setattr(perceptual, "_cpu_tiles", lambda *a: tiles)
+    for n, h, w in ((2, 131, 97), (1, 200, 333)):
+        x, y = _u8(*_pair(n, h, w))
+        _check("cpu", x, y, data_range=255.0)
+        assert not fa.lpips(x, x, data_range=255.0, reduction="none").any()
+
+
 def test_large_image_in_bands(dev):
     """Taller than what is processed at a time, on either device."""
     x, y = _u8(*_pair(1, 2900, 2200))
@@ -278,7 +304,7 @@ def test_scratch_does_not_grow_with_the_batch(only_native):
     if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("needs FP16 tensor cores that take FP32 sums")
     peak = []
-    for n in (128, 1500):
+    for n in (700, 4000):
         x, y = (t.cuda() for t in _u8(*_pair(1, 32, 32)))
         x, y = x.expand(n, -1, -1, -1), y.expand(n, -1, -1, -1)
         fa.lpips(x, y, data_range=255.0)
