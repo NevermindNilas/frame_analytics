@@ -32,8 +32,9 @@ struct Rows { };                   // thread_scratch tag
 FA_INLINE vf lost(vf o, vf d, vf T, vf eps) {
   const vf ao = vabs(o), ad = vabs(d);
   const vf den = vmax(ao, eps);
-  // vmin returns its second operand when either is NaN, as torch.minimum would
-  return mask_and(ao > T, (den - vmin(ao, ad)) / den);
+  // vmin returns its second operand when either is NaN, as torch.minimum would.
+  // An infinite o against a finite d has lost everything: no den - ... here.
+  return mask_and(ao > T, vf(1.0f) - vmin(ao, ad) / den);
 }
 
 // --------------------------------------------------------------------------

@@ -17,8 +17,9 @@
 // store.
 //
 // Every plane is offset by its first pixel (the band does not see it), which
-// keeps the subtraction from cancelling larger numbers than it has to, and
-// sigma comes in the input's units instead of the pixels being scaled.
+// keeps the subtraction from cancelling larger numbers than it has to; not if
+// that pixel is far out of range, where it would do the opposite. Sigma comes
+// in the input's units instead of the pixels being scaled.
 
 #include "pyramid_cpu.h"
 
@@ -188,7 +189,10 @@ struct Band {
       : L(l), stride(sh), next_stride(ns), m0(a), m1(b) {
     src[0] = x; src[1] = y;
     next[0] = nx; next[1] = ny;
-    for (int im = 0; im < 2; ++im) z[im] = static_cast<float>(src[im][0]);
+    for (int im = 0; im < 2; ++im) {
+      const float v = static_cast<float>(src[im][0]);
+      z[im] = std::fabs(v) <= 64.0f * L.sigma ? v : 0.0f;     // sigma is L / 56 .. L / 3.6
+    }
     hp = row_pitch(L.w2);
     const size_t n = static_cast<size_t>(hp) * (2 * LO_ROWS + 4 * BAND_ROWS + 3 + (DIRECT ? 0 : 4 * SRC_ROWS));
     float* s = thread_scratch<Rows, float>(n) + LEFT;
@@ -315,8 +319,10 @@ struct Band {
       se[im] = band(s, im, 0); so[im] = band(s, im, 1);
     }
     const int w2 = L.w2, wo = L.w / 2;
-    const auto sq = [](vf bx, vf by, vf dx, vf dy) {   // exactly 0 for equal inputs
-      const vf q = fnmadd(by, dx - dy, (bx - by) * dy) / (dx * dy);
+    // Two divisions: over a common denominator the terms of the numerator can be
+    // dx / dy times the result, and overflow. Equal inputs give exactly 0.
+    const auto sq = [](vf bx, vf by, vf dx, vf dy) {
+      const vf q = bx / dx - by / dy;
       return q * q;
     };
     for (int k = 0; k < w2; k += VL) {

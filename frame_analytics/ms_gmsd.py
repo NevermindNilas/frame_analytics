@@ -282,7 +282,9 @@ def ms_gmsd(
             f"image {(hh, ww)} is too small for {num_scales} scales "
             f"(downsample={downsample}); needs at least {3 * div}px on a side")
 
-    if _iqa_native.usable(x4, y4, wdt):
+    # T = eps = 0 divides 0 by 0 where both images are flat, a negative eps has
+    # no root, and either may leave float32's range: the PyTorch path's
+    if ev >= 0 and 1e-30 < Tv + ev < 1e35 and _iqa_native.usable(x4, y4, wdt):
         single = n == 1 and reduction == "mean"
         try:
             fused = _native(x4, y4, w, wsum, Tv, ev, downsample, () if single else (n,))
@@ -312,7 +314,8 @@ def ms_gmsd(
     # gradients when a scale contains just one sample (the 48px minimum).
     variance = (stacked * _fuse_weights(w, stacked.device)
                 .view(-1, 1)).sum(dim=0).div(wsum)
-    fused = _functional._safe_sqrt(variance)
+    # _safe_sqrt maps a NaN to 0, which would be a perfect score
+    fused = torch.where(variance.isnan(), variance, _functional._safe_sqrt(variance))
     return fused if reduction == "none" else fused.mean()
 
 

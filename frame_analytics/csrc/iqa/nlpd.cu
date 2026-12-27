@@ -20,7 +20,8 @@
 //
 // Two things the band does not see are taken out for accuracy: every plane is
 // offset by its first pixel, which keeps the subtraction above from cancelling
-// larger numbers than it has to, and the input stays in its own units (scaling
+// larger numbers than it has to (unless that pixel is far out of range, where
+// it would do the opposite), and the input stays in its own units (scaling
 // sigma by the data range L gives the same z as dividing every pixel by L).
 
 #include "pyramid_cuda.h"
@@ -154,9 +155,10 @@ struct Plan {
 __device__ __forceinline__ double pow_3_10(double m) {
   const float f = static_cast<float>(m);
   if (!(f > 1e-30f && f < 1e30f)) return pow(m, 0.3);
-  const double y = powf(f, 0.3f);
-  const double y2 = y * y, y4 = y2 * y2, y10 = y4 * y4 * y2;
-  const float r = static_cast<float>(m * m * m - y10) / static_cast<float>(y10);
+  const double y = powf(f, 0.3f), s = 1.0f / f;          // m^3 is out of float's range
+  const double y2 = y * y, y4 = y2 * y2, t = m * s;
+  const double q = (y4 * s) * (y4 * s) * (y2 * s);       // y^10 / f^3, about 1
+  const float r = static_cast<float>(t * t * t - q) / static_cast<float>(q);
   return y + y * static_cast<double>(0.1f * r);
 }
 __device__ __forceinline__ double pow_5_3(double v) {
@@ -227,7 +229,9 @@ __global__ __launch_bounds__(BX) void level_kernel(
   // columns outside the image are read from inside and never used
   const int64_t base = s.at(blockIdx.z / s.c, blockIdx.z % s.c, 0, max(min(c0, W - 2), 0));
   const int64_t corner = s.at(blockIdx.z / s.c, blockIdx.z % s.c, 0, 0);
-  const float zx = ld(x, corner), zy = ld(y, corner);
+  float zx = ld(x, corner), zy = ld(y, corner);
+  if (!(fabsf(zx) <= 64.0f * lv.sigma)) zx = 0.0f;     // sigma is L / 56 .. L / 3.6
+  if (!(fabsf(zy) <= 64.0f * lv.sigma)) zy = 0.0f;
   const char* xb = reinterpret_cast<const char*>(x + base);
   const char* yb = reinterpret_cast<const char*>(y + base);
   const int64_t lob = static_cast<int64_t>(blockIdx.z) * H2 * ns + k;
@@ -365,12 +369,9 @@ __global__ __launch_bounds__(BX) void level_kernel(
           if (redge & 4) an[0][a][im] = ac[0][a][im];
         }
       }
-      float in0 = 1.0f;
-      if (!A && (cedge & 8)) {
+      if (!A && (cedge & 8))
 #pragma unroll
         for (int j = 0; j < 4; ++j) ac[j >> 1][0][j & 1] = east[j >> 1][j & 1];
-        in0 = 0.0f;
-      }
       float z[2];
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
@@ -385,14 +386,17 @@ __global__ __launch_bounds__(BX) void level_kernel(
             den[im] = fmaf(lv.north, no, fmaf(lv.west, we, fmaf(lv.east, ea,
                       fmaf(lv.south, so, lv.sigma))));
           }
-          // bx / dx - by / dy, arranged to be exactly 0 for equal inputs
-          const float bx = bd[SLOT(1)][r][c][0], by = bd[SLOT(1)][r][c][1];
-          const float num = fmaf(bx - by, den[1], -(by * (den[0] - den[1])));
-          sq[c] = __fdividef(num, den[0] * den[1]);
+          // Two quotients: over a common denominator the terms of the numerator
+          // can be den[0] / den[1] times the result, and overflow. The products
+          // must not fuse with the subtraction: equal inputs give exactly 0.
+          sq[c] = __fmul_rn(bd[SLOT(1)][r][c][0], rcp_approx(den[0])) -
+                  __fmul_rn(bd[SLOT(1)][r][c][1], rcp_approx(den[1]));
         }
-        z[r] = fmaf(sq[1], sq[1], sq[0] * sq[0] * in0);
+        if (!A && (cedge & 8)) sq[0] = 0.0f;
+        z[r] = fmaf(sq[1], sq[1], sq[0] * sq[0]);
       }
-      acc[0].add(fmaf(state.x, z[0], state.y * z[1]));
+      // selected, not multiplied by 0: a row that does not count may overflow
+      acc[0].add((state.x != 0.0f ? z[0] : 0.0f) + (state.y != 0.0f ? z[1] : 0.0f));
 #undef SLOT
     }
     float4* const swap = pa;                 // RING is odd

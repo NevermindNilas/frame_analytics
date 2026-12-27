@@ -1,6 +1,8 @@
 """Shared by the kernel tests of the pyramid metrics (nlpd, adm_like, ms_gmsd):
 the native kernel against the float64 PyTorch path."""
 
+import math
+
 import pytest
 import torch
 
@@ -65,6 +67,28 @@ DTYPES = [torch.uint8, torch.float16, torch.bfloat16, torch.float32]
 
 def peak(x):
     return 255.0 if x.dtype == torch.uint8 else 1.0
+
+
+def check_odd_pixels(k, h, w, values=(math.nan, math.inf, -math.inf), tol=3e-6, **kw):
+    """One pixel that is not finite, or far out of range, in either image or in
+    both, scores what the PyTorch path makes of it, and no other image does."""
+    x, y = images(1, 1, h, w)
+    x[..., : w // 2] = y[..., : w // 2] = 0.5         # no detail there to hide a fault
+    at = [(0, 0), (0, w - 1), (h - 1, 0), (h - 1, w - 1), (3, 2), (h // 2, w // 4),
+          (h // 2 + 1, w - 3), (h - 4, w // 2)]
+    cases = [(p, v, who) for p in at for v in values for who in ("x", "y", "xy")]
+    a, b = x.repeat(len(cases) + 1, 1, 1, 1), y.repeat(len(cases) + 1, 1, 1, 1)
+    for i, ((r, c), v, who) in enumerate(cases):
+        if "x" in who:
+            a[i, 0, r, c] = v
+        if "y" in who:
+            b[i, 0, r, c] = v
+    kw = dict(kw, data_range=1.0, reduction="none")
+    want = k.torch(a, b, dtype=torch.float64, **kw)
+    assert torch.isfinite(want[-1])
+    torch.testing.assert_close(k.native(a.to(k.device), b.to(k.device), **kw).cpu(), want,
+                               rtol=tol, atol=tol * 1e-2, equal_nan=True)
+    return want[:-1]
 
 
 def check_capture(k, x, y, **kw):

@@ -102,13 +102,12 @@ struct Final { unsigned int* done; double* out; unsigned int blocks; };
 // block of image n?
 __device__ __forceinline__ bool last_block(const Final& f, int n, unsigned int* shared_flag) {
   if (threadIdx.x == 0 && threadIdx.y == 0) {
-    __threadfence();
+    __threadfence();                       // release this block's partials
     *shared_flag = atomicAdd(f.done + n, 1u) + 1u == f.blocks;
+    __threadfence();                       // acquire the others', before the barrier
   }
   __syncthreads();
-  if (!*shared_flag) return false;
-  __threadfence();
-  return true;
+  return *shared_flag != 0;
 }
 
 // sums[t] = the total of track t over its blocks, for the whole block to read.
@@ -196,7 +195,7 @@ template <> struct Quad<1, float> {
 // rows takes th + lead steps, and `full` blocks run at once without slowing
 // each other down, so a launch lasts its steps times its waves of `full`
 // blocks. Tries th = first, first + step, .. last.
-static int tile_rows(int rows, int64_t strips, int lead, int first, int step, int last, int64_t full) {
+static inline int tile_rows(int rows, int64_t strips, int lead, int first, int step, int last, int64_t full) {
   int best = 0;
   int64_t cost = 0;
   for (int th = first; th <= last; th += step) {
@@ -210,11 +209,11 @@ static int tile_rows(int rows, int64_t strips, int lead, int first, int step, in
 }
 // `full` for the two-scale kernels: about three blocks per SM on small
 // samples, hardly more than one where float32 input saturates memory
-static int64_t full_blocks(size_t sample_bytes) { return sample_bytes >= 4 ? 110 : 246; }
+static inline int64_t full_blocks(size_t sample_bytes) { return sample_bytes >= 4 ? 110 : 246; }
 
 // may every row of both images be read with load4<1>?
 template <typename T>
-static bool rows_aligned(const T* x, const T* y, const Shape& s) {
+static inline bool rows_aligned(const T* x, const T* y, const Shape& s) {
   const unsigned long long e = sizeof(T);
   return !((reinterpret_cast<unsigned long long>(x) | reinterpret_cast<unsigned long long>(y) |
             s.sh * e | s.sc * e | s.sn * e) & (4 * e - 1));

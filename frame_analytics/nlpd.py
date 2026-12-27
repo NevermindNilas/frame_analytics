@@ -242,13 +242,14 @@ _taps_cache: dict = {}
 def _host_taps(L: float) -> ctypes.Array:
     """The ``levels x (N, W, E, S, sigma * L)`` table: with sigma
     in the input's units the kernels need not scale the pixels."""
-    t = _taps_cache.get(L)
+    key = (L, _HEPBURN_DN_3X3, _HEPBURN_SIGMAS)
+    t = _taps_cache.get(key)
     if t is None:
         if len(_taps_cache) > 256:
             _taps_cache.clear()
         v = [e for p, s in zip(_HEPBURN_DN_3X3, _HEPBURN_SIGMAS)
              for e in (p[0][1], p[1][0], p[1][2], p[2][1], s * L)]
-        t = _taps_cache[L] = (ctypes.c_double * len(v))(*v)
+        t = _taps_cache[key] = (ctypes.c_double * len(v))(*v)
     return t
 
 
@@ -298,8 +299,9 @@ def nlpd(
             f"clamping requested scales={scales} to {s}",
             RuntimeWarning, stacklevel=2)
 
-    # a side under 8 px (a single level) can need replicate padding
-    if min(h, w) >= _MIN_BAND and _iqa_native.usable(x4, y4, wdt):
+    # a side under 8 px (a single level) can need replicate padding; the kernels
+    # scale sigma by L, which has to stay a float32
+    if min(h, w) >= _MIN_BAND and 1e-30 < L < 1e30 and _iqa_native.usable(x4, y4, wdt):
         single = n == 1 and reduction == "mean"
         try:
             per_image = _native(x4, y4, L, s, () if single else (n,))

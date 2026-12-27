@@ -59,7 +59,9 @@ __device__ __forceinline__ float lost(float o, float d, float T, float eps) {
   const float ao = fabsf(o), ad = fabsf(d);
   const float den = fmaxf(ao, eps);
   // `ao <= ad` is false for a NaN, which then propagates as torch.minimum does
-  const float r = (den - (ao <= ad ? ao : ad)) * rcp_approx(den);
+  const float m = ao <= ad ? ao : ad, q = rcp_approx(den);
+  // q = 0: den is infinite or above 2^126; a quarter of it is not the latter
+  const float r = q > 0.0f ? (den - m) * q : 1.0f - (0.25f * m) * rcp_approx(0.25f * den);
   return ao > T ? r : 0.0f;
 }
 
@@ -132,7 +134,7 @@ __global__ __launch_bounds__(BX * BY) void haar_even_kernel(
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
         const int64_t off = o0[j] + (rin ? r + q : 0) * s.sh;
-        if (K >= 3 || left[j] >= 4 || left[j] <= 0) {
+        if (K >= 3 || left[j] >= 4 || (left[j] <= 0 && W >= 4)) {
           load4<A>(x + off, a[j][q]);
           load4<A>(y + off, b[j][q]);
         } else {                                   // K = 1: two pixels left
@@ -315,7 +317,10 @@ __global__ __launch_bounds__(DX) void db2_kernel(
   const int H1 = (H + 1) / 2, W1 = (W + 1) / 2, H2 = (H1 + 1) / 2, W2 = (W1 + 1) / 2;
   const int q0 = blockIdx.y * th, q1 = min(q0 + th, H2);
   const bool own = tx >= DLEFT && tx < DLEFT + DOWN && k < W2;
-  const float c0 = 2 * k < W1 ? 1.0f : 0.0f, c1 = 2 * k + 1 < W1 ? 1.0f : 0.0f;
+  // Columns and rows that do not count get a threshold nothing exceeds, or are
+  // selected away: a factor of 0 would let a NaN of theirs through.
+  const float never = __int_as_float(0x7f800000);
+  const float t0 = 2 * k < W1 ? T1 : never, t1 = 2 * k + 1 < W1 ? T1 : never;
 
   const int px0 = 4 * k;
   // threads outside the image read its first columns, like the rest of their warp
@@ -430,15 +435,14 @@ __global__ __launch_bounds__(DX) void db2_kernel(
       b[1][c][2 * f + 1][im] = join_hi(pp, qb);
       pv[im][f][c] = fold_p(h2, h3);
     }
-    const float m0 = n > q0 && n <= q1 && 2 * n - 1 < H1 ? 1.0f : 0.0f;
-    const float m1 = n >= q0 && n < q1 && 2 * n < H1 ? 1.0f : 0.0f;
+    const bool m0 = n > q0 && n <= q1 && 2 * n - 1 < H1, m1 = n >= q0 && n < q1 && 2 * n < H1;
 #pragma unroll
     for (int g = 0; g < 3; ++g) {
-      const float a = c0 * lost(b[0][0][g + 1][0], b[0][0][g + 1][1], T1, eps) +
-                      c1 * lost(b[0][1][g + 1][0], b[0][1][g + 1][1], T1, eps);
-      const float d = c0 * lost(b[1][0][g + 1][0], b[1][0][g + 1][1], T1, eps) +
-                      c1 * lost(b[1][1][g + 1][0], b[1][1][g + 1][1], T1, eps);
-      acc[g].add(fmaf(m0, a, m1 * d));
+      const float a = lost(b[0][0][g + 1][0], b[0][0][g + 1][1], t0, eps) +
+                      lost(b[0][1][g + 1][0], b[0][1][g + 1][1], t1, eps);
+      const float d = lost(b[1][0][g + 1][0], b[1][0][g + 1][1], t0, eps) +
+                      lost(b[1][1][g + 1][0], b[1][1][g + 1][1], t1, eps);
+      acc[g].add((m0 ? a : 0.0f) + (m1 ? d : 0.0f));
     }
 
     if (two) {                               // rows 2 (n - 1) - 1 and 2 (n - 1) of the low band
@@ -484,9 +488,9 @@ __global__ __launch_bounds__(DX) void db2_kernel(
         hb[im][f] = w;
       }
       const bool mine = m >= q0 && m < q1;
-      const float mm = mine ? 1.0f : 0.0f;
+      const float t2 = mine ? T2 : never;
 #pragma unroll
-      for (int g = 0; g < 3; ++g) acc[3 + g].add(mm * lost(e[g + 1][0], e[g + 1][1], T2, eps));
+      for (int g = 0; g < 3; ++g) acc[3 + g].add(lost(e[g + 1][0], e[g + 1][1], t2, eps));
       if (nx && own && mine) {
         const int64_t o = static_cast<int64_t>(m) * ns;
         nxb[o] = e[0][0];

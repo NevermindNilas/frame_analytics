@@ -16,6 +16,7 @@
 // which has the same variance as GMS, no cancellation near GMS = 1, and is
 // exactly 0 for identical images. Pooled samples and gradients keep their
 // integer factors (4 per pooling, 3 for Prewitt); T and eps are scaled instead.
+// d itself is summed eight times too large, and the final reduction undoes it.
 
 #include "pyramid_cuda.h"
 
@@ -24,16 +25,16 @@ namespace iqa {
 namespace {
 
 constexpr int BX = 128, OWN = BX - 2;  // threads; the last two only feed the others
-constexpr int MAX_SCALES = 8;
+constexpr int MAX_SCALES = 16;
 constexpr int MAX_TH = 62;             // second-scale rows per tile, even
 
-struct Eps { float T, eps; };          // times (3 * sample factor)^2
+struct Eps { float T8, eps; };         // T / 8 and eps, times (3 * sample factor)^2
 
 struct Plan {
   int m;
   Track track[2 * MAX_SCALES];         // sum d, sum d^2 of every scale
   double inv[MAX_SCALES];              // 1 / samples per image
-  double weight[MAX_SCALES];           // normalised
+  double weight[MAX_SCALES];           // normalised, / 64 for the deviation of 8 d
 };
 
 // within an ulp, without sqrtf's slow-path branches; s is at least TINY
@@ -45,10 +46,12 @@ __device__ __forceinline__ float root(float s) {
   return fmaf(0.5f * r, fmaf(-g, g, s), g);
 }
 
-__device__ __forceinline__ float loss(float ax, float ay, float bx, float by, Eps e) {
+// 8 d. An eighth of the denominator stays under 2^126, from where on
+// rcp_approx returns 0, i.e. no difference at all.
+__device__ __forceinline__ float loss8(float ax, float ay, float bx, float by, Eps e) {
   const float s1 = fmaf(ax, ax, fmaf(ay, ay, e.eps)), s2 = fmaf(bx, bx, fmaf(by, by, e.eps));
   const float df = root(s1) - root(s2);
-  return df * df * rcp_approx(s1 + s2 + e.T);
+  return df * df * rcp_approx(fmaf(0.125f, s1, fmaf(0.125f, s2, e.T8)));
 }
 
 // H, W: size of the first scale. partials + first: 4 float2 per block (sum d,
@@ -186,8 +189,8 @@ __global__ __launch_bounds__(BX) void scales_kernel(
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         const float m = mine && 2 * n - 2 + r < H - 2 ? 1.0f : 0.0f;
-        const float a = m * c0 * loss(dx[0][r][0], dy[0][r][0], dx[1][r][0], dy[1][r][0], e1);
-        const float b = m * c1 * loss(dx[0][r][1], dy[0][r][1], dx[1][r][1], dy[1][r][1], e1);
+        const float a = m * c0 * loss8(dx[0][r][0], dy[0][r][0], dx[1][r][0], dy[1][r][0], e1);
+        const float b = m * c1 * loss8(dx[0][r][1], dy[0][r][1], dx[1][r][1], dy[1][r][1], e1);
         t += a + b;
         tt = fmaf(a, a, fmaf(b, b, tt));
       }
@@ -209,7 +212,7 @@ __global__ __launch_bounds__(BX) void scales_kernel(
       }
       if (two) {
         const float m = i >= 2 && n - 2 < min(q1, H2 - 2) ? c2 : 0.0f;
-        const float d = m * loss(ex[0], ey[0], ex[1], ey[1], e2);
+        const float d = m * loss8(ex[0], ey[0], ex[1], ey[1], e2);
         acc[2].add(d);
         acc[3].add(d * d);
       }
@@ -295,7 +298,7 @@ FA_API int fa_iqa_cuda_ms_gmsd(const void* x, const void* y, int dtype, int N, i
   }
   if (!x || !y || !weights || !out) return FA_E_ARG;
   // a single sample has no deviation, whatever its square rounds to
-  for (int i = 0; i < m; ++i) p.weight[i] = p.inv[i] == 1.0 ? 0.0 : weights[i];
+  for (int i = 0; i < m; ++i) p.weight[i] = p.inv[i] == 1.0 ? 0.0 : weights[i] / 64.0;
   FA_DEVICE_SCOPE(device);
   const cudaStream_t st = static_cast<cudaStream_t>(stream);
   float2* partial = static_cast<float2*>(work);
@@ -315,8 +318,8 @@ FA_API int fa_iqa_cuda_ms_gmsd(const void* x, const void* y, int dtype, int N, i
     const Final fin{nx ? nullptr : done, out, C * grid.x * grid.y};
     const bool pool = l > 0 || down;
     const double f1 = pool ? 144.0 : 9.0, f2 = 16.0 * f1;
-    const Eps e1{(float)(f1 * Tc), fmaxf((float)(f1 * eps), TINY)},
-              e2{(float)(f2 * Tc), fmaxf((float)(f2 * eps), TINY)};
+    const Eps e1{(float)(0.125 * f1 * Tc), fmaxf((float)(f1 * eps), TINY)},
+              e2{(float)(0.125 * f2 * Tc), fmaxf((float)(f2 * eps), TINY)};
     const auto go = [&](auto px, auto py, const Shape& s) {
       typedef typename std::remove_cv<typename std::remove_pointer<decltype(px)>::type>::type T;
       const auto launch = [&](auto d, auto a) {

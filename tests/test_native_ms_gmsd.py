@@ -2,7 +2,8 @@
 
 import pytest
 import torch
-from _pyramid_native import DEVICES, DTYPES, Kernel, check_capture, check_dispatch, images, peak
+from _pyramid_native import (DEVICES, DTYPES, Kernel, check_capture, check_dispatch,
+                             check_odd_pixels, images, peak)
 
 
 @pytest.fixture(params=DEVICES)
@@ -54,6 +55,28 @@ def test_single_sample_has_no_deviation(k):
     x, y = images(2, 1, 6, 6, device=k.device)
     s = k.native(x, y, data_range=1.0, weights=(1.0,), reduction="none")
     assert torch.equal(s, torch.zeros_like(s))
+
+
+@pytest.mark.parametrize("size", [(64, 64), (67, 71), (150, 530)])
+def test_nonfinite_pixels(k, size):
+    # not a perfect 0, from neither path; an odd side's last row is never read
+    s = check_odd_pixels(k, *size)
+    assert s.isnan().all() if size[0] % 2 == 0 else s.isnan().any()
+    assert check_odd_pixels(k, *size, downsample=False).isnan().all()
+
+
+def test_huge_samples(k):
+    # squared gradients just inside float32
+    x = (images(1, 1, 24, 24, device=k.device)[0] > 0.5).float().repeat_interleave(4, -1) * 3e18
+    y = x.roll(1, -1) * 0.5
+    k.check(x, y, data_range=3e18, weights=(1.0,), downsample=False)
+
+
+@pytest.mark.parametrize("kw", [dict(T=0.0, eps=0.0), dict(eps=-1.0), dict(T=1e60)])
+def test_undefined_constants(k, kw):
+    # 0 / 0, no root, out of range: a NaN, like the PyTorch path
+    x = torch.zeros((1, 1, 64, 64), device=k.device)
+    assert k.metric(x, x.clone(), data_range=1.0, **kw).isnan()
 
 
 def test_crop_and_luma(k):

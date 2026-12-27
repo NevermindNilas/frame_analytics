@@ -91,14 +91,14 @@ _db2_cache: dict = {}
 
 @torch.inference_mode(False)
 def _db2_weights(channels: int, wdt: torch.dtype, device):
-    """Stacked separable Db2 taps, cached per (channels, dtype, device).
+    """Stacked separable Db2 taps, cached per (channels, dtype, device, taps).
 
     Returns ``(wh, wv)``: ``wh`` is ``(2C,1,1,4)`` for the horizontal pass
     (``[lo; hi]`` per channel, ``groups=C``); ``wv`` is ``(4C,1,4,1)`` for
     the vertical pass (``[lo; hi]`` per h-channel, ``groups=2C``), so one
     call each yields LL/LH/HL/HH grouped per input channel.
     """
-    key = (channels, str(wdt), str(device))
+    key = (channels, str(wdt), str(device), *DB2_DEC_LO, *DB2_DEC_HI)
     hit = _db2_cache.get(key)
     if hit is None:
         lo = torch.tensor(DB2_DEC_LO, dtype=wdt, device=device)
@@ -334,6 +334,9 @@ def _host_doubles(values: tuple) -> ctypes.Array:
 
 _default_weights: dict = {}
 
+#: What the kernels have built in; the module's constants may be reassigned.
+_KERNEL_DB2 = (DB2_DEC_LO, DB2_DEC_HI)
+
 
 def _host_weights(weights, csf, scales: int):
     """Normalised scale and band weights as host tensors. The default ones are
@@ -341,10 +344,11 @@ def _host_weights(weights, csf, scales: int):
     of what the kernel takes on a small image."""
     if weights is not None or csf is not None:
         return _resolve_weights(weights, scales, _HOST), _resolve_csf(csf, _HOST)
-    t = _default_weights.get(scales)
+    key = (scales, *ADM_LIKE_WEIGHTS)
+    t = _default_weights.get(key)
     if t is None:
-        t = _default_weights[scales] = (_resolve_weights(None, scales, _HOST),
-                                        _resolve_csf(None, _HOST))
+        t = _default_weights[key] = (_resolve_weights(None, scales, _HOST),
+                                     _resolve_csf(None, _HOST))
     return t
 
 
@@ -395,11 +399,14 @@ def adm_like(
 
     Ts = _resolve_thresholds(thresholds, scales, L)
     eps = 1e-12 * L
-    if _iqa_native.usable(x4, y4, wdt):
+    db2 = wavelet == "db2_like"
+    # the CUDA kernel's reciprocal takes no subnormal eps
+    if (eps > 1e-37 and (not db2 or (DB2_DEC_LO, DB2_DEC_HI) == _KERNEL_DB2)
+            and _iqa_native.usable(x4, y4, wdt)):
         single = x4.shape[0] == 1 and reduction == "mean"
         try:
-            per_image = _native(x4, y4, wavelet == "db2_like", Ts,
-                                *_host_weights(weights, csf, scales), eps,
+            per_image = _native(x4, y4, db2, Ts,
+                                *_host_weights(weights, csf if db2 else None, scales), eps,
                                 () if single else (x4.shape[0],))
             return per_image if single or reduction == "none" else per_image.mean()
         except _iqa_native.Declined as exc:
