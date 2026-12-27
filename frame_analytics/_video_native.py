@@ -112,6 +112,9 @@ _XPSNR_FINISH = [_P, _I, _I, _I, _I, _I, _I, _D, _I, _P, _P, _P]
 
 
 def _bind_cpu(lib):
+    # before the symbols: an older library may lack some of them
+    if lib.fav_cpu_abi_version() != FAV_ABI_VERSION:
+        raise RuntimeError("fa_video_cpu ABI version mismatch; delete it and let it rebuild")
     sig = {
         "fav_cpu_abi_version": ([], _I),
         "fav_cpu_set_num_threads": ([_I], _I),
@@ -129,12 +132,13 @@ def _bind_cpu(lib):
         fn = getattr(lib, name)
         fn.argtypes = args
         fn.restype = res
-    if lib.fav_cpu_abi_version() != FAV_ABI_VERSION:
-        raise RuntimeError("fa_video_cpu ABI version mismatch; delete it and let it rebuild")
     return lib
 
 
 def _bind_cuda(lib):
+    # before the symbols: an older library may lack some of them
+    if lib.fav_cuda_abi_version() != FAV_ABI_VERSION:
+        raise RuntimeError("fa_video_cuda ABI version mismatch; delete it and let it rebuild")
     sig = {
         "fav_cuda_abi_version": ([], _I),
         "fav_cuda_error_string": ([_I], ctypes.c_char_p),
@@ -155,8 +159,6 @@ def _bind_cuda(lib):
         fn = getattr(lib, name)
         fn.argtypes = args
         fn.restype = res
-    if lib.fav_cuda_abi_version() != FAV_ABI_VERSION:
-        raise RuntimeError("fa_video_cuda ABI version mismatch; delete it and let it rebuild")
     return lib
 
 
